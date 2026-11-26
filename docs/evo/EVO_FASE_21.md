@@ -1,7 +1,7 @@
 # EVO fase 21: il canale degli avvisi per gli amministratori
 
 > **Questo file è il piano della fase, non lo stato.** Lo stato resta in `EVO_STATO.md`. La fase
-> nasce da T-7.18 di `volcanic-rag/TASKS.md`: qui c'è la parte del backend, il canale generico;
+> nasce da 7.18 di `volcanic-rag/docs/TASKS_TO_DO.md`: qui c'è la parte del backend, il canale generico;
 > le fonti (il RAG per primo) e la pagina della console stanno nei loro repository.
 >
 > Regola unica, la stessa delle fasi precedenti: una casella si chiude solo con un'evidenza
@@ -71,11 +71,11 @@
   cadono le due prove «in cookie mode takes the token from the header» di
   `controlToken.e2e.spec.ts`.
 - [ ] **T-21.2** La prima fonte e la pagina. Il RAG registra `ragNotices()` (`volcanic-rag`,
-  T-7.18); `volcanic-admin` ha una pagina «Avvisi» e un pop-up per ogni fonte.
+  7.18); `volcanic-admin` ha una pagina «Avvisi» e un pop-up per ogni fonte.
   **Fatto quando**: nel browser un avviso non visto compare una volta, su qualsiasi computer lo
   stesso amministratore apra, e resta nella pagina.
   **Evidenze**, 21 novembre 2026: `ragNotices()` è registrato e coperto dai test del RAG
-  (T-7.18); `volcanic-admin` ha la pagina `/notices`, la campanella con il conteggio dei non visti
+  (7.18); `volcanic-admin` ha la pagina `/notices`, la campanella con il conteggio dei non visti
   e il pop-up, con la frase composta dai dizionari (`test/engine/notices.test.ts`, 10 test). Nel
   browser sul sample: il pop-up compare una volta, chiuderlo scrive il segno di visto sul server,
   dopo il ricaricamento non ricompare e la pagina conserva l'avviso.

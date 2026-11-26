@@ -230,7 +230,7 @@
     Admin CI validates the example manifest against the schema (`volcanic-admin@1951e7a`).
   - **Left out, each with its reason:** `volcanic-rag` has no SAST, since the repository is private and CodeQL there
     needs GitHub Advanced Security; the `volcanic-rag-sample` suites are not in rag CI (they need a
-    token for the private repository, deferred to rag T-10.8); `volcanic-backend-sample` (SA) has
+    token for the private repository, deferred to rag 10.8); `volcanic-backend-sample` (SA) has
     no CI; DB is the TypeORM package, deprecated in v5.
 
 - [x] **Q12 — Residual moderate vulnerabilities (`yaml`, `uuid`, …)** · `BE`, `TO`, `DB`, `SA`

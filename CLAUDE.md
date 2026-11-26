@@ -18,7 +18,7 @@
 | `@volcanicminds/backend` | `volcanic-backend` (questo) | core HTTP/Fastify, auth, autodiscovery, hooks, data layer come subpath `/db` |
 | `@volcanicminds/tools` | `volcanic-tools` | utility tree-shakeable: mfa, mailer, logger, storage, transfer, ai |
 | `@volcanicminds/admin` | `volcanic-admin` | pannello manifest-driven che consuma il backend |
-| `@volcanicminds/rag` | `volcanic-rag` | retrieval; pacchetto unico con subpath, non ancora pubblicato (D7 in `volcanic-rag/TASKS.md`) |
+| `@volcanicminds/rag` | `volcanic-rag` | retrieval; pacchetto unico con subpath, non ancora pubblicato (D7 in `volcanic-rag/docs/TASKS_TO_DO.md`) |
 
 `@volcanicminds/typeorm` è deprecato su npm, e il subpath `/typeorm` della v3/v4 non esiste più
 in v5. I consumer in produzione su v3/v4 restano su TypeORM finché non migrano

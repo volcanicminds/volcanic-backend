@@ -15,7 +15,7 @@ Out of scope for now in every scenario: replication, backups, retention, durable
 - Logging: pino stays, JSON in production and pretty output only in development, handed to Fastify as `loggerInstance`, with `redact` on secrets.
 - Tracing and metrics: OpenTelemetry over OTLP with `@fastify/otel`.
 - Models and agents: AI SDK 7 and its `ToolLoopAgent` in tools, in place of the Mastra wrapper; peer ranges closed.
-- MCP: a `defineTool` contract with adapters in tools, the MCP server included; the backend knows nothing about MCP (refined on 2026-10-03). The consumer mounts the server as one of its own routes and picks its tools one by one; every tool acts with the caller's identity and calls the API, never the database (rag T-7.6).
+- MCP: a `defineTool` contract with adapters in tools, the MCP server included; the backend knows nothing about MCP (refined on 2026-10-03). The consumer mounts the server as one of its own routes and picks its tools one by one; every tool acts with the caller's identity and calls the API, never the database (rag 7.6).
 
 ## S1: single tenant, no RAG, no files
 
@@ -45,14 +45,14 @@ Document management with a connected AI agent. Everything in S1, plus:
 
 | Layer | Technology | Status | Note |
 |---|---|---|---|
-| Vectors | pgvector in the same database, or LanceDB in process: two rag engines behind `RetrievalStore` | exists | rag engines `lancedb` and `postgres` (rag T-11.3); the second offers pgvector HNSW and pgvectorscale DiskANN. pgvector: one transaction and one backup with the rows. LanceDB: large corpora |
+| Vectors | pgvector in the same database, or LanceDB in process: two rag engines behind `RetrievalStore` | exists | rag engines `lancedb` and `postgres` (rag 11.3); the second offers pgvector HNSW and pgvectorscale DiskANN. pgvector: one transaction and one backup with the rows. LanceDB: large corpora |
 | Full-text | Postgres full-text search with pgvector, the LanceDB full-text index with LanceDB; fused with vectors by RRF | exists | both engines fuse the two rankings; on Postgres the lexical leg is BM25 where `pg_textsearch` is loaded, a GIN index on `to_tsvector` otherwise (PGlite included) |
 | Files | tus uploads to a directory or S3-compatible storage | exists | `@tus/file-store`, `@tus/s3-store` in tools |
 | Ingestion | pdfjs-dist, rag ingest ledger | exists | in process |
-| Embeddings, reranking | local ONNX model on onnxruntime-node | partial | the embedder exists in rag; the cross-encoder reranker is to build (rag T-4.2); an external API is allowed here |
+| Embeddings, reranking | local ONNX model on onnxruntime-node | partial | the embedder exists in rag; the cross-encoder reranker is to build (rag 4.2); an external API is allowed here |
 | Models | AI SDK 7 through tools | partial | `ai` 6 installed; peer range open today (`ai >=4.0.0`) |
 | Agent | AI SDK `ToolLoopAgent` over search and documents | to build | replaces the Mastra wrapper behind `createAgent`; durable agents out of scope for now |
-| MCP | `defineTool` contract and adapters in tools, MCP server included; the consumer mounts it as its own route | to build | acts with the caller's identity and calls the API, never the database (rag T-7.6); `oidc-provider` only for third-party clients |
+| MCP | `defineTool` contract and adapters in tools, MCP server included; the consumer mounts it as its own route | to build | acts with the caller's identity and calls the API, never the database (rag 7.6); `oidc-provider` only for third-party clients |
 | Jobs | pg-boss on the same Postgres | to build | ingestion that survives restarts |
 
 ## S3: multi-tenant with RAG and files
@@ -106,8 +106,8 @@ S4 (single tenant with encryption in use) and S5 (multi-tenant with encryption a
 | Cache | as now: in process | all | custom (exists) | invalidation stays inside one instance (`CACHE.md`); with replicas Postgres LISTEN/NOTIFY first | Redis, Valkey |
 | Models | AI SDK 7 in tools | S2 S3 | Apache-2.0 | `ai` 6 installed today; peer range `>=4.0.0` to close | LangChain.js, LiteLLM |
 | Agents | AI SDK `ToolLoopAgent` in tools | S2 S3; durable agents out of scope for now | Apache-2.0 | replaces the Mastra wrapper behind `createAgent`, and with it the `@mastra/core >=1.0.0` peer | Mastra, LangGraph.js, OpenAI Agents SDK |
-| MCP | `defineTool` contract and adapters in tools (AI SDK tools, `@ai-sdk/mcp`), MCP server included, mounted by the consumer as its own route; the backend knows nothing about MCP | S2 S3 | Apache-2.0; MCP SDK MIT, moving to Apache-2.0; custom (to build) | the server acts with the caller's identity and calls the API, never the database (rag T-7.6); third-party clients need the OAuth server | FastMCP, hand-written servers |
-| Embeddings, reranking | local ONNX model on onnxruntime-node | S2 S3 | MIT; model license to verify | the embedder exists in rag, the reranker is to build (rag T-4.2); an external API is allowed | OpenAI API, Voyage, Mistral |
+| MCP | `defineTool` contract and adapters in tools (AI SDK tools, `@ai-sdk/mcp`), MCP server included, mounted by the consumer as its own route; the backend knows nothing about MCP | S2 S3 | Apache-2.0; MCP SDK MIT, moving to Apache-2.0; custom (to build) | the server acts with the caller's identity and calls the API, never the database (rag 7.6); third-party clients need the OAuth server | FastMCP, hand-written servers |
+| Embeddings, reranking | local ONNX model on onnxruntime-node | S2 S3 | MIT; model license to verify | the embedder exists in rag, the reranker is to build (rag 4.2); an external API is allowed | OpenAI API, Voyage, Mistral |
 | Local inference | vLLM (candidate) | out of scope for now | Apache-2.0 | | llama.cpp, Ollama |
 | Ingestion | pdfjs-dist, rag ingest ledger | S2 S3 | Apache-2.0; custom (exists) | in process | Docling, Unstructured, Tika |
 | Admin | as now: `@volcanicminds/admin` on Refine and shadcn | all | custom (exists); MIT | reads the manifest | React Admin, Retool |

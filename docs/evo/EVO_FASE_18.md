@@ -1,13 +1,13 @@
 # EVO fase 18: un token di integrazione sul piano di controllo
 
 > **Questo file è il piano della fase, non lo stato.** Lo stato resta in `EVO_STATO.md`. La fase
-> nasce da T-7.3 di `volcanic-rag`, il corpus condiviso: un dato della piattaforma, sul piano di
+> nasce da 7.3 di `volcanic-rag`, il corpus condiviso: un dato della piattaforma, sul piano di
 > controllo, concesso ai tenant fino a un livello per contesto. Per
 > ora lo carica il server; perché lo carichi il sentinel, come fa con il corpus di un tenant, serve
 > una credenziale macchina sul piano di controllo, che il backend non ha.
 >
 > Regola unica, la stessa delle fasi precedenti: una casella si chiude solo con un'evidenza
-> citata. Perimetro: `volcanic-backend` su `v5`; T-7.3 resta scritto in `volcanic-rag/TASKS.md`,
+> citata. Perimetro: `volcanic-backend` su `v5`; 7.3 resta scritto in `volcanic-rag/docs/TASKS_TO_DO.md`,
 > e il sentinel che userà il token è lavoro di `volcanic-rag`.
 
 | Simbolo | |

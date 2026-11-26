@@ -35,7 +35,7 @@ const broken: NoticeSource = {
 }
 
 for (const strategy of ['schema', 'container'] as const) {
-  describe(`The administrators' notices, a ${strategy === 'schema' ? 'schema' : 'database'} each (T-7.18)`, function () {
+  describe(`The administrators' notices, a ${strategy === 'schema' ? 'schema' : 'database'} each (rag 7.18)`, function () {
     this.timeout(60000)
 
     let system: string

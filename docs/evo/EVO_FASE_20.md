@@ -3,7 +3,7 @@
 > **Questo file è il piano della fase, non lo stato.** Lo stato resta in `EVO_STATO.md`. La fase
 > nasce dalla revisione dei registri della piattaforma, fatta insieme a quella dei registri
 > del RAG. La tabella completa, con cosa contiene ogni registro, dove sta e
-> quanto dura, è nella decisione D11 di `volcanic-rag/TASKS.md`: qui c'è la parte del backend.
+> quanto dura, è nella decisione D11 di `volcanic-rag/docs/TASKS_TO_DO.md`: qui c'è la parte del backend.
 >
 > Regola unica, la stessa delle fasi precedenti: una casella si chiude solo con un'evidenza
 > citata. Perimetro: `volcanic-backend` su `v5`.

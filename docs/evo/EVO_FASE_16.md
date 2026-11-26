@@ -1,13 +1,13 @@
 # EVO fase 16: un database per tenant, e i pacchetti che seguono la vita del tenant
 
 > **Questo file è il piano della fase, non lo stato.** Lo stato resta in `EVO_STATO.md`. La fase
-> nasce da T-7.2 di `volcanic-rag` (il corpus di ogni tenant creato, esportato e distrutto con
+> nasce da 7.2 di `volcanic-rag` (il corpus di ogni tenant creato, esportato e distrutto con
 > il tenant) e da una richiesta di un cliente del 12 ottobre 2026: la strategia `container`, un
 > database per tenant, che fin qui creava uno schema come la strategia `schema`.
 >
 > Regola unica, la stessa delle fasi precedenti: una casella si chiude solo con un'evidenza
-> citata. Perimetro: `volcanic-backend` su `v5`; T-7.2 resta scritto e chiuso in
-> `volcanic-rag/TASKS.md`.
+> citata. Perimetro: `volcanic-backend` su `v5`; 7.2 resta scritto e chiuso in
+> `volcanic-rag/docs/TASKS_TO_DO.md`.
 
 | Simbolo | |
 |---|---|

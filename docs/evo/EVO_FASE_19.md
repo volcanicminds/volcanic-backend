@@ -53,6 +53,6 @@
   rag-sample girano con i tenant nelle quattro combinazioni, leggendo il registro dal contenitore
   prestato.
   **Prove**: `test/lib/withTenant.spec.ts` e `schedules.spec.ts` 21 verdi, `npm run test:lib` 751
-  verdi, `check-all` pulito; i quattro difetti piantati presi. Nel rag-sample (T-10.10 di
+  verdi, `check-all` pulito; i quattro difetti piantati presi. Nel rag-sample (10.10 di
   volcanic-rag) `npm test` 108 verdi e `npm run test:tenants` 13 più 108 verdi in ciascuna delle
   quattro combinazioni; con il runner che scrive fuori dal tenant cadono 12 prove.

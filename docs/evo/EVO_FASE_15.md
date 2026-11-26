@@ -3,11 +3,11 @@
 > **Questo file è il piano della fase, non lo stato.** Lo stato resta in `EVO_STATO.md`. La fase
 > porta il tenant su ogni span e ogni riga di
 > log, un registro degli eventi di governo nel piano di controllo, poi in `volcanic-rag` il ramo
-> lessicale BM25 (T-11.4) e la strategia `diskann` (T-11.5) sul backend Postgres.
+> lessicale BM25 (11.4) e la strategia `diskann` (11.5) sul backend Postgres.
 >
 > Regola unica, la stessa delle fasi precedenti: una casella si chiude solo con un'evidenza
-> citata. Perimetro: `volcanic-backend` su `v5` per T-15.1 e T-15.2; `volcanic-rag` per T-11.4 e
-> T-11.5, che restano scritti e chiusi in `volcanic-rag/TASKS.md`.
+> citata. Perimetro: `volcanic-backend` su `v5` per T-15.1 e T-15.2; `volcanic-rag` per 11.4 e
+> 11.5, che restano scritti e chiusi in `volcanic-rag/docs/TASKS_TO_DO.md`.
 
 | Simbolo | |
 |---|---|
@@ -84,5 +84,5 @@ export fallito riporta ancora il messaggio d'errore dell'export, che può citare
 connessione; la riga di governo tiene solo il codice.
 
 `docs/_BRAINSTORMING_STACK.md`, non tracciato, è superato in più punti; è la fonte delle due
-richieste di questa fase. `EVO_STATO.md` cita T-11.3 di rag fra i compiti aperti, mentre è chiuso
+richieste di questa fase. `EVO_STATO.md` cita 11.3 di rag fra i compiti aperti, mentre è chiuso
 (`src/postgres/`, contratto verde su Postgres 18.6).

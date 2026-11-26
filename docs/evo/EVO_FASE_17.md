@@ -9,7 +9,7 @@
 >
 > Regola unica, la stessa delle fasi precedenti: una casella si chiude solo con un'evidenza
 > citata. Perimetro: `volcanic-backend` su `v5`; la parte di `volcanic-rag`, il corpus
-> ripristinato con il tenant, va scritta in `volcanic-rag/TASKS.md`.
+> ripristinato con il tenant, va scritta in `volcanic-rag/docs/TASKS_TO_DO.md`.
 
 | Simbolo | |
 |---|---|
@@ -256,7 +256,7 @@ fase 16.
 
 ## 3. Segnalato, non toccato
 
-- Chiusi il 19 ottobre 2026 da T-7.12 di `volcanic-rag` (`volcanic-rag@1b93c7b`,
+- Chiusi il 19 ottobre 2026 da 7.12 di `volcanic-rag` (`volcanic-rag@1b93c7b`,
   `volcanic-rag-sample@c858b03`): `ragLifecycle()` ha `describe` e `restore`, anche dell'indice
   LanceDB fuori dal database, e la suite dei tenant del sample esporta, distrugge e ripristina un
   tenant che risponde come prima.

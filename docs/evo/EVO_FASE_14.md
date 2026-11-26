@@ -67,8 +67,8 @@ connessione contro cento connessioni.
 | F63 | Log: pino resta, JSON in produzione e `pino-pretty` solo in sviluppo; Fastify riceve l'istanza come `loggerInstance`; `redact` sui segreti | oggi `lib/util/logger.ts` usa sempre il trasporto `pino-pretty`, anche in produzione, e Fastify ha un logger suo, spento di default (`index.ts:259`) |
 | F64 | Tracce e metriche: OpenTelemetry su OTLP con `@fastify/otel` | è il plugin per le tracce HTTP di Fastify, non una patch (F68) |
 | F65 | Modelli e agenti: AI SDK 7 e il suo `ToolLoopAgent` in `volcanic-tools`, al posto dell'involucro di Mastra (`lib/ai/agent.ts`); intervalli dei peer chiusi | oggi `"@mastra/core": ">=1.0.0"` e `"ai": ">=4.0.0"` accettano qualunque major futura |
-| F66 | MCP: un contratto `defineTool` con adattatori in `volcanic-tools`; nel backend un server generato dalle rotte che lo dichiarano, che agisce con l'identità del chiamante e chiama l'API, mai il database | lo stesso confine di rag T-7.6: un assistente non vede più di quanto vedrebbe la persona che lo usa |
-| F67 | Vettori: pgvector e LanceDB, entrambi motori di rag dietro `RetrievalStore`. Il lavoro sta già in `volcanic-rag/TASKS.md` §K, da T-11.2 a T-11.6, e qui non si duplica | il lavoro vive in un solo posto, `volcanic-rag/TASKS.md` §K |
+| F66 | MCP: un contratto `defineTool` con adattatori in `volcanic-tools`; nel backend un server generato dalle rotte che lo dichiarano, che agisce con l'identità del chiamante e chiama l'API, mai il database | lo stesso confine di rag 7.6: un assistente non vede più di quanto vedrebbe la persona che lo usa |
+| F67 | Vettori: pgvector e LanceDB, entrambi motori di rag dietro `RetrievalStore`. Il lavoro sta già in `volcanic-rag/docs/TASKS_TO_DO.md` §K, da 11.2 a 11.6, e qui non si duplica | il lavoro vive in un solo posto, `volcanic-rag/docs/TASKS_TO_DO.md` §K |
 | F68 | Precisa F64: l'SDK di OpenTelemetry lo avvia il framework in `preload()` quando è configurato, **senza `--import` obbligatorio**. Span HTTP da `@fastify/otel` (un plugin, non una patch), span delle query emessi dal data layer, `fetch` in uscita dall'instrumentazione di undici su `diagnostics_channel`. Il `--import` resta facoltativo, per l'auto-instrumentazione di librerie di terzi | `import-in-the-middle` 3.5.2 documenta solo `module.register()`, che su Node 26.10 stampa `DEP0205` (provato il 2 ottobre 2026) |
 | F69 | Precisa F65: `createAgent()` in `volcanic-tools` resta come **cablaggio** (modello da config ed env, tool di `defineTool`, identità del chiamante, span) e restituisce il `ToolLoopAgent` dell'SDK così com'è, senza un tipo suo. `ai` resta peer (`^7`): il consumer lo dichiara, come i provider `@ai-sdk/*`. Lo usano rag e il sample | un involucro dell'API di `ai` (messaggi, tool, stream, errori) insegue ogni minor, come TypeORM dentro il backend; una dipendenza interna darebbe due copie e tool non riconosciuti fra l'una e l'altra |
 | F70 | Precisa F66: il server MCP accetta **sessioni e token d'integrazione** (`/token`), le credenziali che esistono già. Niente `oidc-provider` per ora: OAuth 2.1 per i connettori di terzi è un compito a parte, se servirà | un client di terzi (connettore di Claude.ai o ChatGPT) è l'unico caso che lo richiede |
@@ -134,7 +134,7 @@ connessione contro cento connessioni.
   `llms.txt`, `docs/*_V5.md`, `docs/MIGRATION_V4_V5.md`) e le righe di fatto di `CLAUDE.md`. Fuori
   dal backend: i commenti di `volcanic-backend-sample` (`drizzle.config.ts`,
   `src/config/general.ts`), i dati finti di `volcanic-admin` (`src/mock/data.ts`,
-  `src/mock/controlManifest.ts`) e la frase di `volcanic-rag/TASKS.md` §K che lega LanceDB a chi
+  `src/mock/controlManifest.ts`) e la frase di `volcanic-rag/docs/TASKS_TO_DO.md` §K che lega LanceDB a chi
   gira su SQLite. Resta la coda della sentinella di rag su `node:sqlite`: è la coda locale di uno
   strumento da scrivania, non un motore del framework. Evidenza: `grep -rniE "sqlite|libsql"` sui
   repository, con l'elenco di ciò che resta e perché.
@@ -170,7 +170,7 @@ connessione contro cento connessioni.
   di `drizzle-orm`; fuori da git `OUTPUT.md`, `.playwright-mcp/` e `docs/_BRAINSTORMING_STACK.md`.
   Nelle lockfile di sample, rag e rag-sample restano i metadati del backend di prima (peer e
   devDependencies), che il prossimo `npm install` riallinea. In rag la coda della sentinella su
-  `node:sqlite` (`src/sentinel/queue.ts`, `llms.txt`, `README.md`, `TASKS.md`), che resta. Admin e
+  `node:sqlite` (`src/sentinel/queue.ts`, `llms.txt`, `README.md`, `docs/TASKS_TO_DO.md`), che resta. Admin e
   tools 0, salvo la build della demo (`dist-demo`, ignorata da git).
 - [x] **T-14.4** Statement preparati sui percorsi caldi (F62): banco prima, poi i preparati, poi lo
   stesso banco. L'evidenza riporta mediane e dispersione per percorso e motore; un preparato senza
@@ -375,7 +375,7 @@ connessione contro cento connessioni.
      unitario, che restituivano righe, sono allineati. Caso nel banco e caso unitario, presi dal
      difetto originale ripiantato. Verde: `check-all`, `npm test` con Postgres (974, 1 saltata),
      banco multi-tenant (35), build, sample `npm test` (20).
-  4. **rag T-7.6** (`volcanic-rag/TASKS.md`). Oggi rag non dipende da tools (`package.json`: solo
+  4. **rag 7.6** (`volcanic-rag/docs/TASKS_TO_DO.md`). Oggi rag non dipende da tools (`package.json`: solo
      `@volcanicminds/backend`), quindi il passo comincia aggiungendolo; la ricerca diventa un tool di
      `defineTool` e la clearance resta quella dell'API. Il criterio di chiusura è quello di rag: un
      assistente collegato vede esattamente ciò che vedrebbe quella persona.

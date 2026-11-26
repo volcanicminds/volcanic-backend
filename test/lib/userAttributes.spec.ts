@@ -25,7 +25,7 @@ async function echo() {
   return server
 }
 
-describe('users · attributes (T-7.4 of volcanic-rag)', () => {
+describe('users · attributes (7.4 of volcanic-rag)', () => {
   it('takes a map of lists from an administrator, and answers it back', async () => {
     const server = await echo()
     const attributes = { department: ['sales'], cost_center: ['north', 'south'] }

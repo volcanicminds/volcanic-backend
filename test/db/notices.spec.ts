@@ -17,7 +17,7 @@ const OPERATOR: NoticeReader = { id: 'id-1', scope: 'system' }
 const BRUNO: NoticeReader = { id: 'id-2', scope: 'tenant' }
 
 function behaviours(name: string, open: () => Promise<Migrated>) {
-  describe(`notices · seen marks on ${name} (T-7.18)`, function () {
+  describe(`notices · seen marks on ${name} (rag 7.18)`, function () {
     this.timeout(30000)
     let db: Migrated
     const marks = createNoticeManager()
