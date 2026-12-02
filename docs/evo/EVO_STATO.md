@@ -2,8 +2,8 @@
 
 > **Questo file è lo stato, non il piano.** Cosa fare, con quali file e con quale criterio di
 > chiusura, sta in `EVO_FRAMEWORK.md` e nei file `EVO_FASE_*.md`; le regole che le specifiche
-> non dicono e i punti aperti stanno in `EVO_PUNTI_APERTI.md`. Qui lo stato per area e una riga
-> per compito: descrivere di nuovo un compito qui significa crearne una seconda versione che
+> non dicono stanno in `EVO_PUNTI_APERTI.md`, il lavoro aperto in `docs/TASKS_TO_DO.md`. Qui lo
+> stato per area e una riga per compito: descrivere di nuovo un compito qui significa crearne una seconda versione che
 > diverge alla prima modifica.
 >
 > **Regola unica**: una casella si chiude solo con un'**evidenza citata**, cioè un `file:riga`,
@@ -26,7 +26,7 @@ modificato per farlo passare. Le quattro proprietà che la v4 viola (1, 2, 4, 5)
 
 **Le fasi da 0 a 20 sono chiuse**: le fasi da 0 a 9 in `EVO_FRAMEWORK.md` con le tabelle in fondo
 a questo file, le altre nei file `EVO_FASE_10.md` e seguenti. Tutti i difetti accertati della
-sezione 4 di `EVO_FRAMEWORK.md` sono chiusi. Ciò che resta sta nel paragrafo «Cosa resta aperto».
+sezione 4 di `EVO_FRAMEWORK.md` sono chiusi. Ciò che resta sta in `docs/TASKS_TO_DO.md`.
 
 ## Cosa è fatto, per area
 
@@ -196,26 +196,19 @@ backend li serve su `GET /notices` e `GET /system/notices`, filtrati per chi leg
 
 ## Cosa resta aperto
 
-- **Pubblicazione su npm** di backend, tools e admin, su richiesta esplicita: `5.0.0` su
-  `latest`, senza alpha e senza `next`. Il sample prende backend e tools dai checkout accanto
-  (`file:../volcanic-*`, `volcanic-backend-sample@051721a`); dopo la pubblicazione torna agli
-  intervalli del registro e `npm install` riscrive il lock (tabella «Fuori piano»).
-- **Sorte di `develop` e `main`**: se `v5` confluisce in `develop` o lo sostituisce, e quando
-  `main` passa alla 5; serve una richiesta esplicita (tabella «Fuori piano»).
-- **Misure su macchina dedicata**: quelle di T-9.4 vengono da un portatile condiviso
-  (`docs/TUNING.md`, `EVO_PUNTI_APERTI.md`).
-- **SAML** resta fuori finché `@node-saml/node-saml` non pubblica una versione nuova; il
-  collegamento self-service degli account viene dopo la 5.0 (F48, `EVO_FASE_12.md`).
+Il lavoro aperto sta in `docs/TASKS_TO_DO.md`: pubblicazione dei quattro pacchetti (1.1), sorte
+di `develop` e `main` (1.2), major degli strumenti di sviluppo (1.3), misure su macchina dedicata
+(2.1), avvisi su un secondo computer (2.2), SAML (3.1), collegamento avviato dall'utente, F48
+(3.2), manifest filtrato per ruolo (3.3), versionamento delle API (3.4), SAST su rag e CI del
+sample (3.5). Qui restano i fatti che non sono lavoro.
+
 - **Versioni 4.x e 3.x pubblicate**: restano esposte al bypass della MFA per reiscrizione, chiuso
   sulla v5 da T-12.1 (`1b50994`); nessun hotfix è richiesto.
 - **Audit**: Q10 resta aperto per `systemUserManager` (`docs/AUDIT_TASKS_TODO.md`).
-- **CI**: restano fuori SAST su rag, CI del sample e prove del sample nella CI di rag (10.8 di
-  rag); dettaglio nella tabella «Fuori piano».
-- **Dipendenze**: le major di sviluppo (TypeScript 7, ESLint 10, `globals` 17, PGlite) non sono
-  aggiornate; gli avvisi Dependabot su GitHub sono del branch di default `main`, che non si tocca.
-- **Versionamento delle API**: tabella «Fuori piano».
-- **Canale degli avvisi**: la prima fonte (il RAG, 7.18 di `volcanic-rag/docs/TASKS_TO_DO.md`) e la pagina
-  della console (T-21.2, `EVO_FASE_21.md`).
+- **CI**: le prove del sample nella CI di rag sono 10.8 di `volcanic-rag/docs/TASKS_TO_DO.md`.
+- **Dipendenze**: gli avvisi Dependabot su GitHub sono del branch di default `main`, che non si
+  tocca.
+- **Canale degli avvisi**: la prima fonte, il RAG, è 7.18 di `volcanic-rag/docs/TASKS_TO_DO.md`.
 - In rag, vettori, ricerca e ingestion sono 11.3, 11.6 e da 8.2 a 8.4 di
   `volcanic-rag/docs/TASKS_TO_DO.md`.
 
@@ -337,8 +330,8 @@ documenti esistono e in che ordine si leggono.
 
 | | Stato | Nota |
 |---|---|---|
-| Sorte di `develop` e `main` | `[-]` | **Il push di `develop` e `main` non si fa**: su GitHub restano come sono, e su origin va solo `v5`. In locale `develop` e `main` sono in fast-forward su `v5` in backend, sample, tools e admin (dove `develop` esiste anche solo in locale), senza push; `volcanic-rag` ne è fuori. In ogni repository `develop` e `main` sono **antenati stretti** di `v5` (verificato il 18 settembre 2026 con `git rev-list --left-right --count` sui remoti), quindi nessun commit andrebbe perso e ogni allineamento è un fast-forward. `volcanic-tools`, `volcanic-admin` e `volcanic-rag` non hanno `develop`. Da decidere se `v5` confluisce in `develop` o lo sostituisce, e quando `main` passa alla 5 (sezione 7 di `EVO_FRAMEWORK.md`: a fase 7 chiusa e T-8.3 scritta, condizioni vere); serve una richiesta esplicita |
-| Pubblicazione su npm | `[~]` | Resta la pubblicazione, su richiesta esplicita: `5.0.0` su `latest`, senza alpha e senza `next`. Tutto il ramo `v5` è alla 5: backend, sample, tools, admin, rag e rag-sample a `5.0.0`, il peer di rag sul backend e su tools a `^5.0.0`; il job `release` sceglie `latest` per una versione senza suffisso. Il registro ha `latest` 4.0.3 (verificato il 15 settembre 2026). Mappa dei pacchetti: `@volcanicminds/backend`, `@volcanicminds/tools` e `@volcanicminds/admin` restano a sé, il RAG è un pacchetto unico con subpath (`volcanic-rag/docs/TASKS_TO_DO.md`, D7), `@volcanicminds/typeorm` è deprecato sul registro. La catena è provata il 25 settembre 2026 su un registro Verdaccio locale, nulla su npmjs: il backend passa per `prepublishOnly` (909 prove con `DATABASE_URL`, banco multi-tenant 22) e senza `--tag` npm 11 rifiuta un prerelease; tools ha un `prepublishOnly` che compila prima di pubblicare (`volcanic-tools@5979a43`); il sample installato dal registro passa check-all, 13 prove su 13, build e avvio da `dist` con `/health` e `/auth/flow/options` a 200 (`volcanic-backend-sample@1c0c862`). Il sample prende backend e tools da `file:../volcanic-*` (`volcanic-backend-sample@051721a`): dopo la pubblicazione torna agli intervalli del registro e `npm install` riscrive il lock |
+| Sorte di `develop` e `main` | `[-]` | **Il push di `develop` e `main` non si fa**: su GitHub restano come sono, e su origin va solo `v5`. In locale `develop` e `main` sono in fast-forward su `v5` in backend, sample, tools e admin (dove `develop` esiste anche solo in locale), senza push; `volcanic-rag` ne è fuori. In ogni repository `develop` e `main` sono **antenati stretti** di `v5` (verificato il 18 settembre 2026 con `git rev-list --left-right --count` sui remoti), quindi nessun commit andrebbe perso e ogni allineamento è un fast-forward. `volcanic-tools`, `volcanic-admin` e `volcanic-rag` non hanno `develop`. Se `v5` confluisce in `develop` o lo sostituisce, e quando `main` passa alla 5, è 1.2 di `docs/TASKS_TO_DO.md` (sezione 7 di `EVO_FRAMEWORK.md`: a fase 7 chiusa e T-8.3 scritta, condizioni vere) |
+| Pubblicazione su npm | nel piano | La pubblicazione è 1.1 di `docs/TASKS_TO_DO.md`: `5.0.0` su `latest`, senza alpha e senza `next`. Tutto il ramo `v5` è alla 5: backend, sample, tools, admin, rag e rag-sample a `5.0.0`, il peer di rag sul backend e su tools a `^5.0.0`; il job `release` sceglie `latest` per una versione senza suffisso. Il registro ha `latest` 4.0.3 (verificato il 15 settembre 2026). Mappa dei pacchetti: `@volcanicminds/backend`, `@volcanicminds/tools` e `@volcanicminds/admin` restano a sé, il RAG è un pacchetto unico con subpath (`volcanic-rag/docs/TASKS_TO_DO.md`, D7), `@volcanicminds/typeorm` è deprecato sul registro. La catena è provata il 25 settembre 2026 su un registro Verdaccio locale, nulla su npmjs: il backend passa per `prepublishOnly` (909 prove con `DATABASE_URL`, banco multi-tenant 22) e senza `--tag` npm 11 rifiuta un prerelease; tools ha un `prepublishOnly` che compila prima di pubblicare (`volcanic-tools@5979a43`); il sample installato dal registro passa check-all, 13 prove su 13, build e avvio da `dist` con `/health` e `/auth/flow/options` a 200 (`volcanic-backend-sample@1c0c862`). Il sample prende backend e tools da `file:../volcanic-*` (`volcanic-backend-sample@051721a`): dopo la pubblicazione torna agli intervalli del registro e `npm install` riscrive il lock |
 | Cartelli sui documenti v4 | `[x]` | `DATA_LAYER_MAGIC.md` e `CONFIGURATION.md` marcati come sostituiti, `AUTH_COMPOSABLE_EVOLUTION.md` come rinviato fuori dalla v5; `ADVANCED_ARCHITECTURE.md` e `TYPESCRIPT_GUIDE.md` sono riscritti sulla v5 (riga sotto) |
 | Riscrittura di `ADVANCED_ARCHITECTURE.md` e `TYPESCRIPT_GUIDE.md` sulla v5 | `[x]` | riscritti entrambi, senza cartello. **Architettura**: il service layer legato a un **contenitore** e non a un `EntityManager`, `service.on(dataContext(req))`, `applyPermissions` che **restituisce** una condizione `SQL` portata da `extraWhere` e messa in AND per ultima (filtrare dopo la query taglia la pagina prima e filtra dopo: pagine corte e totale sbagliato), il default deny scritto e non assunto, niente hook `addRelations` perché un join non è una proprietà del servizio, controller sottile, transazioni prese dall'handle, e la tabella «v4 → v5» che spiega perché non è un rinomino: in v4 la strada vietata andava recintata perché era raggiungibile, in v5 non esiste un contenitore ambientale da raggiungere. **TypeScript**: i tre handle (`ControlHandle`, `TenantHandle`, `DataHandle`) e perché tiparli `any` non è una scorciatoia, `dataContext(req)` invece di `req.tenant ?? req.control`, `access(handle)` come unica porta d'ingresso, i globali che il framework dichiara già (quindi nessuna ridichiarazione, e niente `entity`/`connection`/`repository`), i due subpath, il `tsconfig` senza le opzioni dei decoratori TypeORM, e l'elenco delle grafie che non compilano più |
 | `docs/AUTHORIZATION_MODEL.md` | `[-]` | resta valido: `AUTHORIZATION_V5.md` lo estende, non lo sostituisce |
@@ -361,5 +354,5 @@ documenti esistono e in che ordine si leggono.
 | `executeFind` restituisce le colonne sensibili | `[x]` | La select di `executeFind` (`lib/database/query/index.ts`, `projectionOf`) prende le colonne nominate da `_fields`, oppure tutte, e in entrambi i casi lascia fuori `sensitiveFields`; il conteggio non cambia. Due prove in `test/db/query.spec.ts` (nessun campo sensibile in uscita, anche con una lista propria della rotta; `_fields` applicato a ogni record, anche quando filtro e ordinamento usano altri campi), e due difetti piantati (select di tutte le colonne, `_fields` ignorato) le fanno fallire. Documentati in `docs/MAGIC_QUERY_V5.md` e `llms.txt` §3.7. In HTTP le rotte del framework tolgono quei campi anche con lo schema di risposta (`userSchema` in `lib/api/users/routes.ts`) o con `present()` (`lib/api/system/controller/systemUser.ts`). |
 | Vulnerabilità delle dipendenze su `v5` | `[x]` | `npm audit` 0, anche di sviluppo. `expect` 30.5.2 sostituisce `micromatch` e `braces` (nessuna versione corretta di `braces` esiste) con `picomatch`; `mocha` 12.0.3 e `serialize-javascript` 7.1.2. Le due per cui npm propone solo un downgrade si chiudono con `overrides` in `package.json`: `esbuild` ^0.25.12 sotto `@esbuild-kit/core-utils` (`drizzle-kit`), `uuid` ^11.1.1 sotto `hyperid` (`autocannon`), che su Node 26 usa `crypto.randomUUID` e tiene `uuid` come ripiego. `db:generate` e `db:generate:tenant` rispondono «No schema changes»; check-all, build, 1088 prove con `DATABASE_URL`, banco multi-tenant 61. Gli avvisi Dependabot su GitHub sono del branch di default `main`, che non si tocca |
 | Aggiornamenti delle dipendenze prima della 5.0.0 | `[x]` | `npm update` dentro gli intervalli dichiarati (tra gli altri `fastify` 5.12.7, `@fastify/jwt` 10.2.4, `drizzle-orm` 0.45.4, `pg` 8.23.1) e `@types/node` 26. `@fastify/jwt` 10.2 scarta un `expiresIn: undefined` e rimette la durata di sessione sopra l'`exp` della riga: il bearer di un token macchina si firma con `jwt.sign` e opzioni proprie, e `test/lib/tokenApex.spec.ts` lo prova con un firmatario vero. Poi le major di runtime, una per commit e dopo il changelog: `@fastify/compress` 9, `@fastify/multipart` 10, `@fastify/rate-limit` 11, `@fastify/schedule` 7, `fastify-raw-body` 6, `dotenv` 18 (la riga «injected» va su stderr), `nanoid` 6, `toad-scheduler` 4. L'ultima porta croner 10: `0/10` è rifiutato e `?` vale `*`, scritto in `docs/MIGRATION_V4_V5.md` §20 e provato in `test/lib/schedules.spec.ts`. Nessuna suite esercitava compress, multipart, raw body e rate limit: provati a runtime con un banco fuori dal repo e sul server vero (health 200, 429 alla terza chiamata di una rotta di auth). Fuori: le major di sviluppo (TypeScript 7, ESLint 10, `globals` 17, PGlite). Un'espressione cron o un fuso che croner rifiuta si leggono al caricamento (`croner` diretto, stessa major di `toad-scheduler`): il job non si carica, il log lo nomina e il server parte, come dice `llms.txt`. Lo stesso per un job attivo con `scheduler` spento: non si carica e il log dice di accendere `scheduler: true` |
-| Versionamento delle API | `[ ]` | idea che nessun piano ha ancora preso |
-| Canale degli avvisi per gli amministratori | `[~]` | preso dalla fase 21 (`EVO_FASE_21.md`): il canale del backend è fatto (T-21.1); restano la prima fonte, il RAG (7.18 di `volcanic-rag/docs/TASKS_TO_DO.md`), e la pagina della console (T-21.2) |
+| Versionamento delle API | nel piano | 3.4 di `docs/TASKS_TO_DO.md` |
+| Canale degli avvisi per gli amministratori | nel piano | preso dalla fase 21 (`EVO_FASE_21.md`): il canale del backend è fatto (T-21.1); restano la prima fonte, il RAG (7.18 di `volcanic-rag/docs/TASKS_TO_DO.md`), e la prova della console su un secondo computer (T-21.2, 2.2 di `docs/TASKS_TO_DO.md`) |

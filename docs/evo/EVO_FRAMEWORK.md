@@ -36,7 +36,7 @@ quest'ordine e non ha bisogno di altro.
 | # | Documento | Cos'è | Quando si legge |
 |---|---|---|---|
 | 1 | `EVO_FRAMEWORK.md` | questo file: difetti, invarianti, fasi, compiti | per primo, per intero |
-| 2 | `EVO_PUNTI_APERTI.md` | i punti aperti e le regole che nessuna specifica dice | subito dopo. Prevale su questo piano in caso di divergenza |
+| 2 | `EVO_PUNTI_APERTI.md` | le regole che nessuna specifica dice; il lavoro aperto sta in `docs/TASKS_TO_DO.md` | subito dopo. Prevale su questo piano in caso di divergenza |
 | 3 | `EVO_STATO.md` | lo stato di avanzamento, una riga per compito | a ogni ripresa del lavoro, per sapere dove si è |
 | 4 | `docs/CONFIGURATION_V5.md` | forma della configurazione, combinazioni ammesse, variabili d'ambiente | prima della fase 1 |
 | 5 | `docs/MANAGERS_V5.md` | i due handle tipizzati, le firme di ogni manager, le porte interne | prima della fase 1 |
