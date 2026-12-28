@@ -203,8 +203,7 @@ response containing rows the caller should never have seen, and nothing reports 
 ## Relations and computed fields
 
 There is no `addRelations` hook to override, because a join is not a property of a service. A
-query that needs one writes it, and a route that lets a caller ask for one declares it in
-`allowedRelations`. When a method needs its own join, it parses the caller's filters and then
+query that needs one writes it, and a caller cannot ask for one from the URL. When a method needs its own join, it parses the caller's filters and then
 builds its own query:
 
 ```typescript

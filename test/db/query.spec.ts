@@ -230,7 +230,7 @@ describe('database/query (T-2.4)', () => {
 
     it('refuses an empty value and a repeated condition', () => {
       expect(codeOf(() => parseQuery(pg.user, { 'email:contains': '' }, options))).toBe('QUERY_EMPTY_VALUE')
-      expect(codeOf(() => parseQuery(pg.user, { 'roles:in': 'a,,b' }, options))).toBe('QUERY_EMPTY_VALUE')
+      expect(codeOf(() => parseQuery(pg.user, { 'email:in': 'a,,b' }, options))).toBe('QUERY_EMPTY_VALUE')
 
       // The same field and operator twice with no alias is ambiguous: silently keeping the last
       // one would give a caller narrowing a search a different result than the URL says.
@@ -255,8 +255,7 @@ describe('database/query (T-2.4)', () => {
       expect(codeOf(() => parseQuery(pg.user, { 'createdAt:eq': '1700000000000' }, options))).toBe('NO_ERROR')
     })
 
-    it('refuses a relation the route does not join', () => {
-      expect(codeOf(() => parseQuery(pg.user, { _relations: 'client' }, options))).toBe('QUERY_RELATION_NOT_ALLOWED')
+    it('refuses a filter through a relation', () => {
       expect(codeOf(() => parseQuery(pg.user, { 'client.name:eq': 'acme' }, options))).toBe(
         'QUERY_RELATION_NOT_ALLOWED'
       )
@@ -269,16 +268,16 @@ describe('database/query (T-2.4)', () => {
       expect(new PgDialect().sqlToQuery(parsed.where!).sql).toContain('ilike')
     })
 
-    it('offers the array and json operators', () => {
-      for (const operator of [
-        'arrayContains',
-        'arrayContainedBy',
-        'arrayOverlaps',
-        'jsonHasKey',
-        'jsonHasAllKeys',
-        'jsonHasAnyKey'
-      ]) {
-        expect(codeOf(() => parseQuery(pg.user, { [`roles:${operator}`]: 'admin' }, options))).toBe('NO_ERROR')
+    it('offers the array operators on an array and the json operators on a jsonb, not the other way round', () => {
+      const { tenant } = registryTables('public')
+      const code = (table: any, key: string) => codeOf(() => parseQuery(table, { [key]: 'admin' }, options))
+      for (const operator of ['arrayContains', 'arrayContainedBy', 'arrayOverlaps']) {
+        expect([operator, code(pg.user, `roles:${operator}`)]).toEqual([operator, 'NO_ERROR'])
+        expect([operator, code(tenant, `config:${operator}`)]).toEqual([operator, 'QUERY_OPERATOR_NOT_APPLICABLE'])
+      }
+      for (const operator of ['jsonHasKey', 'jsonHasAllKeys', 'jsonHasAnyKey']) {
+        expect([operator, code(tenant, `config:${operator}`)]).toEqual([operator, 'NO_ERROR'])
+        expect([operator, code(pg.user, `roles:${operator}`)]).toEqual([operator, 'QUERY_OPERATOR_NOT_APPLICABLE'])
       }
     })
 

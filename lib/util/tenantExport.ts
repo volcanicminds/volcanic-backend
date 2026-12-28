@@ -265,18 +265,13 @@ async function quotaWait(req: FastifyRequest, tenantId: string): Promise<number>
   const { max, windowSeconds } = exportQuota()
   const { manager, ctx } = assertGovernanceLog(req)
   const since = new Date(Date.now() - windowSeconds * 1000).toISOString()
-  const { records } = await manager.findQuery(ctx, {
-    action: 'tenant.exported',
-    outcome: 'intent',
-    actorKind: 'user',
-    tenantId,
-    'occurredAt:ge': since,
-    _sort: '-occurredAt',
-    _pageSize: String(max)
-  })
-  if (records.length < max) return 0
+  const counted = { action: 'tenant.exported', outcome: 'intent', actorKind: 'user', tenantId, 'occurredAt:ge': since }
+  // Counted, not listed: a page is clamped to the size clients are allowed, which can be below the quota.
+  if ((await manager.countQuery(ctx, counted)) < max) return 0
   // The newest `max` are in the window: the oldest of them leaving it frees one export.
-  const frees = new Date(records[max - 1].occurredAt).getTime() + windowSeconds * 1000
+  const { records } = await manager.findQuery(ctx, { ...counted, _sort: '-occurredAt', _page: String(max), _pageSize: '1', _count: 'false' })
+  if (!records.length) return 0
+  const frees = new Date(records[0].occurredAt).getTime() + windowSeconds * 1000
   return Math.max(1, Math.ceil((frees - Date.now()) / 1000))
 }
 

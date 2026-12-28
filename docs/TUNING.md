@@ -228,8 +228,8 @@ minutes old: `test/lib/schedules.spec.ts` fails if it trusts the list.
 ### List queries, 19 November 2026
 
 `executeFind` and `executeCount` keep their statements too, keyed by the shape of the query: the
-fields, operators, list lengths, `_logic` tree, `_withDeleted`, sort and projection, never a
-value. A client writes the shape, so the cache is bounded at 256 statements per table, least
+fields, operators, list lengths, `_logic` tree, `_withDeleted`, sort, whether there is an `_after`,
+and projection, never a value. A client writes the shape, so the cache is bounded at 256 statements per table, least
 recently used out first. A query carrying `extraWhere` is never kept, and neither is one whose
 column encodes a value as SQL. `test/db/queryCache.spec.ts` and `test/db/prepared.spec.ts` hold
 the data, security and per-container cases.

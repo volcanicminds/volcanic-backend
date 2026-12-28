@@ -31,25 +31,32 @@ export function fakeGovernanceLog(): FakeGovernanceLog {
         throw error
       }
     },
-    // The part of Magic Query the export's quota asks: equalities, `occurredAt:ge`, `_sort=-occurredAt`, `_pageSize`.
-    // An operator is named through the real catalogue, so a name Postgres would refuse is refused here too.
+    // The part of Magic Query the export's quota asks: `_sort=-occurredAt`, `_page` and `_pageSize`, the latter
+    // clamped as a list is.
     async findQuery(_ctx, query: Record<string, unknown> = {}) {
-      for (const key of Object.keys(query).filter((k) => k.includes(':'))) {
-        const [field, name] = key.split(':')
-        operatorFor(name)
-        if (`${field}:${name}` !== 'occurredAt:ge') throw new Error(`The fake governance log does not implement '${key}'`)
-      }
-      const since = query['occurredAt:ge'] ? new Date(String(query['occurredAt:ge'])).getTime() : -Infinity
-      const found = rows.filter(
-        (row: any) =>
-          new Date(row.occurredAt).getTime() >= since &&
-          Object.entries(query).every(([key, value]) => key.startsWith('_') || key.includes(':') || row[key] === value)
-      )
+      const found = matching(rows, query)
       if (query._sort === '-occurredAt') found.reverse()
-      return { headers: {}, records: query._pageSize ? found.slice(0, Number(query._pageSize)) : found } as any
+      const size = Math.min(Number(query._pageSize ?? Infinity), Number(process.env.VOLCANIC_MAX_PAGE_SIZE ?? 100))
+      const start = (Number(query._page ?? 1) - 1) * size
+      return { headers: {}, records: found.slice(start, start + size) } as any
     },
-    async countQuery() {
-      return rows.length
+    async countQuery(_ctx, query: Record<string, unknown> = {}) {
+      return matching(rows, query).length
     }
   }
+}
+
+/** Equalities and `occurredAt:ge`. An operator is named through the real catalogue, so a name it does not have is refused here too. */
+function matching(rows: any[], query: Record<string, unknown>): any[] {
+  for (const key of Object.keys(query).filter((k) => k.includes(':'))) {
+    const [field, name] = key.split(':')
+    operatorFor(name)
+    if (`${field}:${name}` !== 'occurredAt:ge') throw new Error(`The fake governance log does not implement '${key}'`)
+  }
+  const since = query['occurredAt:ge'] ? new Date(String(query['occurredAt:ge'])).getTime() : -Infinity
+  return rows.filter(
+    (row) =>
+      new Date(row.occurredAt).getTime() >= since &&
+      Object.entries(query).every(([key, value]) => key.startsWith('_') || key.includes(':') || row[key] === value)
+  )
 }

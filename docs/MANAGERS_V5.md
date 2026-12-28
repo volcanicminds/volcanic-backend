@@ -192,6 +192,8 @@ export interface TenantManagement {
 
   // ---- registry ----
   listTenants(ctx: ControlHandle, query?: VQuery): Promise<VFindResult<Tenant>>
+  /** Every active tenant, with no page clamp: the fleet migration, the purge and the jobs loop over it. */
+  listActiveTenants(ctx: ControlHandle): Promise<Tenant[]>
   getTenant(ctx: ControlHandle, id: string): Promise<Tenant | null>
   getTenantBySlug(ctx: ControlHandle, slug: string): Promise<Tenant | null>
   createTenant(ctx: ControlHandle, data: NewTenant): Promise<Tenant>

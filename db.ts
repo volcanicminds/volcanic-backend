@@ -14,8 +14,7 @@ import { createPostgresProvider } from './lib/database/adapters/postgres/index.j
 import { buildManagers } from './lib/database/managers/index.js'
 import { createMigrationRunner, type MigrationSet, type MigrationTarget } from './lib/database/migrations/runner.js'
 import { migrateFleet, type FleetOptions, type FleetResult } from './lib/database/migrations/fleet.js'
-import { createTenantManager } from './lib/database/managers/index.js'
-import type { ControlHandle, Tenant } from './types/global.js'
+import type { ControlHandle } from './types/global.js'
 import type { ContainerRef, DataLayerOptions } from './lib/database/ports.js'
 import path from 'path'
 import { fileURLToPath } from 'url'
@@ -29,7 +28,7 @@ export { encrypt, decrypt } from './lib/database/crypto.js'
 export { uuidv7 } from './lib/database/uuid.js'
 export * from './lib/database/migrations/runner.js'
 export * from './lib/database/migrations/fleet.js'
-export { purgeContainers, PURGE_PAGE_SIZE, type PurgeLayer, type PurgeTarget, type PurgeResult } from './lib/database/purge.js'
+export { purgeContainers, type PurgeLayer, type PurgeTarget, type PurgeResult } from './lib/database/purge.js'
 export { readMigrations, statementsOf } from './lib/database/migrations/files.js'
 export { PostgresProvider, type RawSql, type RawQuery } from './lib/database/adapters/postgres/index.js'
 export {
@@ -76,7 +75,10 @@ export async function start(options?: DataLayerOptions) {
     migrateTenants: (options: FleetOptions): Promise<FleetResult> =>
       migrateFleet(
         {
-          tenants: () => activeTenants(managers.tenantManager, provider),
+          tenants: async () =>
+            managers.tenantManager.listActiveTenants(
+              await (provider as { control(): ControlHandle | Promise<ControlHandle> }).control()
+            ),
           migrations,
           withContainerLock: (locator, fn) =>
             (provider as { withContainerLock<T>(l: string, f: () => Promise<T>): Promise<T | null> }).withContainerLock(
@@ -87,22 +89,6 @@ export async function start(options?: DataLayerOptions) {
         options
       ),
     shutdown: () => (provider as { shutdown(): Promise<void> }).shutdown()
-  }
-}
-
-/** Every active tenant, paged: a fleet is not something to read in one query. */
-async function activeTenants(
-  manager: ReturnType<typeof createTenantManager>,
-  provider: unknown
-): Promise<Tenant[]> {
-  const control = (await (provider as { control(): ControlHandle | Promise<ControlHandle> }).control()) as ControlHandle
-  const all: Tenant[] = []
-  const pageSize = 100
-  for (let page = 1; ; page++) {
-    const result = await manager.listTenants(control, { 'status:eq': 'active', _page: page, _pageSize: pageSize } as never)
-    const records = ((result as { records?: Tenant[] })?.records ?? []) as Tenant[]
-    all.push(...records)
-    if (records.length < pageSize) return all
   }
 }
 

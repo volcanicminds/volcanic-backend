@@ -1,4 +1,4 @@
-import { eq, isNull, and, ne, sql } from 'drizzle-orm'
+import { asc, eq, gt, isNull, and, ne, sql } from 'drizzle-orm'
 import type { TenantManagement, ControlHandle, Tenant, VQuery, TenantHandle } from '../../../types/global.js'
 import { executeFind } from '../query/index.js'
 import { control, table, column } from './runtime.js'
@@ -26,6 +26,9 @@ export interface TenantProvider {
 
 const NAME = 'tenantManager'
 
+/** The rows one statement of `listActiveTenants` reads. */
+const REGISTRY_BATCH = 500
+
 export function createTenantManager(provider: TenantProvider): TenantManagement {
   const registry = (ctx: unknown, what: string) => {
     const handle = control(ctx, `${NAME}.${what}`)
@@ -47,6 +50,28 @@ export function createTenantManager(provider: TenantProvider): TenantManagement 
     async listTenants(ctx: ControlHandle, query?: VQuery) {
       const { handle, tenant } = registry(ctx, 'listTenants')
       return (await executeFind(handle, tenant, (query ?? {}) as never)) as never
+    },
+
+    // Not a page of `listTenants`: the page size clients are allowed would cut the fleet short,
+    // and a tenant created or removed during the walk would shift the offsets of the others.
+    async listActiveTenants(ctx: ControlHandle) {
+      const { handle, tenant } = registry(ctx, 'listActiveTenants')
+      const id = column(tenant, 'id')
+      const statement = prepared(handle.db, tenant, 'activeAfter', () =>
+        handle.db
+          .select()
+          .from(tenant)
+          .where(and(eq(column(tenant, 'status'), 'active' as never), isNull(column(tenant, 'deletedAt')), gt(id, sql.placeholder('last'))))
+          .orderBy(asc(id))
+          .limit(REGISTRY_BATCH)
+      )
+      const all: Tenant[] = []
+      for (;;) {
+        // The empty string sorts before every id.
+        const batch = (await statement.execute({ last: all.at(-1)?.id ?? '' })) as Tenant[]
+        all.push(...batch)
+        if (batch.length < REGISTRY_BATCH) return all
+      }
     },
 
     // The two lookups of tenant resolution (lib/loader/tenant.ts), on every request: prepared.

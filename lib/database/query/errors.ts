@@ -8,6 +8,7 @@
 export type QueryErrorCode =
   | 'QUERY_UNKNOWN_FIELD'
   | 'QUERY_UNKNOWN_OPERATOR'
+  | 'QUERY_OPERATOR_NOT_APPLICABLE'
   | 'QUERY_INVALID_VALUE'
   | 'QUERY_EMPTY_VALUE'
   | 'QUERY_SENSITIVE_FIELD'
@@ -21,6 +22,8 @@ export type QueryErrorCode =
   | 'QUERY_DUPLICATE_CONDITION'
   | 'QUERY_WITH_DELETED_NOT_ALLOWED'
   | 'QUERY_INVALID_PAGE'
+  | 'QUERY_OFFSET_TOO_LARGE'
+  | 'QUERY_AFTER_NOT_ALLOWED'
 
 export class QueryError extends Error {
   readonly statusCode = 400

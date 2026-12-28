@@ -28,7 +28,8 @@ export default [
         'v-count',
         'v-page',
         'v-pageSize',
-        'v-pageCount'
+        'v-pageCount',
+        'v-hasMore'
       ],
       exposedHeaders: [
         'Accept',
@@ -42,7 +43,8 @@ export default [
         'v-count',
         'v-page',
         'v-pageSize',
-        'v-pageCount'
+        'v-pageCount',
+        'v-hasMore'
       ]
     }
   },

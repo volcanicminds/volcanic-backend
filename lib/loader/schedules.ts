@@ -27,7 +27,6 @@ import { activeTenant, lendTenant } from '../util/withTenant.js'
 // nothing is worse than a run that failed.
 //
 const MAX_CONCURRENCY = 16
-const TENANT_PAGE = 100
 /** The name of one job in a file's `jobs`, which follows the file's own in `<file>:<name>`. */
 const JOB_KEY = /^[A-Za-z0-9_-]+$/
 
@@ -228,7 +227,7 @@ async function everyTenant(
   fn: JobFunction,
   signal: AbortSignal
 ): Promise<void> {
-  const tenants = await activeTenants(tm, control)
+  const tenants = await tm.listActiveTenants(control as never)
   if (tenants.length === 0) {
     if (log.d) log.debug(`Job ${jobName}: no active tenant to run on`)
     return
@@ -275,24 +274,6 @@ async function everyTenant(
     throw new Error(
       `Job ${jobName} failed on ${failures.length} of ${tenants.length} tenants:\n  - ${failures.join('\n  - ')}`
     )
-  }
-}
-
-/** Every active tenant, paged: a fleet is not something to read in one query. */
-async function activeTenants(tm: TenantManagement, control: DataHandle): Promise<Tenant[]> {
-  const all: Tenant[] = []
-  for (let page = 1; ; page++) {
-    const result: any = await tm.listTenants(
-      control as never,
-      {
-        'status:eq': 'active',
-        _page: page,
-        _pageSize: TENANT_PAGE
-      } as never
-    )
-    const records: Tenant[] = result?.records ?? []
-    all.push(...records)
-    if (records.length < TENANT_PAGE) return all
   }
 }
 

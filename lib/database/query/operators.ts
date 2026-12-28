@@ -1,6 +1,7 @@
 import { sql, eq, ne, gt, gte, lt, lte, inArray, notInArray, isNull, isNotNull, between, not, type SQL } from 'drizzle-orm'
 import type { Column } from 'drizzle-orm'
 import { queryError } from './errors.js'
+import { coerce, kindOf, readBoolean, type ColumnKind } from './coerce.js'
 
 //
 // The operator catalogue (docs/MAGIC_QUERY_V5.md §4).
@@ -15,6 +16,9 @@ import { queryError } from './errors.js'
 // `render` writes the SQL from the bound shape alone, with `arg(i)` standing for the i-th value.
 // Whatever `render` writes differently must show in the `variant`, because two conditions with
 // the same operator and variant share a statement.
+//
+// Each operator also declares the kinds of column it `accepts`. Postgres has no such operator for
+// the others and answers with an error of its own, which a caller would read as a server fault.
 //
 export interface OperatorContext {
   column: Column
@@ -34,46 +38,20 @@ export type Arg = (index: number, column?: Column) => SQL
 
 export interface Operator {
   name: string
+  accepts: readonly ColumnKind[]
   bind(ctx: OperatorContext): Bound
   render(column: Column, variant: string, arg: Arg): SQL
 }
+
+const TEXT: readonly ColumnKind[] = ['text']
+/** The kinds with one value that has an order and an equality. */
+const SCALAR: readonly ColumnKind[] = ['text', 'integer', 'decimal', 'boolean', 'date', 'uuid', 'enum', 'time']
+const ANY: readonly ColumnKind[] = [...SCALAR, 'array', 'json', 'opaque']
 
 const LIKE_ESCAPE = /[\\%_]/g
 
 /** Escapes the wildcards of a LIKE pattern, so the `%` of `amount:contains=50%` is not a wildcard. */
 export const escapeLike = (value: string) => value.replace(LIKE_ESCAPE, (c) => `\\${c}`)
-
-/** Coercion is driven by the COLUMN, not by the shape of the string (docs/MAGIC_QUERY_V5.md §6). */
-export function coerce(column: Column, raw: string): unknown {
-  const type = column.dataType
-
-  if (type === 'boolean') {
-    const lower = raw.toLowerCase()
-    if (lower === 'true') return true
-    if (lower === 'false') return false
-    throw queryError('QUERY_INVALID_VALUE', `'${column.name}' is a boolean: use true or false`)
-  }
-
-  if (type === 'number') {
-    const n = Number(raw)
-    if (!Number.isFinite(n)) throw queryError('QUERY_INVALID_VALUE', `'${column.name}' is a number`)
-    return n
-  }
-
-  if (type === 'date') {
-    // All digits means epoch MILLISECONDS. Left to `new Date(string)`, '1500' would be the
-    // year 1500 and a client sending a timestamp would get eight centuries of nonsense back
-    // with no error.
-    const at = /^\d+$/.test(raw) ? new Date(Number(raw)) : new Date(raw)
-    if (Number.isNaN(at.getTime())) throw queryError('QUERY_INVALID_VALUE', `'${column.name}' is a date`)
-    return at
-  }
-
-  // Text and json keep the string as written: `code:eq=0042` must not lose its leading zeros,
-  // and on a text column the word `null` is the word, not SQL NULL. `:null=true` is how one
-  // asks for NULL, which is unambiguous and works on every column type.
-  return raw
-}
 
 const list = (ctx: OperatorContext): unknown[] => {
   const parts = ctx.raw.split(',')
@@ -84,10 +62,9 @@ const list = (ctx: OperatorContext): unknown[] => {
 }
 
 const boolValue = (ctx: OperatorContext): boolean => {
-  const lower = ctx.raw.toLowerCase()
-  if (lower === 'true') return true
-  if (lower === 'false') return false
-  throw queryError('QUERY_INVALID_VALUE', `'${ctx.column.name}' with this operator takes true or false`)
+  const value = readBoolean(ctx.raw)
+  if (value === undefined) throw queryError('QUERY_INVALID_VALUE', `'${ctx.column.name}' with this operator takes true or false`)
+  return value
 }
 
 const one = (value: unknown): Bound => ({ variant: '', values: [value], typed: false })
@@ -107,10 +84,19 @@ const patterns = {
 
 type PatternKind = keyof typeof patterns
 
+/** An odd number of trailing backslashes: Postgres refuses the pattern. */
+const OPEN_ESCAPE = /(?<!\\)(?:\\\\)*\\$/
+
 function textOperator(name: string, kind: PatternKind, insensitive: boolean, negated: boolean): Operator {
   return {
     name,
-    bind: (ctx) => one(patterns[kind](ctx.raw)),
+    accepts: TEXT,
+    bind: (ctx) => {
+      if (kind === 'like' && OPEN_ESCAPE.test(ctx.raw)) {
+        throw queryError('QUERY_INVALID_VALUE', `the pattern of '${ctx.column.name}' ends with an escape that escapes nothing`)
+      }
+      return one(patterns[kind](ctx.raw))
+    },
     render(column, _variant, arg) {
       const condition = insensitive ? likeInsensitive(column, arg(0)) : likeSensitive(column, arg(0))
       return negated ? (not(condition) as SQL) : condition
@@ -123,12 +109,14 @@ function textOperator(name: string, kind: PatternKind, insensitive: boolean, neg
 // array: the values go as ONE parameter, which the driver sends as an array literal.
 const arrayOperator = (name: string, operator: string): Operator => ({
   name,
+  accepts: ['array'],
   bind: (ctx) => one(ctx.raw.split(',')),
   render: (column, _variant, arg) => sql`${column} ${sql.raw(operator)} ${arg(0)}::text[]`
 })
 
 const jsonKeyOperator = (name: string, operator: string, many: boolean): Operator => ({
   name,
+  accepts: ['json'],
   bind: (ctx) => one(many ? ctx.raw.split(',') : ctx.raw),
   render: (column, _variant, arg) =>
     many ? sql`${column} ${sql.raw(operator)} ${arg(0)}::text[]` : sql`${column} ${sql.raw(operator)} ${arg(0)}`
@@ -136,6 +124,7 @@ const jsonKeyOperator = (name: string, operator: string, many: boolean): Operato
 
 const comparison = (name: string, compare: (column: Column, value: SQL) => SQL): Operator => ({
   name,
+  accepts: SCALAR,
   bind: (ctx) => ({ variant: '', values: [coerce(ctx.column, ctx.raw)], typed: true }),
   render: (column, _variant, arg) => compare(column, arg(0, column))
 })
@@ -143,6 +132,7 @@ const comparison = (name: string, compare: (column: Column, value: SQL) => SQL):
 /** A list: its length is the variant, since `in ($1, $2)` and `in ($1, $2, $3)` are two statements. */
 const membership = (name: string, negated: boolean): Operator => ({
   name,
+  accepts: SCALAR,
   bind: (ctx) => {
     const values = list(ctx)
     return { variant: String(values.length), values, typed: true }
@@ -156,6 +146,7 @@ const membership = (name: string, negated: boolean): Operator => ({
 /** The range separator is `..`: with `:` an ISO timestamp would split the condition apart. */
 const range = (name: string, negated: boolean): Operator => ({
   name,
+  accepts: SCALAR,
   bind: (ctx) => {
     const parts = ctx.raw.split('..')
     if (parts.length !== 2 || !parts[0] || !parts[1]) {
@@ -171,9 +162,15 @@ const range = (name: string, negated: boolean): Operator => ({
 
 export const OPERATORS: Record<string, Operator> = {
   // null and empty
-  null: { name: 'null', bind: flag, render: (column, variant) => (variant === 'true' ? isNull(column) : isNotNull(column)) },
+  null: {
+    name: 'null',
+    accepts: ANY,
+    bind: flag,
+    render: (column, variant) => (variant === 'true' ? isNull(column) : isNotNull(column))
+  },
   empty: {
     name: 'empty',
+    accepts: TEXT,
     bind: flag,
     render: (column, variant) => (variant === 'true' ? eq(column, '' as never) : ne(column, '' as never))
   },
@@ -181,9 +178,15 @@ export const OPERATORS: Record<string, Operator> = {
   // equality and set membership
   eq: comparison('eq', (column, value) => eq(column, value)),
   neq: comparison('neq', (column, value) => ne(column, value)),
-  eqi: { name: 'eqi', bind: (ctx) => one(escapeLike(ctx.raw)), render: (column, _variant, arg) => likeInsensitive(column, arg(0)) },
+  eqi: {
+    name: 'eqi',
+    accepts: TEXT,
+    bind: (ctx) => one(escapeLike(ctx.raw)),
+    render: (column, _variant, arg) => likeInsensitive(column, arg(0))
+  },
   neqi: {
     name: 'neqi',
+    accepts: TEXT,
     bind: (ctx) => one(escapeLike(ctx.raw)),
     render: (column, _variant, arg) => not(likeInsensitive(column, arg(0))) as SQL
   },
@@ -216,8 +219,7 @@ for (const kind of ['contains', 'starts', 'ends', 'like'] as PatternKind[]) {
 }
 
 export function operatorFor(name: string): Operator {
-  const operator = OPERATORS[name]
-  if (!operator) {
+  if (!Object.hasOwn(OPERATORS, name)) {
     // Names are matched exactly, case included, and the catalogue is not all lowercase
     // (`arrayContains`, `jsonHasKey`): the rule is exactness, and the helpful answer to a
     // wrongly cased name is the name it was meant to be.
@@ -229,5 +231,24 @@ export function operatorFor(name: string): Operator {
         : `'${name}' is not an operator (names are matched exactly, case included)`
     )
   }
-  return operator
+  return OPERATORS[name]
+}
+
+/** Binds the value of a condition, once the column is of a kind the operator accepts. */
+export function bindCondition(operator: Operator, field: string, ctx: OperatorContext): Bound {
+  const kind = kindOf(ctx.column)
+  if (!operator.accepts.includes(kind)) {
+    const usable = Object.values(OPERATORS).filter((o) => o.accepts.includes(kind))
+    throw queryError(
+      'QUERY_OPERATOR_NOT_APPLICABLE',
+      `'${operator.name}' does not apply to the type of '${field}', which takes ${usable.map((o) => o.name).join(', ')}`
+    )
+  }
+  refuseNul(field, ctx.raw)
+  return operator.bind(ctx)
+}
+
+/** Postgres stores no NUL in any type and fails the statement that carries one. */
+export function refuseNul(field: string, raw: string): void {
+  if (raw.includes('\0')) throw queryError('QUERY_INVALID_VALUE', `the value of '${field}' contains a NUL character`)
 }

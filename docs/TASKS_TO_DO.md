@@ -1,7 +1,7 @@
 # volcanic-backend, piano operativo
 
-Ultimo aggiornamento: 28 dicembre 2026, fase 4 dalla revisione del codice; 2 dicembre 2026, piano
-creato.
+Ultimo aggiornamento: 29 dicembre 2026, chiusa la 4.6; 28 dicembre 2026, fase 4 dalla revisione del
+codice; 2 dicembre 2026, piano creato.
 
 ## Contesto
 
@@ -146,15 +146,21 @@ che possiede la tabella.
   - [ ] CORE-27: `Dockerfile.prod` installa solo ciò che il pacchetto usa.
   - [ ] DATA-14: password del database fuori dalla riga di comando.
   - [ ] DATA-19: l'esportazione non tocca colonne e valori che contengono il nome dello schema.
-- [ ] **4.6 Query e paginazione.** Una query malformata è un errore di chi chiama, e una lista si
+- [x] **4.6 Query e paginazione.** Una query malformata è un errore di chi chiama, e una lista si
   sfoglia senza saltare righe. Verifica: `npm run test:lib` e `npm run test:db` verdi con i casi
   nuovi.
-  - [ ] DATA-3: i cicli interni sui tenant leggono tutte le pagine.
-  - [ ] DATA-4: ordinamento stabile fra le pagine.
-  - [ ] DATA-8: le query malformate rispondono 400.
-  - [ ] DATA-15: date e numeri nei soli formati dichiarati.
-  - [ ] DATA-16: totale disattivabile, tetto allo scorrimento, paginazione a cursore.
-  - [ ] DATA-22: descrizione e comportamento delle query coincidono.
+  - [x] DATA-3: i cicli interni sui tenant leggono tutte le pagine.
+  - [x] DATA-4: ordinamento stabile fra le pagine.
+  - [x] DATA-8: le query malformate rispondono 400.
+  - [x] DATA-15: date e numeri nei soli formati dichiarati.
+  - [x] DATA-16: totale disattivabile, tetto allo scorrimento, paginazione a cursore.
+  - [x] DATA-22: descrizione e comportamento delle query coincidono.
+  - 29 dicembre 2026: `test:lib` 836 prove verdi, `test:db` 293 (24 saltate, chiedono
+    `DATABASE_URL`), `test:migrations` 22 (19 saltate), `check-all` verde. Gli script della prova
+    danno l'esito opposto: con una pagina da 3 lo spurgo visita 9 contenitori su 9, e 600 righe con
+    lo stesso valore di ordinamento escono tutte e 600, una volta sola. Otto difetti piantati nel
+    codice, tutti colti dalle prove. Non eseguito su Postgres: `test:e2e:mt:pg`.
+  - Un progetto con un `tenantManager` proprio deve implementare `listActiveTenants`.
 - [ ] **4.7 Pool, migrazioni e connessioni.** Un pool in uso non si chiude, una migrazione mancante
   si vede, nessuna attesa è infinita. Verifica: `npm run test:lib`, `npm run test:db` e `npm run
   test:migrations` verdi con i casi nuovi; pool e lock su Postgres 18 in Docker.

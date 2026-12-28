@@ -146,6 +146,7 @@ where it is used without passing through the configuration at all.
 | `TENANT_EXPORT_WINDOW` | `3600` | seconds of the window `TENANT_EXPORT_MAX` counts in | no key |
 | `TENANT_EXPORT_RETENTION_DAYS` | unset, off | days a package of an export slot stays on the server before the hourly `exportRetention` job removes it, with a `tenant.export_expired` event. Runs only with a value above zero **and** `scheduler: true`; with either missing it stays off and a start with tenants logs a WARN. 7 is a sensible value. A package of a destruction is never removed, and a package on the server is not a backup (API_V5 §6.3) | no key |
 | `VOLCANIC_MAX_PAGE_SIZE` | `100` | Magic Query page-size clamp | no key: read by the query layer |
+| `VOLCANIC_MAX_OFFSET` | `100000` | rows a Magic Query page may skip, 1000 to 1000000000. Past it the query responds 400 `QUERY_OFFSET_TOO_LARGE`, and `_after` walks the list instead (MAGIC_QUERY_V5 §2.1) | no key: read by the query layer. The `maxOffset` of a route wins |
 | `CORS_ORIGINS` | — | **required in production**: comma-separated allowlist | `origin` of the `cors` entry in `config/plugins.ts` |
 | `HIDE_ERROR_DETAILS` | `true` in production | honoured by every error path, `onError` included | no key |
 | `BODY_LIMIT` | `1048576` | bytes of the largest request body Fastify parses; also the default `fileSize` of a multipart upload, which additionally caps `files` at 10, `fields` at 50 and `parts` at 60 unless `options.limits` of the `multipart` entry says otherwise | no key |

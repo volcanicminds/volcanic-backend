@@ -72,7 +72,7 @@ const TOKEN_METHODS = [
 const TRACKING_METHODS = ['retrieveBy', 'addChange'] as const
 
 const TENANT_METHODS = [
-  'listTenants', 'getTenant', 'getTenantBySlug', 'createTenant', 'updateTenant',
+  'listTenants', 'listActiveTenants', 'getTenant', 'getTenantBySlug', 'createTenant', 'updateTenant',
   'suspendTenant', 'restoreTenant', 'softDeleteTenant', 'markTenantMoved', 'markTenantDestroyed',
   'openContainer', 'closeContainer', 'migrateContainer', 'exportContainer',
   'destroyContainer', 'inspectContainer'

@@ -1,23 +1,24 @@
+//
+// The reserved parameters of a Magic Query (docs/MAGIC_QUERY_V5.md §2). All strings, numbers and
+// flags included: a tighter type would answer a wrong value with a generic FST_ERR_VALIDATION
+// before the query layer can refuse it with its own QUERY_* code.
+//
 export const getQueryParamsSchema = {
   $id: 'getQueryParamsSchema',
   type: 'object',
   nullable: true,
   properties: {
-    page: {
-      type: 'number',
-      description: 'Page **number** (default 1)'
+    _page: { type: 'string', description: 'Page **number**, from 1 (default 1)' },
+    _pageSize: { type: 'string', description: 'Page **size**, clamped to the maximum of the route (default 25)' },
+    _after: {
+      type: 'string',
+      description: 'The primary key of the last row already read: the page starts after it. Only when the order is the primary key'
     },
-    pageSize: {
-      type: 'number',
-      description: 'Page **size** (default 25)'
-    },
-    sort: {
-      type: 'array',
-      description:
-        'Sorting **order** (default ascending).<br/>\
-        Otherwise, use the postfix `:desc` or `:asc` (like `&sort=myfield:desc`)',
-      items: { type: 'string' }
-    }
+    _sort: { type: 'string', description: 'Fields to sort by, comma separated, `-` for descending (like `_sort=-createdAt,email`)' },
+    _fields: { type: 'string', description: 'Fields to return, comma separated (default all)' },
+    _count: { type: 'string', description: '`false` skips the exact total: `v-hasMore` says whether another page follows (default `true`)' },
+    _logic: { type: 'string', description: 'How the conditions combine, by alias (like `_logic=(a OR b)`; default all in AND)' },
+    _withDeleted: { type: 'string', description: '`true` includes soft-deleted rows, where the route allows it (default `false`)' }
   }
 }
 

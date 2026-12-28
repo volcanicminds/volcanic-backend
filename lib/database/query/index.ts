@@ -1,13 +1,16 @@
-import { and, or, not, asc, desc, isNull, is, sql, Param, SQL, getTableColumns, type Column, type Table } from 'drizzle-orm'
+import { and, or, not, asc, desc, gt, lt, isNull, is, sql, Param, SQL, getTableColumns, type Column, type Table } from 'drizzle-orm'
+import { getTableConfig, type PgTable } from 'drizzle-orm/pg-core'
 import { queryError } from './errors.js'
-import { operatorFor, type Bound, type Operator } from './operators.js'
+import { bindCondition, operatorFor, refuseNul, type Bound, type Operator } from './operators.js'
+import { coerce, readBoolean } from './coerce.js'
 import { parseLogic, aliasesOf, DEFAULT_LOGIC_LIMITS, type LogicLimits, type LogicNode } from './logic.js'
 import { envInt } from '../env.js'
 import { prepared } from '../prepared.js'
 import type { RuntimeHandle } from '../managers/runtime.js'
 
 export * from './errors.js'
-export { escapeLike, coerce, OPERATORS } from './operators.js'
+export { coerce } from './coerce.js'
+export { escapeLike, OPERATORS } from './operators.js'
 
 //
 // The Magic Query: from a query string to a query (docs/MAGIC_QUERY_V5.md).
@@ -25,7 +28,11 @@ export { escapeLike, coerce, OPERATORS } from './operators.js'
 // selected columns), with every value bound at execution. A query with `extraWhere` is never
 // kept: its condition comes from the route, and the shape cannot tell one apart from another.
 //
-export const RESERVED = ['_page', '_pageSize', '_sort', '_fields', '_relations', '_logic', '_withDeleted'] as const
+// An order always ends with the primary key. Rows that tie on what `_sort` names have no order of
+// their own, and Postgres is free to return them differently for each page: without the key a row
+// shows on two pages and another on none.
+//
+export const RESERVED = ['_page', '_pageSize', '_after', '_sort', '_fields', '_count', '_logic', '_withDeleted'] as const
 
 export const DEFAULT_SENSITIVE_FIELDS = [
   'password',
@@ -39,8 +46,9 @@ export interface QueryOptions {
   sensitiveFields?: string[]
   maxPageSize?: number
   defaultPageSize?: number
+  /** The rows a page may skip. The database reads every one of them to throw it away. */
+  maxOffset?: number
   allowWithDeleted?: boolean
-  allowedRelations?: string[]
   logicLimits?: LogicLimits
   /**
    * A condition the caller cannot relax: row-level security, a scope, a soft ownership rule.
@@ -54,6 +62,7 @@ export interface QueryOptions {
 }
 
 export interface ParsedQuery {
+  /** The filter and, with `_after`, the cursor: a total counted with it is what is left, not what matches. */
   where?: SQL
   orderBy: SQL[]
   limit: number
@@ -61,7 +70,8 @@ export interface ParsedQuery {
   page: number
   pageSize: number
   fields: string[] | null
-  relations: string[]
+  /** False when the caller asked for no total, with `_count=false`. */
+  withTotal: boolean
   withDeleted: boolean
 }
 
@@ -80,7 +90,10 @@ type Condition = {
 interface QueryPlan {
   conditions: Condition[]
   tree: LogicNode | null
+  /** What `_sort` names, then the columns of the primary key it does not. */
   sort: { column: Column; descending: boolean }[]
+  /** The row `_after` names, by its primary key: the page starts past it. */
+  cursor: { column: Column; descending: boolean; value: unknown } | null
   deletedAt?: Column
   extraWhere?: SQL
   limit: number
@@ -88,7 +101,7 @@ interface QueryPlan {
   page: number
   pageSize: number
   fields: string[] | null
-  relations: string[]
+  withTotal: boolean
   withDeleted: boolean
   /** Everything the WHERE text depends on and no value; null when the statement must not be kept. */
   whereKey: string | null
@@ -110,6 +123,21 @@ function projectionOf(table: Table, fields: string[] | null, options: QueryOptio
   return Object.fromEntries(Object.entries(columns).filter(([name]) => wanted(name)))
 }
 
+const primaryKeys = new WeakMap<Table, Column[]>()
+
+/** The primary key of a table, read from its definition: one column, several, or none. */
+function primaryKeyOf(table: Table): Column[] {
+  const known = primaryKeys.get(table)
+  if (known) return known
+  const { columns, primaryKeys: composite } = getTableConfig(table as PgTable)
+  // By name: a composite key carries its own copies of the columns, not the ones of the table.
+  const names = new Set(composite.flatMap((key) => key.columns.map((column) => column.name)))
+  const key: Column[] = columns.filter((column) => column.primary || names.has(column.name))
+  primaryKeys.set(table, key)
+  return key
+}
+
+const WHOLE = /^\d+$/
 const ALIAS_SUFFIX = /\[([A-Za-z_][A-Za-z0-9_]{0,31})\]$/
 
 function planQuery(table: Table, params: Record<string, unknown>, options: QueryOptions): QueryPlan {
@@ -126,52 +154,89 @@ function planQuery(table: Table, params: Record<string, unknown>, options: Query
     if (sensitive.has(name)) {
       throw queryError('QUERY_SENSITIVE_FIELD', `'${name}' cannot be used in a query`)
     }
-    const found = columns[name]
-    if (!found) throw queryError('QUERY_UNKNOWN_FIELD', `'${name}' is not a field of this resource`)
-    return found
+    if (!Object.hasOwn(columns, name)) throw queryError('QUERY_UNKNOWN_FIELD', `'${name}' is not a field of this resource`)
+    return columns[name]
   }
 
   // --- reserved parameters ---------------------------------------------------------
-  const page = Math.trunc(Number(params._page ?? 1))
-  if (!Number.isFinite(page) || page < 1) throw queryError('QUERY_INVALID_PAGE', '_page starts at 1')
+  const reserved = (name: (typeof RESERVED)[number]): string | undefined => {
+    const value = params[name]
+    if (Array.isArray(value)) throw queryError('QUERY_DUPLICATE_CONDITION', `'${name}' appears more than once`)
+    return value === undefined || value === null ? undefined : String(value)
+  }
+  const whole = (name: '_page' | '_pageSize', fallback: number): number => {
+    const raw = reserved(name) ?? String(fallback)
+    if (!WHOLE.test(raw) || Number(raw) < 1) throw queryError('QUERY_INVALID_PAGE', `${name} is a whole number, from 1`)
+    return Number(raw)
+  }
+  const flag = (name: '_withDeleted' | '_count', fallback: boolean): boolean => {
+    const raw = reserved(name)
+    const value = raw === undefined ? fallback : readBoolean(raw)
+    if (value === undefined) throw queryError('QUERY_INVALID_VALUE', `${name} takes true or false`)
+    return value
+  }
+  const names = (name: '_fields' | '_sort'): string[] =>
+    (reserved(name) ?? '')
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean)
 
-  const requested = Math.trunc(Number(params._pageSize ?? options.defaultPageSize ?? 25))
-  if (!Number.isFinite(requested) || requested < 1) throw queryError('QUERY_INVALID_PAGE', '_pageSize must be positive')
+  const page = whole('_page', 1)
   // Clamped rather than refused: it is a resource guard, and the applied value travels back
   // in the `v-pageSize` header so a client can see what happened.
-  const pageSize = Math.min(requested, maxPageSize)
+  const pageSize = Math.min(whole('_pageSize', options.defaultPageSize ?? 25), maxPageSize)
 
-  const withDeleted = String(params._withDeleted ?? 'false').toLowerCase() === 'true'
+  // Refused rather than clamped: a page answered in place of the one asked would repeat rows. The
+  // minimum of the variable leaves room for the pages the package itself asks for.
+  const maxOffset = options.maxOffset ?? envInt('VOLCANIC_MAX_OFFSET', 100_000, { min: 1_000, max: 1_000_000_000 })
+  const offset = (page - 1) * pageSize
+  if (offset > maxOffset) {
+    throw queryError(
+      'QUERY_OFFSET_TOO_LARGE',
+      `this page skips more than ${maxOffset} rows: narrow the filter, or walk the list by its primary key with _after`
+    )
+  }
+
+  const withTotal = flag('_count', true)
+  const withDeleted = flag('_withDeleted', false)
   if (withDeleted && !options.allowWithDeleted) {
     throw queryError('QUERY_WITH_DELETED_NOT_ALLOWED', 'this route does not allow reading deleted rows')
   }
 
-  const relations = String(params._relations ?? '')
-    .split(',')
-    .map((r) => r.trim())
-    .filter(Boolean)
-  for (const relation of relations) {
-    if (!options.allowedRelations?.includes(relation)) {
-      throw queryError('QUERY_RELATION_NOT_ALLOWED', `'${relation}' is not a relation this route joins`)
-    }
-  }
-
-  const fields = String(params._fields ?? '')
-    .split(',')
-    .map((f) => f.trim())
-    .filter(Boolean)
+  const fields = names('_fields')
   for (const field of fields) column(field)
 
   const sort: QueryPlan['sort'] = []
   const sortNames: string[] = []
-  for (const raw of String(params._sort ?? '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean)) {
+  for (const raw of names('_sort')) {
     const descending = raw.startsWith('-')
     const name = descending ? raw.slice(1) : raw
     sort.push({ column: column(name), descending })
     sortNames.push(descending ? `-${name}` : name)
+  }
+
+  const primaryKey = primaryKeyOf(table)
+  const after = reserved('_after')
+  let cursor: QueryPlan['cursor'] = null
+  if (after !== undefined) {
+    const [key] = primaryKey
+    const keyName = Object.keys(columns).find((name) => columns[name] === key)
+    if (primaryKey.length !== 1 || !keyName || sensitive.has(keyName)) {
+      throw queryError('QUERY_AFTER_NOT_ALLOWED', '_after needs a primary key of one column that a query may name')
+    }
+    if (sort.length > 1 || (sort.length === 1 && sort[0].column !== key)) {
+      throw queryError('QUERY_AFTER_NOT_ALLOWED', `_after follows the primary key: use no _sort, or '${keyName}' or '-${keyName}'`)
+    }
+    if (page !== 1) throw queryError('QUERY_AFTER_NOT_ALLOWED', '_after already says where the page starts: use it without _page')
+    if (after === '') throw queryError('QUERY_EMPTY_VALUE', `'_after' has no value`)
+    refuseNul('_after', after)
+    cursor = { column: key, descending: sort[0]?.descending ?? false, value: coerce(key, after) }
+  }
+
+  // The direction of the last term, so an index on (that column, key) serves the order both ways.
+  const descending = sort.at(-1)?.descending ?? false
+  for (const key of primaryKey) {
+    if (!sort.some((term) => term.column === key)) sort.push({ column: key, descending })
   }
 
   // --- conditions ------------------------------------------------------------------
@@ -185,12 +250,14 @@ function planQuery(table: Table, params: Record<string, unknown>, options: Query
     const aliasMatch = key.match(ALIAS_SUFFIX)
     const explicitAlias = !!aliasMatch
     const bare = explicitAlias ? key.replace(ALIAS_SUFFIX, '') : key
-    const [fieldName, operatorName = 'eq'] = bare.split(':')
+    const colon = bare.indexOf(':')
+    const fieldName = colon < 0 ? bare : bare.slice(0, colon)
+    const operatorName = colon < 0 ? 'eq' : bare.slice(colon + 1)
     const alias = aliasMatch ? aliasMatch[1] : bare
 
     if (fieldName.includes('.')) {
       const [relation] = fieldName.split('.')
-      throw queryError('QUERY_RELATION_NOT_ALLOWED', `filtering through '${relation}' requires the route to join it`)
+      throw queryError('QUERY_RELATION_NOT_ALLOWED', `a query filters on the fields of its own resource, not through '${relation}'`)
     }
 
     //
@@ -212,7 +279,9 @@ function planQuery(table: Table, params: Record<string, unknown>, options: Query
       )
     }
 
-    const raw = value === undefined || value === null ? '' : String(value)
+    // An in-process caller may pass a Date, which a string conversion would write in a form no column reads.
+    const isDate = value instanceof Date && !Number.isNaN(value.getTime())
+    const raw = value === undefined || value === null ? '' : isDate ? value.toISOString() : String(value)
     if (raw === '') throw queryError('QUERY_EMPTY_VALUE', `'${fieldName}' has no value`)
 
     // Two DIFFERENT keys can still reduce to the same condition once an alias suffix is
@@ -229,15 +298,16 @@ function planQuery(table: Table, params: Record<string, unknown>, options: Query
 
     const operator = operatorFor(operatorName)
     const target = column(fieldName)
-    const bound = operator.bind({ column: target, raw })
+    const bound = bindCondition(operator, fieldName, { column: target, raw })
     conditions.push({ alias, explicitAlias, field: fieldName, column: target, operator, bound, first: valueCount })
     valueCount += bound.values.length
   }
 
   // --- combination -----------------------------------------------------------------
   let tree: LogicNode | null = null
-  if (params._logic) {
-    tree = parseLogic(String(params._logic), limits)
+  const logic = reserved('_logic')
+  if (logic) {
+    tree = parseLogic(logic, limits)
     const used = aliasesOf(tree)
     const defined = new Set(conditions.map((c) => c.alias))
 
@@ -268,6 +338,10 @@ function planQuery(table: Table, params: Record<string, unknown>, options: Query
       if (condition.bound.typed && is(condition.column.mapToDriverValue(value), SQL)) bindable = false
     })
   }
+  if (cursor) {
+    values.after = cursor.value
+    if (is(cursor.column.mapToDriverValue(cursor.value), SQL)) bindable = false
+  }
 
   const index = new Map(conditions.map((c, i) => [c.alias, i]))
   const whereKey =
@@ -279,14 +353,15 @@ function planQuery(table: Table, params: Record<string, unknown>, options: Query
     conditions,
     tree,
     sort,
+    cursor,
     deletedAt: columns['deletedAt'],
     extraWhere: options.extraWhere,
     limit: pageSize,
-    offset: (page - 1) * pageSize,
+    offset,
     page,
     pageSize,
     fields: fields.length ? fields : null,
-    relations,
+    withTotal,
     withDeleted,
     whereKey,
     sortKey: sortNames.join(','),
@@ -301,7 +376,19 @@ function shapeOf(node: LogicNode, index: Map<string, number>): string {
   return `${node.type}(${shapeOf(node.left, index)},${shapeOf(node.right, index)})`
 }
 
-/** The WHERE of a plan: with its values, or with placeholders for a statement that is kept. */
+/**
+ * The WHERE of a page: the filter, then the row the page starts after. The filter alone is what a
+ * total counts.
+ */
+function pageWhereOf(plan: QueryPlan, placeholders: boolean): SQL | undefined {
+  const where = whereOf(plan, placeholders)
+  if (!plan.cursor) return where
+  const { column, descending, value } = plan.cursor
+  const edge = new Param(placeholders ? sql.placeholder('after') : value, column).getSQL()
+  return and(where, descending ? lt(column, edge) : gt(column, edge))
+}
+
+/** The filter of a plan: with its values, or with placeholders for a statement that is kept. */
 function whereOf(plan: QueryPlan, placeholders: boolean): SQL | undefined {
   const byAlias = new Map<string, SQL>()
   const all: SQL[] = []
@@ -344,33 +431,32 @@ function build(node: LogicNode, byAlias: Map<string, SQL>): SQL {
 export function parseQuery(table: Table, params: Record<string, unknown>, options: QueryOptions = {}): ParsedQuery {
   const plan = planQuery(table, params, options)
   return {
-    where: whereOf(plan, false),
+    where: pageWhereOf(plan, false),
     orderBy: orderOf(plan),
     limit: plan.limit,
     offset: plan.offset,
     page: plan.page,
     pageSize: plan.pageSize,
     fields: plan.fields,
-    relations: plan.relations,
+    withTotal: plan.withTotal,
     withDeleted: plan.withDeleted
   }
 }
 
 export interface FindResult<T> {
   records: T[]
-  headers: Record<string, number>
+  headers: Record<string, number | string>
 }
 
 /** The pagination headers: clients depend on them. */
 export function headersFor(parsed: Pick<ParsedQuery, 'page' | 'pageSize'>, count: number, total: number): Record<string, number> {
-  return {
-    'v-count': count,
-    'v-total': total,
-    'v-page': parsed.page,
-    'v-pageSize': parsed.pageSize,
-    'v-pageCount': parsed.pageSize ? Math.ceil(total / parsed.pageSize) : 1
-  }
+  return { 'v-count': count, 'v-page': parsed.page, 'v-pageSize': parsed.pageSize, ...totalHeaders(parsed.pageSize, total) }
 }
+
+const totalHeaders = (pageSize: number, total: number) => ({
+  'v-total': total,
+  'v-pageCount': pageSize ? Math.ceil(total / pageSize) : 1
+})
 
 /**
  * Runs the query. The handle decides the container; this function never chooses one, and there
@@ -385,23 +471,41 @@ export async function executeFind<T>(
   const plan = planQuery(table, params, options)
   const projection = projectionOf(table, plan.fields, options)
 
+  // Without a total, or past a cursor, the total does not tell whether another page follows: one
+  // row more than the page does, and it is not returned.
+  const looksAhead = !plan.withTotal || plan.cursor !== null
+  const limit = looksAhead ? plan.limit + 1 : plan.limit
+
   const select = (placeholders: boolean) => {
     let query = handle.db.select(projection).from(table)
-    const where = whereOf(plan, placeholders)
+    const where = pageWhereOf(plan, placeholders)
     if (where) query = query.where(where)
     const orderBy = orderOf(plan)
     if (orderBy.length) query = query.orderBy(...orderBy)
     return placeholders
       ? query.limit(sql.placeholder('limit')).offset(sql.placeholder('offset'))
-      : query.limit(plan.limit).offset(plan.offset)
+      : query.limit(limit).offset(plan.offset)
   }
 
-  const records: unknown[] =
+  const shape = `${plan.whereKey}:${plan.sortKey}:${plan.cursor ? 'after' : ''}:${Object.keys(projection).join(',')}`
+  const rows: unknown[] =
     plan.whereKey === null
       ? await select(false)
-      : await prepared(handle.db, table, `find:${plan.whereKey}:${plan.sortKey}:${Object.keys(projection).join(',')}`, () =>
-          select(true)
-        ).execute({ ...plan.values, limit: plan.limit, offset: plan.offset })
+      : await prepared(handle.db, table, `find:${shape}`, () => select(true)).execute({ ...plan.values, limit, offset: plan.offset })
+
+  if (looksAhead) {
+    const records = rows.slice(0, plan.limit)
+    const headers = {
+      'v-count': records.length,
+      // Past a cursor the page has no number.
+      ...(plan.cursor ? {} : { 'v-page': plan.page }),
+      'v-pageSize': plan.pageSize,
+      ...(plan.withTotal ? totalHeaders(plan.pageSize, await countPlan(handle, table, plan)) : {}),
+      'v-hasMore': String(rows.length > plan.limit)
+    }
+    return { records: records as T[], headers }
+  }
+  const records = rows
 
   // A page shorter than the limit is the last one, so the rows before it and on it are all
   // there are. An empty page past the first proves nothing (the rows may all be before it),

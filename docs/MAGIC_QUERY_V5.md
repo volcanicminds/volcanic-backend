@@ -21,7 +21,7 @@ Two kinds of parameter, and nothing else:
 
 | Kind | Form | Meaning |
 |---|---|---|
-| **Reserved** | starts with `_` | how to page, sort, project, join, combine |
+| **Reserved** | starts with `_` | how to page, sort, project, count, combine |
 | **Filter** | `field[:operator][alias]=value` | a condition on a column |
 
 **Every reserved parameter starts with `_`.** In v4 some did (`_logic`) and some did not
@@ -35,17 +35,50 @@ a column.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `_page` | `1` | page number, **1-based**. `_page=0` or negative responds 400 |
-| `_pageSize` | `25` | rows per page. Clamped to `maxPageSize` (default 100, configurable per app or via `VOLCANIC_MAX_PAGE_SIZE`). The applied value is reported in the `v-pageSize` response header |
-| `_sort` | none | comma-separated fields; a leading `-` means descending: `_sort=-createdAt,name`. An unknown field responds **400** |
+| `_page` | `1` | page number, **1-based**. Anything but a whole number from 1 responds 400. A page past the offset ceiling responds 400 too, see section 2.1 |
+| `_pageSize` | `25` | rows per page, a whole number from 1. Clamped to `maxPageSize` (default 100, configurable per app or via `VOLCANIC_MAX_PAGE_SIZE`). The applied value is reported in the `v-pageSize` response header |
+| `_sort` | none | comma-separated fields; a leading `-` means descending: `_sort=-createdAt,name`. An unknown field responds **400**. The primary key always closes the order, see section 2.1 |
+| `_after` | none | the primary key of the last row already read: the page starts after it, see section 2.1 |
+| `_count` | `true` | `false` skips the exact total, see section 2.1. Any other value responds 400 |
 | `_fields` | all but the sensitive | comma-separated projection, applied to the select: `_fields=id,name` returns those two. An unknown or sensitive field responds **400**. A sensitive field is never selected, with or without `_fields`, so no caller receives it |
-| `_relations` | none | comma-separated relations to join, dot-notation for depth: `_relations=client,client.address`. A relation the route does not allow responds **400** |
 | `_logic` | none | boolean expression over aliased conditions, see section 5 |
 | `_withDeleted` | `false` | include soft-deleted rows. Allowed **only** if the route declares `allowWithDeleted: true`, otherwise 400 |
 
 Removed from v4: `page`, `pageSize`, `sort`, `skip`, `take`. `skip`/`take` do not come back
 under a new name: page and page size describe the same thing and having both invites two
 answers to one question.
+
+A reserved parameter written twice responds 400 (`QUERY_DUPLICATE_CONDITION`). On a route that
+declares `getQueryParamsSchema` as its query string, the validation of the route refuses the
+repetition first, with a 400 `FST_ERR_VALIDATION`.
+
+### 2.1 Paging
+
+**Every row is on exactly one page.** Rows that tie on the fields of `_sort` have no order between
+them, and the database may return them differently for each page. The primary key therefore closes
+every order, in the direction of the last field of `_sort`, ascending when there is no `_sort`. It
+is read from the table: whatever its name, and every column of a composite one. A table without a
+primary key has no such order, and its `_sort` must name fields that are unique together.
+
+**The offset has a ceiling.** The database reads every row a page skips. A page that skips more
+than `maxOffset` rows (the route's option, else `VOLCANIC_MAX_OFFSET`, default 100000) responds 400
+`QUERY_OFFSET_TOO_LARGE`: narrow the filter, or walk the list with `_after`.
+
+**`_after` walks a list of any length** at the same cost for every page:
+
+```
+?_count=false&_pageSize=100
+?_count=false&_pageSize=100&_after=<primary key of the last row>
+```
+
+Repeat until `v-hasMore` is `false`. A row written or removed meanwhile moves no other row between
+pages. `_after` needs an order by the primary key alone: no `_sort`, or `_sort=id` or `_sort=-id`
+where `id` is the key. With any other `_sort`, with a `_page` past the first, or on a table whose key
+has several columns, it responds 400 `QUERY_AFTER_NOT_ALLOWED`. With `_fields`, include the key.
+
+**`_count=false` drops the total**, which on a large table can cost more than the page. The
+response has no `v-total` and no `v-pageCount`; `v-hasMore` says whether another page follows, from
+one more row read and not returned.
 
 ---
 
@@ -55,8 +88,8 @@ answers to one question.
 field[:operator][alias]=value
 ```
 
-- **field**: a column of the queried entity, or `relation.column` for a joined relation. The
-  relation must be listed in `_relations` or allowed by the route, otherwise **400**.
+- **field**: a column of the queried entity. The query layer joins nothing: `relation.column`
+  responds **400** `QUERY_RELATION_NOT_ALLOWED`, and a route that needs a join writes that query.
 - **operator**: one of section 4, **lowercase, exact match**. In v4 operator names matched
   case-insensitively (`:isEmpty`, `:ISEMPTY`); in v5 an unknown or wrongly-cased operator
   responds **400** instead of being treated as part of the column name.
@@ -84,6 +117,20 @@ In v4 the base form was case-**insensitive** or case-sensitive depending on the 
 variable `VOLCANIC_CASE_INSENSITIVE_DEFAULT`, so the same URL returned different results on two
 servers of the same product. **That switch is removed.** Case sensitivity is a property of the
 operator, visible in the URL.
+
+**Each operator applies to some types of column.** On any other it responds 400
+`QUERY_OPERATOR_NOT_APPLICABLE`, and the message lists the operators the column takes.
+
+| Operators | Columns |
+|---|---|
+| `:null` | every type |
+| `:eq` `:neq` `:in` `:nin` `:gt` `:ge` `:lt` `:le` `:between` `:nbetween` | text, whole and decimal numbers, boolean, date and timestamp, `uuid`, enum, `time` |
+| `:eqi` `:neqi` `:empty` and the text matching of §4.3 | text (`text`, `varchar`, `char`, `citext`) |
+| `:array*` | `text[]` |
+| `:json*` | `jsonb` |
+
+A column of a type not listed (`json`, `inet`, `interval`, an array of anything but text) takes
+`:null` alone. The type is the one in the database: a custom type stored as `text` is a text column.
 
 ### 4.1 Null and empty
 
@@ -119,7 +166,8 @@ not a bug to work around with an escape character. An empty element (`a,,b`) res
 `%`, `_` and the escape character itself are escaped before building the pattern, and the query
 is emitted with `ESCAPE '\'`. In v4 they were not, so `amount:contains=50%` searched for
 anything starting with `50`. For `:like` the wildcards are the caller's intent and are **not**
-escaped: that is the whole point of the operator.
+escaped: that is the whole point of the operator. A `:like` pattern that ends with an escape
+character escaping nothing responds 400.
 
 ### 4.4 Comparison
 
@@ -189,14 +237,23 @@ asked is worse than answering with an error.
 
 ## 6. Value coercion
 
-| Written | Becomes |
-|---|---|
-| `true` / `false` (any case) | boolean |
-| `null` (any case) | SQL `NULL` |
-| a number, for a numeric column | number |
-| all digits, for a date column | epoch **milliseconds**, never a bare year: `new Date('1500')` would mean the year 1500 |
-| anything else, for a date column | parsed as a date string; unparseable is 400 |
-| anything else | string |
+| Column | Written | Read as |
+|---|---|---|
+| boolean | `true` / `false` (any case) | the boolean |
+| `smallint`, `integer`, `bigint` | digits, with an optional sign | the number, inside the range of the column |
+| `numeric`, `real`, `double precision` | a decimal number, exponent allowed | the number, inside the range of the column |
+| date, timestamp | all digits | epoch **milliseconds**, never a bare year |
+| date, timestamp | `YYYY-MM-DD` | that day at midnight UTC. The day must exist: `2026-02-31` is refused |
+| date, timestamp | a full ISO instant with `Z` or an offset, `2026-03-04T10:00:00Z` or `2026-03-04T12:00:00+02:00` | that instant, to the millisecond |
+| `uuid` | the hyphenated form | the uuid |
+| enum | one of its values | the value |
+| `time` | `HH:MM` or `HH:MM:SS` | the time of day |
+| text | anything | the string as written |
+
+Nothing else is read: any other value responds 400 `QUERY_INVALID_VALUE`, and so does a value that
+contains a NUL character, on every column. An instant without its zone (`2026-03-04T10:00:00`) is
+refused, because it would mean a different moment on each server. On a `date` column an epoch or an
+instant stands for its day in UTC. Years go from 1 to 9999.
 
 Coercion is driven by the **column type**, not by the shape of the string: `code:eq=0042` on a
 text column stays the string `0042`. In v4 a numeric-looking string was coerced regardless, so
@@ -205,9 +262,9 @@ leading zeros were lost.
 **Field names are the ones the response uses**, that is the camelCase form (`createdAt`), not
 the column name in the database (`created_at`). A client filters on what it reads back.
 
-On a text column the words `true`, `false` and `null` are those words, not booleans or SQL
-NULL: `:null=true` is how one asks for NULL, and it works on every column type. Only a boolean
-column coerces `true` / `false`, and only a non-text column coerces `null`.
+The word `null` never means SQL NULL: on a text column it is that word, on any other it responds
+400. `:null=true` is how one asks for NULL, and it works on every column type. In the same way
+`true` and `false` are booleans only on a boolean column.
 
 An empty value (`name:contains=`) responds **400**. In v4 it became the literal sentinel
 `notFound` and searched for that string.
@@ -221,15 +278,18 @@ Results are returned as the body; pagination travels in headers:
 | Header | Meaning |
 |---|---|
 | `v-count` | rows in this response |
-| `v-total` | rows matching the filter, ignoring pagination |
-| `v-page` | page returned |
+| `v-total` | rows matching the filter, ignoring pagination and `_after`. Absent with `_count=false` |
+| `v-page` | page returned. Absent with `_after` |
 | `v-pageSize` | page size **actually applied**, after clamping |
-| `v-pageCount` | number of pages |
+| `v-pageCount` | number of pages. Absent with `_count=false` |
+| `v-hasMore` | `true` or `false`, whether another page follows. Only with `_count=false` or `_after` |
 
 Errors use the framework's standard error body with a stable machine-readable `code`:
 
 ```
-QUERY_UNKNOWN_FIELD · QUERY_UNKNOWN_OPERATOR · QUERY_INVALID_VALUE · QUERY_EMPTY_VALUE
+QUERY_UNKNOWN_FIELD · QUERY_UNKNOWN_OPERATOR · QUERY_OPERATOR_NOT_APPLICABLE
+QUERY_INVALID_VALUE · QUERY_EMPTY_VALUE
+QUERY_INVALID_PAGE · QUERY_OFFSET_TOO_LARGE · QUERY_AFTER_NOT_ALLOWED
 QUERY_SENSITIVE_FIELD · QUERY_RELATION_NOT_ALLOWED · QUERY_INVALID_RANGE
 QUERY_LOGIC_INVALID · QUERY_LOGIC_TOO_COMPLEX
 QUERY_LOGIC_UNKNOWN_ALIAS · QUERY_LOGIC_UNUSED_ALIAS · QUERY_LOGIC_MISSING_ALIAS
@@ -290,9 +350,11 @@ Two explicit accessors exist for code that must not guess: `req.queryData()` and
 
 ## 11. Implementation notes
 
-1. One catalogue module declares, for each operator, its name and its builder.
-2. The parser rejects before it builds. Validation order: reserved parameters, then field
-   existence, then operator, then value coercion, then `_logic`. The first error wins and it is
+1. One catalogue module declares, for each operator, its name, the kinds of column it accepts
+   and its builder.
+2. The parser rejects before it builds. Validation order: reserved parameters, then for each
+   condition the operator name, the field, the operator on the type of the field and the value,
+   then `_logic`. The first error wins and it is
    the one reported.
 3. No condition is ever dropped silently. If the code has a branch that skips a condition, that
    branch is a bug: it must throw.
@@ -302,7 +364,7 @@ Two explicit accessors exist for code that must not guess: `req.queryData()` and
 5. The test suite runs the battery on PGlite: the rows a query returns, and the 400 with the
    right `code` when it is refused.
 6. A list query keeps its statement per shape: the fields, operators, list lengths, `_logic`
-   tree, `_withDeleted`, sort and projection, never a value. Each operator validates and
+   tree, `_withDeleted`, sort, whether there is an `_after`, and projection, never a value. Each operator validates and
    coerces in `bind`, so a kept shape still checks every request in full, and writes its SQL in
    `render` from the shape alone. A query with `extraWhere` is never kept: the shape cannot tell
    one caller's restriction from another's. Neither is a value its column encodes as SQL. At

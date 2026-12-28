@@ -43,10 +43,7 @@ function fakeServer(over: any = {}) {
     isImplemented: () => true,
     getTenant: async (_ctx: any, id: string) => REGISTRY.find((t) => t.id === id) ?? null,
     getTenantBySlug: async (_ctx: any, slug: string) => REGISTRY.find((t) => t.slug === slug) ?? null,
-    listTenants: async (_ctx: any, query: any) => ({
-      records: query?._page === 1 ? REGISTRY.filter((t) => t.status === 'active') : [],
-      headers: {}
-    })
+    listActiveTenants: async () => REGISTRY.filter((t) => t.status === 'active')
   }
   return { provider, tenantManager, ...over } as any
 }

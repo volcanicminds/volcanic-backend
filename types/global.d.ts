@@ -1809,6 +1809,8 @@ export interface TenantManagement {
   isImplemented(): boolean
 
   listTenants(ctx: ControlHandle, query?: VQuery): Promise<VFindResult<Tenant>>
+  /** Every active tenant, by id: what a loop over the fleet reads, outside the page size clients are allowed. */
+  listActiveTenants(ctx: ControlHandle): Promise<Tenant[]>
   getTenant(ctx: ControlHandle, id: string): Promise<Tenant | null>
   getTenantBySlug(ctx: ControlHandle, slug: string): Promise<Tenant | null>
   createTenant(ctx: ControlHandle, data: any): Promise<Tenant>

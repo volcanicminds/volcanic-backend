@@ -567,6 +567,31 @@ describe('tenants · who exports and downloads, a slot per plane (T-17.11)', () 
     await server.close()
   })
 
+  it('holds the quota when lists are clamped below it, and waits for the export that frees it', async () => {
+    const saved = process.env.VOLCANIC_MAX_PAGE_SIZE
+    process.env.VOLCANIC_MAX_PAGE_SIZE = '1'
+    process.env.TENANT_EXPORT_MAX = '2'
+    process.env.TENANT_EXPORT_WINDOW = '3600'
+    try {
+      const { server, governance } = build()
+      for (let i = 0; i < 2; i++) await tenantExport(server)
+      // The older of the two leaves the window in ten minutes, the newer in fifty.
+      const intents = governance.rows.filter((r: any) => r.actorKind === 'user' && r.outcome === 'intent') as any[]
+      intents[0].occurredAt = new Date(Date.now() - 50 * 60_000)
+      intents[1].occurredAt = new Date(Date.now() - 10 * 60_000)
+
+      const res = await server.inject({ method: 'POST', url: '/exports' })
+      expect([res.statusCode, JSON.parse(res.body).code]).toEqual([429, 'EXPORT_QUOTA_EXCEEDED'])
+      const wait = Number(res.headers['retry-after'])
+      expect(wait).toBeGreaterThan(590)
+      expect(wait).toBeLessThanOrEqual(600)
+      await server.close()
+    } finally {
+      if (saved === undefined) delete process.env.VOLCANIC_MAX_PAGE_SIZE
+      else process.env.VOLCANIC_MAX_PAGE_SIZE = saved
+    }
+  })
+
   it("exports the tenant of the token, whatever the request names, always as a client package", async () => {
     const { server, rows, exports } = build()
     rows.push(OTHER)

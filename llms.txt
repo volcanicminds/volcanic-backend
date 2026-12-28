@@ -183,7 +183,7 @@ The package has no mailer, storage or AI code of its own.
     - **2.2 Resolving tables for the request's container** (`tablesFor`, cached by locator)
     - **2.3 Never redefine a framework table** (add your own, keyed by `user.id`)
     - **2.4 Enums and domain vocabularies** (a frozen list, plus a CHECK)
-    - **2.5 Relations** (named in the query and validated, never joined for you)
+    - **2.5 Relations** (written in the route's own query, never joined for you)
     - **2.6 Migrations own the shape** (two sets, forward only)
     - **2.7 Modeling best practices**
     - **2.8 What a package keeps outside the container**
@@ -702,6 +702,7 @@ it, and either case logs a warning.
 | `PGLITE_DATA_DIR` | unset (in memory) | Directory of the database when `CONTROL_ENGINE=pglite`; unset, it lives in memory and ends with the process. Feeds `control.dataDir`. |
 | `BCRYPT_COST` | `12` | Password work factor, range 12 to 20: **never below 12**, whatever is written. Choose it for the machine that runs it: docs/TUNING.md has the framework's measurement. |
 | `VOLCANIC_MAX_PAGE_SIZE` | `100` | Upper clamp on `_pageSize`, range 1 to 10000. |
+| `VOLCANIC_MAX_OFFSET` | `100000` | Rows a page may skip, range 1000 to 1000000000. Past it the query answers 400 `QUERY_OFFSET_TOO_LARGE` (§3.5). The `maxOffset` of a route wins. |
 | `TENANT_CONTAINERS_MAX_OPEN` | `20` | LRU bound on live tenant containers, range 1 to 10000. A `tenants.containers.maxOpen` in `config/general.ts` wins. |
 | `DESTRUCTION_TOKEN_TTL` | `600` | Seconds a container-destruction request stays valid, range 30 to 3600. |
 | `EXPORT_DIRECTORY` | `./data/exports` | Where tenant packages are written, one folder each, and where a restore reads them. Configuration, never a request field. Feeds `export_directory`. |
@@ -1213,10 +1214,9 @@ Declared where they are used, in the query, rather than as eager or lazy metadat
 A join is a decision about one endpoint's cost, and putting it on the model makes it a decision
 about every endpoint at once.
 
-A route lists the relations it accepts in `allowedRelations` (`QueryOptions`), and a `_relations`
-entry outside that list answers **400 `QUERY_RELATION_NOT_ALLOWED`** rather than being silently
-ignored. The list is validated, not executed: `executeFind` selects from the one table it is
-given, so a route that loads a relation writes that query itself.
+`executeFind` selects from the one table it is given, so a route that loads a relation writes that
+query itself (§5.3). A caller cannot ask for one: a condition on `relation.column` answers
+**400 `QUERY_RELATION_NOT_ALLOWED`** rather than being silently ignored.
 
 ## 2.6 Migrations own the shape
 
@@ -1695,17 +1695,21 @@ Underscore-prefixed, so a column called `page` is a column and not a directive.
 
 | | |
 |---|---|
-| `_page` | 1-based. `_page=0` answers 400 `QUERY_INVALID_PAGE` |
-| `_pageSize` | default 25 (or the route's `defaultPageSize`), clamped to `maxPageSize`, else `VOLCANIC_MAX_PAGE_SIZE` (100). The applied value comes back in `v-pageSize`; a value below 1 answers 400 `QUERY_INVALID_PAGE` |
+| `_page` | 1-based. Anything but a whole number from 1 answers 400 `QUERY_INVALID_PAGE`, a page past the offset ceiling 400 `QUERY_OFFSET_TOO_LARGE` (§3.5) |
+| `_pageSize` | default 25 (or the route's `defaultPageSize`), clamped to `maxPageSize`, else `VOLCANIC_MAX_PAGE_SIZE` (100). The applied value comes back in `v-pageSize`; anything but a whole number from 1 answers 400 `QUERY_INVALID_PAGE` |
+| `_after` | the primary key of the last row already read: the page starts after it (§3.5). 400 `QUERY_AFTER_NOT_ALLOWED` where the order is not the primary key |
+| `_count` | `false` skips the exact total (§3.5). Default `true` |
 | `_sort` | comma-separated, a leading `-` is descending: `_sort=-createdAt,name`. An unknown field answers 400 `QUERY_UNKNOWN_FIELD` |
 | `_fields` | a comma-separated list of fields, applied to the select: `_fields=id,name` returns those two. An unknown or sensitive one answers 400 |
-| `_relations` | relations, dot notation for depth; one the route does not allow answers 400 `QUERY_RELATION_NOT_ALLOWED` |
 | `_logic` | boolean expression over aliased conditions |
 | `_withDeleted` | `true` only where the route declares `allowWithDeleted`, otherwise 400 `QUERY_WITH_DELETED_NOT_ALLOWED` |
 
 Removed: `page`, `pageSize`, `sort`, `skip`, `take`. `skip`/`take` do not come back under another
-name — page and page size describe the same thing, and having both invites two answers to one
+name: page and page size describe the same thing, and having both invites two answers to one
 question.
+
+A reserved parameter written twice answers 400 (`QUERY_DUPLICATE_CONDITION`, or
+`FST_ERR_VALIDATION` on a route whose query string is `getQueryParamsSchema`).
 
 ## 3.3 Filter operator reference
 
@@ -1724,8 +1728,14 @@ it insensitive, the prefix `n` negates it. No server setting changes it
 | `:contains` `:starts` `:ends` `:like` (+ `i`/`n` variants) | text matching |
 | `:null` | `:null=true` / `:null=false` |
 | `:empty` | `= ''` / `<> ''`, text columns only |
-| `:arrayContains` `:arrayContainedBy` `:arrayOverlaps` | Postgres arrays |
-| `:jsonHasKey` `:jsonHasAnyKey` `:jsonHasAllKeys` | Postgres JSONB |
+| `:arrayContains` `:arrayContainedBy` `:arrayOverlaps` | `text[]` columns |
+| `:jsonHasKey` `:jsonHasAnyKey` `:jsonHasAllKeys` | `jsonb` columns |
+
+**Each operator accepts some types of column**, and any other answers 400
+`QUERY_OPERATOR_NOT_APPLICABLE` with the operators the column takes. Equality, membership,
+comparison and range take text, numbers, boolean, dates, `uuid`, enum and `time`; text matching,
+`:eqi`, `:neqi` and `:empty` take text; `:null` takes every column, and is the only one for a type
+not named here (`json`, `inet`, `interval`, other arrays).
 
 **Gone, with no replacement:** `:raw` (it interpolated a caller's SQL fragment, and with a tenant
 container in reach that is a way across the boundary), the `s` suffix family (`:eqs`, `:containss`
@@ -1741,9 +1751,12 @@ emitted with `ESCAPE '\'`, so `amount:contains=50%` looks for the text `50%`. Fo
 wildcards are the caller's intent and stay.
 
 **Coercion follows the column, not the string.** `code:eq=0042` on a text column stays the string
-`0042`; on a date column all digits mean epoch **milliseconds**, because `new Date('1500')` would
-otherwise mean the year 1500 and a client sending a timestamp would get eight centuries of
-nonsense back with no error. A value the column cannot hold answers 400 `QUERY_INVALID_VALUE`.
+`0042`. A date column reads three forms and nothing else: all digits, epoch **milliseconds** and
+never a year; `YYYY-MM-DD`, a day that exists, at midnight UTC; a full ISO instant with `Z` or an
+offset (`2026-03-04T10:00:00Z`). An instant without its zone is refused, because it would mean a
+different moment on each server. A value the column cannot hold (a number out of its range, a uuid
+that is not one, a value outside the enum) answers 400 `QUERY_INVALID_VALUE`, and so does a NUL
+character in any value. The word `null` is never SQL NULL: ask with `:null=true`.
 
 Field names are the ones the **response** uses — `createdAt`, not `created_at`. A client filters
 on what it reads back.
@@ -1788,7 +1801,23 @@ restriction written per user cannot be served to another.
 
 `_sort=-createdAt,name` — descending on the first, ascending on the second. An unknown field
 answers 400 rather than being skipped, because a skipped sort field returns the right rows in the
-wrong order, which looks like data and is not.
+wrong order, which looks like data and is not. The primary key, read from the table, always closes
+the order, in the direction of the last field: rows that tie are on exactly one page.
+
+**Long lists.** A page that skips more than `VOLCANIC_MAX_OFFSET` rows (100000, or the `maxOffset`
+of the route) answers 400 `QUERY_OFFSET_TOO_LARGE`. To walk a list of any length, order by the
+primary key (no `_sort`, or `_sort=id` / `_sort=-id` where `id` is the key) and pass the key of the
+last row read:
+
+```text
+?_count=false&_pageSize=100
+?_count=false&_pageSize=100&_after=<primary key of the last row>
+```
+
+until `v-hasMore` is `false`. `_after` with another `_sort`, with `_page` past the first or on a
+composite key answers 400 `QUERY_AFTER_NOT_ALLOWED`; with `_fields`, include the key. `v-hasMore`
+is sent only with `_count=false` or `_after`. `_count=false` drops `v-total` and `v-pageCount`;
+`_after` drops `v-page`, and `v-total` still counts the whole filter.
 
 ## 3.6 Global search
 
@@ -1837,8 +1866,8 @@ npm install drizzle-orm bcrypt pg                        # Postgres on a server
 npm install drizzle-orm bcrypt pg @electric-sql/pglite   # PGlite, in process: development and tests
 ```
 
-`QueryOptions`: `sensitiveFields`, `maxPageSize`, `defaultPageSize`,
-`allowWithDeleted`, `allowedRelations`, `logicLimits`, `extraWhere`.
+`QueryOptions`: `sensitiveFields`, `maxPageSize`, `defaultPageSize`, `maxOffset`,
+`allowWithDeleted`, `logicLimits`, `extraWhere`.
 
 Replaced from v4: `executeFindQuery` → `executeFind`, `executeCountQuery` → `executeCount`,
 `applyQuery` → `parseQuery`. `useWhere` and `useOrder` have no successor — `parseQuery` returns
@@ -2676,8 +2705,7 @@ response containing rows the caller should never have seen, and nothing reports 
 ## 5.3 Relations and computed fields
 
 There is no `addRelations` hook to override, because joins are not a property of a service. A
-query that needs one writes it, and a route that allows a caller to ask for one declares it in
-`allowedRelations`.
+query that needs one writes it, and a caller cannot ask for one from the URL.
 
 ```typescript
 export class ActivityService extends BaseService<'activity'> {
@@ -4209,13 +4237,10 @@ Working with Volcanic Stack, you might encounter these specific errors. Here is 
 ### 1. `400 QUERY_RELATION_NOT_ALLOWED`
 
 **Symptom:** a relational filter (`?client.name:eq=Acme`) answers 400.
-**Cause:** the route does not allow joining `client`, and a relation the route does not allow is
-refused rather than ignored or passed to the database.
-**Solution:** declare it, in the route's query options:
-
-```typescript
-executeFind({ db }, order, req.data(), { allowedRelations: ['client'] })
-```
+**Cause:** a query filters the columns of one table, and a condition on a relation is refused rather
+than ignored or passed to the database.
+**Solution:** filter on the column the table has (`?clientId:eq=<id>`), or write the join in the
+service of the route (§5.3).
 
 ### 2. `needs a data handle: pass dataContext(req), never nothing`
 
@@ -4366,7 +4391,7 @@ without saying which container it acts on.
 | `trackingManager` | `TrackingManagement` | `@volcanicminds/backend/db` | The audit trail: one `change_log` table **inside each container** | `addChange`, `retrieveBy` |
 | `mfaManager` | `MfaManagement` | `@volcanicminds/tools` (mfa) wrapped in an adapter | TOTP setup/verify used by `/auth/mfa/*` | `generateSetup(appName, email)`, `verify(token, secret)` |
 | `transferManager` | `TransferManagement` | `@volcanicminds/tools` (transfer/TUS) | Mounts a TUS upload endpoint at `getPath()` | `getPath`, `getServer`, `handle(req,res,owner)`, `isValid`, `removeOwned(owns)`, `onUploadCreate/Finish/Terminate` |
-| `tenantManager` | `TenantManagement` | `@volcanicminds/backend/db` | Tenant resolution and `/tenants/*` | `getTenant`/`getTenantBySlug`/`listTenants`, `createTenant`, `updateTenant`, `suspendTenant`/`restoreTenant`, `softDeleteTenant`, `markTenantDestroyed`, `isImplemented` |
+| `tenantManager` | `TenantManagement` | `@volcanicminds/backend/db` | Tenant resolution and `/tenants/*` | `getTenant`/`getTenantBySlug`/`listTenants`, `listActiveTenants` (every active tenant, for the loops of the framework, with no page clamp), `createTenant`, `updateTenant`, `suspendTenant`/`restoreTenant`, `softDeleteTenant`, `markTenantDestroyed`, `isImplemented` |
 | `systemUserManager` | `SystemUserManagement` | `@volcanicminds/backend/db` | `/system/auth/*` and `/system/users/*`: the platform's own identities | `retrieveSystemUserByEmail`/`ByExternalId`/`ById`, `createSystemUser`, `blockSystemUser`, `retrieveMfaSecret`, `recordMfaCounter`, `findQuery`/`countQuery` |
 | `impersonationManager` | `ImpersonationManagement` | `@volcanicminds/backend/db` | `/tenants/:id/impersonate`: a **persisted, revocable** session | `open`, `retrieveImpersonation`, `end` |
 | `destructionManager` | `DestructionManagement` | `@volcanicminds/backend/db` | The two-phase destruction of a container | `openRequest`, `findLiveRequest`, `checkCode`, `consumeRequest` |
