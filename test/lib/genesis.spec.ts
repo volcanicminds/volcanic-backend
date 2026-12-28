@@ -181,6 +181,16 @@ describe('loader/genesis — ensureGenesisAdmin', () => {
     await ensureGenesisAdmin(serverWith(um), { onFatal: (m: string) => (fatalMsg = m) })
     expect(fatalMsg).toContain('ADMIN_EMAIL')
   })
+
+  it('stops the boot on an ADMIN_PASSWORD the rule refuses, and creates nobody', async () => {
+    process.env.ADMIN_EMAIL = 'founder@x.com'
+    process.env.ADMIN_PASSWORD = 'weak'
+    const um = fakeManager({ existing: null })
+    let fatalMsg = ''
+    await ensureGenesisAdmin(serverWith(um), { onFatal: (m: string) => (fatalMsg = m) })
+    expect(fatalMsg).toContain('ADMIN_PASSWORD')
+    expect(um.calls.created).toBeNull()
+  })
 })
 
 describe('loader/genesis · the first platform administrator', () => {
@@ -223,6 +233,16 @@ describe('loader/genesis · the first platform administrator', () => {
     const sm = fakeSystemUsers()
     await ensureGenesisAdmin(platform(sm))
     expect(sm.calls.created).toMatchObject({ email: 'root@system.test', roles: ['system:admin'] })
+  })
+
+  it('stops the boot on an ADMIN_PASSWORD the rule refuses, and creates nobody', async () => {
+    process.env.ADMIN_EMAIL = 'root@system.test'
+    process.env.ADMIN_PASSWORD = 'weak'
+    const sm = fakeSystemUsers()
+    let fatalMsg = ''
+    await ensureGenesisAdmin(platform(sm), { onFatal: (m: string) => (fatalMsg = m) })
+    expect(fatalMsg).toContain('ADMIN_PASSWORD')
+    expect(sm.calls.created).toBeNull()
   })
 
   it('promotes an existing operator only on a plane with no superuser', async () => {

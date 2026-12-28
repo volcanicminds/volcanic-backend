@@ -19,16 +19,15 @@ export const userBodySchema = {
   // Admin create/update surface. `additionalProperties: false` drops anything not
   // listed (e.g. externalId, mfaSecret, passwordChangedAt). `password` is allowed
   // for CREATE (createUser hashes it); on UPDATE it is dropped in updateUserById so
-  // it can never be stored in plaintext — credential changes go through the
-  // dedicated hashed flows (change-password / reset-password).
+  // it can never be stored in plaintext: credential changes go through the
+  // dedicated hashed flows (change-password / reset-password). `blocked`, its reason and its
+  // date are absent: `/block` and `/unblock` write them, with the guards and the end of the
+  // signed tokens that go with them.
   additionalProperties: false,
   properties: {
     username: { type: 'string' },
     email: { type: 'string' },
     password: { type: 'string' },
-    blocked: { type: 'boolean' },
-    blockedReason: { type: 'string' },
-    blockedAt: { type: 'string', format: 'date-time' },
     confirmed: { type: 'boolean' },
     confirmedAt: { type: 'string', format: 'date-time' },
     roles: { type: 'array', items: { type: 'string' } },

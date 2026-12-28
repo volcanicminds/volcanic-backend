@@ -160,7 +160,7 @@ describe('Renewal across containers on real Postgres (T-11.11)', function () {
     const me = () => inject({ method: 'GET', url: '/users/me', headers: bearer(opened.token, ACME.slug) })
     expect((await me()).statusCode).toBe(200)
 
-    const out = await inject({ method: 'POST', url: '/auth/unregister', headers: bearer(opened.token, ACME.slug), payload: quitter })
+    const out = await inject({ method: 'POST', url: '/auth/unregister', headers: bearer(opened.token, ACME.slug) })
     expect(out.statusCode).toBe(200)
 
     const after = await me()

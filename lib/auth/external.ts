@@ -9,6 +9,7 @@ import type {
 } from '../../types/global.js'
 import type { ResolvedProvider } from './providers.js'
 import { mayLogIn, systemUserMayLogIn, toSubject } from './subjects.js'
+import { normalizeEmail } from '../util/email.js'
 import { createUserWith } from '../util/userCreation.js'
 
 //
@@ -79,7 +80,7 @@ export async function resolveExternal(ctx: AuthContext, provider: ResolvedProvid
   if (external.provider !== provider.key || !external.issuer || !external.subject) return refused('the result does not name this provider')
 
   const key: ExternalIdentityKey = { scope: ctx.plane, provider: provider.key, issuer: external.issuer, subject: external.subject }
-  const email = typeof external.email === 'string' ? external.email.trim().toLowerCase() : ''
+  const email = typeof external.email === 'string' ? normalizeEmail(external.email) : ''
   const settings = provider.settings
 
   // 1. An existing link. The subject is judged as any login judges it: a blocked account stays out.

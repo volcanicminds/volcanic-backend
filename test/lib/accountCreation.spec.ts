@@ -22,6 +22,7 @@ import * as platform from '../../lib/api/system/controller/systemAccountCreation
 import * as tenantSettings from '../../lib/api/settings/controller/settings.js'
 import { update as updateTenant } from '../../lib/api/tenants/controller/tenants.js'
 import { approve, create as createByAdmin } from '../../lib/api/users/controller/user.js'
+import { authRegisterBodySchema } from '../../lib/schemas/auth.js'
 import { userBodySchema } from '../../lib/schemas/user.js'
 import { EMAIL_ALREADY_REGISTERED } from '../../lib/config/constants.js'
 import { fakeGovernanceLog } from './fixtures/governanceLog.js'
@@ -336,9 +337,27 @@ describe('auth · account creation, the registration and the wait (F49, T-12.48)
 
   it('creates the account from the fields of a registration and from nothing else in the body', async () => {
     const { server, created } = registration('open')
-    const forged = { isFounder: true, attributes: { department: ['management'] }, blocked: false, externalId: 'mine' }
+    const forged = {
+      isFounder: true,
+      attributes: { department: ['management'] },
+      blocked: false,
+      externalId: 'mine',
+      roles: ['admin'],
+      requiredRoles: ['admin', 'member']
+    }
     await register(fakeRequest({ server, data: { ...body, ...forged } }), fakeReply())
     expect(Object.keys(created[0]).sort()).toEqual(['approved', 'email', 'password', 'roles', 'username'])
+    expect(created[0].roles).toEqual(['public'])
+    expect(Object.keys(authRegisterBodySchema.properties)).toEqual(['username', 'email', 'password1', 'password2'])
+  })
+
+  it('refuses a password over 72 bytes, saying why', async () => {
+    const { server, created } = registration('open')
+    const long = `Aa1!${'x'.repeat(69)}`
+    const reply = fakeReply()
+    await register(fakeRequest({ server, data: { ...body, password1: long, password2: long } }), reply)
+    expect([reply.sent.code, reply.sent.body.message]).toEqual([400, 'Password not valid: longer than 72 bytes'])
+    expect(created).toEqual([])
   })
 
   describe("onUserCreated, the project's part", () => {
@@ -350,7 +369,6 @@ describe('auth · account creation, the registration and the wait (F49, T-12.48)
           email: {},
           password1: {},
           password2: {},
-          requiredRoles: {},
           firstName: { type: 'string' },
           lastName: { type: 'string' },
           consent: { type: 'boolean' }

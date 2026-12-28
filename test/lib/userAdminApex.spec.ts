@@ -15,13 +15,18 @@
 // something forbidden went through.
 //
 import { expect } from 'expect'
-import { create, update, remove, block, unblock, resetMfaByAdmin, resetPasswordByAdmin } from '../../lib/api/users/controller/user.js'
+import * as userController from '../../lib/api/users/controller/user.js'
+import * as identitiesController from '../../lib/api/users/controller/identities.js'
+import userRoutes from '../../lib/api/users/routes.js'
+import { EMAIL_ALREADY_REGISTERED, LAST_ROLE_HOLDER } from '../../lib/config/constants.js'
+
+const { create, update, remove, block, unblock, resetMfaByAdmin, resetPasswordByAdmin } = userController
 
 ;(global as any).log = {}
 
-const FOUNDER: any = { id: 'u-founder', email: 'root@acme.test', roles: ['admin'], isFounder: true }
-const ADMIN: any = { id: 'u-admin', email: 'admin@acme.test', roles: ['admin'], isFounder: false }
-const EDITOR: any = { id: 'u-editor', email: 'editor@acme.test', roles: ['editor'], isFounder: false }
+const FOUNDER: any = { id: 'u-founder', externalId: 'x-founder', email: 'root@acme.test', roles: ['admin'], isFounder: true }
+const ADMIN: any = { id: 'u-admin', externalId: 'x-admin', email: 'admin@acme.test', roles: ['admin'], isFounder: false }
+const EDITOR: any = { id: 'u-editor', externalId: 'x-editor', email: 'editor@acme.test', roles: ['editor'], isFounder: false }
 
 function fakeReply() {
   const sent: any = { code: 200, body: null }
@@ -52,6 +57,8 @@ function request(opts: any = {}) {
 
   const req: any = {
     data: () => opts.data ?? {},
+    body: opts.data ?? {},
+    params: { id: opts.targetId ?? 'u-editor', linkId: 'link-1' },
     parameters: () => ({ id: opts.targetId ?? opts.target?.id ?? 'u-editor' }),
     control: { kind: 'control' },
     routeOptions: { config: { tenantContext: false } },
@@ -60,17 +67,32 @@ function request(opts: any = {}) {
     roles: () => callerRoles,
     log: { error: () => {} },
     server: {
+      externalIdentityManager: { isImplemented: () => true },
       userManager: {
         isImplemented: () => true,
         retrieveUserById: async (_c: any, id: string) =>
           [FOUNDER, ADMIN, EDITOR].find((u) => u.id === id) ?? null,
-        countQuery: async () => opts.adminCount ?? 5,
+        // As the data layer's: `adminCount` admins can sign in before the change, the count comes
+        // after it, and a refusal undoes it.
+        keepingLastHolder: async (ctx: any, id: string, role: string, change: any) => {
+          const counted = [FOUNDER, ADMIN, EDITOR].some((u) => u.id === id && u.roles.includes(role))
+          const result = await change(ctx)
+          const [act, , data] = calls.at(-1) ?? []
+          const lost = act === 'updateUserById' ? !!data.roles && !data.roles.includes(role) : act !== 'unblockUserById'
+          if (counted && lost && (opts.adminCount ?? 5) <= 1) {
+            calls.length = 0
+            throw Object.assign(new Error('last holder'), { code: LAST_ROLE_HOLDER })
+          }
+          return result
+        },
         createUser: async (_c: any, data: any) => {
+          if (data.email === opts.taken) throw Object.assign(new Error('taken'), { code: EMAIL_ALREADY_REGISTERED })
           calls.push(['createUser', data])
           return { id: 'u-new', ...data }
         },
         userConfirmation: async (_c: any, user: any) => ({ ...user, confirmed: true }),
         updateUserById: async (_c: any, id: string, data: any) => {
+          if (data.email && data.email === opts.taken) throw Object.assign(new Error('taken'), { code: EMAIL_ALREADY_REGISTERED })
           calls.push(['updateUserById', id, data])
           return { id, ...data }
         },
@@ -181,6 +203,91 @@ describe('users · the admin apex (T-9.5)', () => {
         expect([name, reply.sent.code]).toEqual([name, 403])
         expect([name, calls.length]).toEqual([name, 0])
       }
+    })
+
+    // Read from the route table, so a route that writes an account and forgets the rule fails here
+    // without anybody adding it to a list.
+    const writing = (userRoutes as any).routes.filter((r: any) => r.method !== 'GET' && r.path.startsWith('/:id'))
+    const handlerOf = (route: any) => {
+      const [file, name] = route.handler.split('.')
+      return ({ user: userController, identities: identitiesController } as any)[file][name]
+    }
+
+    it('holds on every route that writes an account', async () => {
+      setConfig({ allow_multiple_admin: true, allow_admin_change_password_users: true })
+      expect(writing.length).toBeGreaterThanOrEqual(9)
+      for (const route of writing) {
+        const data = { password: 'Str0ng-passw0rd!', provider: 'corp', issuer: 'https://idp.test', subject: 's-1' }
+        const { req, calls, reply } = request({ callerRoles: ['editor'], targetId: ADMIN.id, data })
+        await handlerOf(route)(req, reply)
+        expect([route.handler, reply.sent.code, calls]).toEqual([route.handler, 403, []])
+      }
+    })
+
+    it('keeps the credentials of the founder to the founder, on every route that writes one', async () => {
+      setConfig({ allow_multiple_admin: true, allow_admin_change_password_users: true })
+      const credentials = writing.filter((r: any) => /\/(mfa|password|identities)/.test(r.path))
+      expect(credentials.length).toBeGreaterThanOrEqual(4)
+      for (const route of credentials) {
+        const data = { password: 'Str0ng-passw0rd!', provider: 'corp', issuer: 'https://idp.test', subject: 's-1' }
+        const { req, calls, reply } = request({ callerRoles: ['admin'], targetId: FOUNDER.id, data })
+        await handlerOf(route)(req, reply)
+        expect([route.handler, reply.sent.code, calls]).toEqual([route.handler, 403, []])
+      }
+    })
+  })
+
+  describe('what a user is created and updated with', () => {
+    it('asks for an address, and refuses a password that fails the rule', async () => {
+      setConfig({})
+      for (const data of [
+        {},
+        { password: 'Str0ng-passw0rd!' },
+        { email: 'not an address', password: 'Str0ng-passw0rd!' },
+        { email: 'x@acme.test', password: 'weak' },
+        { email: 'x@acme.test', password: '' },
+        { email: 'x@acme.test', password: null },
+        { email: 'x@acme.test', password: `Aa1!${'x'.repeat(69)}` }
+      ]) {
+        const { req, calls, reply } = request({ data })
+        await create(req, reply)
+        expect([data, reply.sent.code, calls]).toEqual([data, 400, []])
+      }
+    })
+
+    it('leaves a missing password to the manager, never the text of a missing one', async () => {
+      setConfig({})
+      const { req, calls, reply } = request({ data: { email: 'x@acme.test' } })
+      await create(req, reply)
+      expect(reply.sent.code).toBe(200)
+      expect(calls[0][1].password).toBeUndefined()
+    })
+
+    it('answers 409 EMAIL_ALREADY_REGISTERED for a taken address, on a create and on an update', async () => {
+      setConfig({})
+      const taken = 'taken@acme.test'
+      for (const fn of [create, update]) {
+        const { req, reply } = request({ data: { email: taken }, targetId: EDITOR.id, taken })
+        await fn(req, reply)
+        expect([reply.sent.code, reply.sent.body.code]).toEqual([409, 'EMAIL_ALREADY_REGISTERED'])
+      }
+    })
+
+    it('never writes the block through the update, on any account', async () => {
+      setConfig({})
+      const data = { username: 'ed', blocked: true, blockedReason: 'x', blockedAt: new Date().toISOString() }
+      for (const targetId of [FOUNDER.id, EDITOR.id]) {
+        const { req, calls, reply } = request({ data, targetId })
+        await update(req, reply)
+        expect(calls).toEqual([['updateUserById', targetId, { username: 'ed' }]])
+      }
+    })
+
+    it('takes another spelling of the founder address as the same address', async () => {
+      setConfig({})
+      const { req, reply } = request({ data: { email: ` ${FOUNDER.email.toUpperCase()} ` }, targetId: FOUNDER.id })
+      await update(req, reply)
+      expect(reply.sent.code).toBe(200)
     })
   })
 

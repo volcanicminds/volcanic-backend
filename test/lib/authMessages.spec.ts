@@ -18,7 +18,7 @@ import {
   resetPassword,
   unregister
 } from '../../lib/api/auth/controller/auth.js'
-import { EMAIL_ALREADY_REGISTERED } from '../../lib/config/constants.js'
+import { EMAIL_ALREADY_REGISTERED, LAST_ROLE_HOLDER } from '../../lib/config/constants.js'
 import { buildAuthenticatorRegistry } from '../../lib/auth/registry.js'
 import { tenantStart, passwordLogin, useFrameworkFlows } from './fixtures/flowLogin.js'
 
@@ -221,7 +221,6 @@ describe('auth · a taken address registers like a free one (D-17, decision A5)'
 describe('auth · a blocked account answers like a wrong secret outside the login (S7)', () => {
   const blocked = { id: 'u1', email: 'someone@acme.test', password: 'hash', blocked: true }
   const secretRoutes: Array<[string, (req: any, reply: any) => Promise<unknown>, any]> = [
-    ['unregister', unregister, { email: blocked.email, password: GOOD }],
     [
       'change-password',
       changePassword,
@@ -252,6 +251,56 @@ describe('auth · a blocked account answers like a wrong secret outside the logi
       expect(await answer(blocked)).toEqual(wrong)
     })
   }
+})
+
+describe('auth · unregister acts on whoever asks', () => {
+  const MEMBER = { id: 'u1', externalId: 'x1', email: 'someone@acme.test', roles: ['public'] }
+
+  async function unregisterAs(user: any, over: any = {}) {
+    const calls: any[] = []
+    const manager = {
+      isImplemented: () => true,
+      keepingLastHolder: async (ctx: any, _id: string, _role: string, change: any) => {
+        const result = await change(ctx)
+        if (!over.last) return result
+        calls.length = 0
+        throw Object.assign(new Error('last holder'), { code: LAST_ROLE_HOLDER })
+      },
+      blockUserById: async (_c: any, id: string) => calls.push(['blockUserById', id]),
+      resetExternalId: async (_c: any, id: string) => calls.push(['resetExternalId', id])
+    }
+    // Another account's address and password, which the handler never looks at.
+    const req = fakeRequest({ email: 'victim@acme.test', password: GOOD }, manager)
+    req.user = user
+    req.hasRole = (r: any) => !!user?.roles.includes(r.code)
+    const reply = fakeReply()
+    const returned = await unregister(req, reply)
+    return { code: reply.sent.code, body: reply.sent.body ?? returned, calls }
+  }
+
+  it('closes the account of the caller, and no other one named in the body', async () => {
+    expect(await unregisterAs(MEMBER)).toEqual({
+      code: 200,
+      body: { ok: true },
+      calls: [
+        ['blockUserById', 'u1'],
+        ['resetExternalId', 'u1']
+      ]
+    })
+  })
+
+  it('refuses a request with no user behind it', async () => {
+    const { code, calls } = await unregisterAs(undefined)
+    expect([code, calls]).toEqual([401, []])
+  })
+
+  it('refuses the founder and the last admin', async () => {
+    const founder = await unregisterAs({ ...MEMBER, roles: ['admin'], isFounder: true })
+    expect([founder.code, founder.body.message, founder.calls]).toEqual([403, 'Cannot unregister the sovereign admin', []])
+
+    const last = await unregisterAs({ ...MEMBER, roles: ['admin'] }, { last: true })
+    expect([last.code, last.body.message, last.calls]).toEqual([403, 'Cannot unregister the last admin', []])
+  })
 })
 
 describe('auth · refresh when refresh tokens are turned off (T-9.5)', () => {

@@ -761,6 +761,7 @@ export interface UserManagement {
    * either way, and `created` does not run.
    */
   createUser(ctx: DataHandle, data: any, created?: (tx: DataHandle, user: any) => Promise<void>): Promise<any>
+  /** An address held by another account throws `EMAIL_ALREADY_REGISTERED`, and nothing is written. */
   updateUserById(ctx: DataHandle, id: string, data: any): Promise<any | null>
   deleteUser(ctx: DataHandle, id: string): Promise<boolean>
   /** Rotates the public identifier, which invalidates every token of that user. */
@@ -775,16 +776,23 @@ export interface UserManagement {
   /** Constant-time comparison, also for an email that does not exist. */
   retrieveUserByPassword(ctx: DataHandle, email: string, password: string): Promise<any | null>
 
-  changePassword(ctx: DataHandle, email: string, password: string, oldPassword: string): Promise<any>
+  /** False when the old password is not the account's. */
+  changePassword(ctx: DataHandle, email: string, password: string, oldPassword: string): Promise<boolean>
   /** Mints a reset token carrying its own `<epochSeconds>.` expiry prefix. */
   forgotPassword(ctx: DataHandle, email: string, ttlSeconds?: number): Promise<string | null>
-  resetPassword(ctx: DataHandle, user: any, password: string): Promise<any>
-  userConfirmation(ctx: DataHandle, user: any): Promise<any>
+  resetPassword(ctx: DataHandle, user: any, password: string): Promise<boolean>
+  userConfirmation(ctx: DataHandle, user: any): Promise<boolean>
 
   blockUserById(ctx: DataHandle, id: string, reason: string): Promise<boolean>
   unblockUserById(ctx: DataHandle, id: string): Promise<boolean>
   /** Ends the wait of an account under `approval`; false when it was not waiting. */
   approveUserById(ctx: DataHandle, id: string): Promise<boolean>
+  /**
+   * Runs `change` on the account `id` and undoes it, throwing `LAST_ROLE_HOLDER`, when it leaves
+   * the container with nobody who holds `role` and can sign in. `change` works on `tx` alone.
+   * Calls on one container wait for each other, so two of them cannot remove the last two holders.
+   */
+  keepingLastHolder<T>(ctx: DataHandle, id: string, role: string, change: (tx: DataHandle) => Promise<T>): Promise<T>
 
   countQuery(ctx: DataHandle, data: VQuery): Promise<number>
   findQuery(ctx: DataHandle, data: VQuery): Promise<VFindResult<any>>
@@ -1844,6 +1852,8 @@ export interface SystemUserManagement {
   retrieveSystemUserByPassword(ctx: ControlHandle, email: string, password: string): Promise<any | null>
   blockSystemUserById(ctx: ControlHandle, id: string, reason: string): Promise<any>
   unblockSystemUserById(ctx: ControlHandle, id: string): Promise<any>
+  /** As `UserManagement.keepingLastHolder`, on the control plane. */
+  keepingLastHolder<T>(ctx: ControlHandle, id: string, role: string, change: (tx: ControlHandle) => Promise<T>): Promise<T>
 
   // The second factor of tenant destruction. See docs/SCHEMA_V5.md §3.2.
   saveMfaSecret(ctx: ControlHandle, userId: string, secret: string): Promise<boolean>

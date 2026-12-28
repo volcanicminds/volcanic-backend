@@ -684,7 +684,7 @@ it, and either case logs a warning.
 | `PASSWORD_EXPIRATION_DAYS` | unset (never) | Days after which a password must be changed; past them a password login fails with `PASSWORD_TO_BE_CHANGED`. A value that is not a positive number makes every password login fail rather than read as "never". |
 | `IMPERSONATION_TTL` | `1800` | Seconds an impersonation token lasts, capped at 14400 whatever is written. Feeds `impersonation_ttl`. |
 | `ADMIN_EMAIL` | none | Read at every boot and never at request time.² Without tenants it creates this user with the admin role, or adds the role to an existing user only while nobody holds it. With a `tenants` block it creates a platform administrator (`system:admin`), or promotes an existing system user only while no superuser that can sign in exists. Otherwise an existing row is left as it is, with a warning. **Required** while no such identity exists: without one the boot fails fast. |
-| `ADMIN_PASSWORD` | generated | Password of the identity `ADMIN_EMAIL` creates. Unset, a strong one is generated and printed to stdout, never to the structured log. |
+| `ADMIN_PASSWORD` | generated | Password of the identity `ADMIN_EMAIL` creates. One the password rule (§11.1) refuses stops the boot, and nobody is created. Unset, a strong one is generated and printed to stdout, never to the structured log. |
 | the name in `clientSecretEnv` | none | Each identity provider of `config/authFlows.ts` names the variable that holds its client secret. Read once at boot, so a secret rotates with a restart. |
 | **MFA** | | |
 | `MFA_POLICY` | `OPTIONAL` | Policy of the deployment, and the floor under the others: `OFF` (no new enrolments; whoever has a factor keeps being asked), `OPTIONAL`, `ONE_WAY` (no self-service removal), `MANDATORY` (login forces enrolment; without an MFA manager the boot refuses). Any other value refuses the boot. Feeds `mfa_policy`. |
@@ -4491,7 +4491,8 @@ each becomes *functional* only when its backing manager is implemented (Part 10.
 | Group | Method & Path | Roles (gate) | Auth required | Backing manager |
 | :--- | :--- | :--- | :--- | :--- |
 | Health | `GET /health` | public | no | — |
-| Auth | `POST /auth/register` · `/unregister` | public | no | `userManager`; register follows the tenant's account creation mode (closed by default, see below) |
+| Auth | `POST /auth/register` | public | no | `userManager`; follows the tenant's account creation mode (closed by default, see below). The account holds `public` and nothing else: no field of the body gives a role |
+| Auth | `POST /auth/unregister` (fresh) | any authenticated | **yes** | `userManager`; no body: it blocks the account of the caller and ends its tokens. 403 for the founder and for the last admin who can sign in |
 | Auth (flow) | `GET /auth/flow/options` · `POST /auth/flow/start` · `/flow/step` · `/flow/challenge` · `/flow/cancel` · `GET /auth/flow/return/:method` | public (flow credential) | no² | `userManager` + `authFlowManager`, and per method `mfaManager`, `challengeDeliveryManager` |
 | Auth | `GET /auth/identities` · `DELETE /auth/identities/:id` | any authenticated | **yes** | `externalIdentityManager` |
 | Auth | `POST /auth/validate-password` · `/confirm-email` · `/forgot-password` · `/reset-password` | public | no | `userManager` |
@@ -4536,11 +4537,23 @@ session row and, in COOKIE mode, clears the cookies. Both need `sessionManager`.
 ⁴ Admin-created users start **unconfirmed** by default (standard confirmation flow). Opt-in
 `options.allow_admin_create_confirmed_users: true` (`src/config/general.ts`) creates them already
 confirmed and login-ready, unless the payload explicitly sends `confirmed: false`. Self-registration is unaffected.
-⁵ **Admin apex** (enforced in the controllers): only an `admin` may grant the `admin` role — to a user *or* a
-token — and only with `options.allow_multiple_admin: true` (`src/config/general.ts`, default `false`); a `users`/`tokens`
+⁵ **Admin apex** (enforced in the controllers): only an `admin` may grant the `admin` role, to a user *or* a
+token, and only with `options.allow_multiple_admin: true` (`src/config/general.ts`, default `false`); a `users`/`tokens`
 capability holder manages non-admin subjects but never mints an admin. No capability holder may act on an existing
-admin subject, and the last admin cannot be deleted, demoted or blocked (never-zero-admin). The sovereign founder
-(the `isFounder` row, see 11.5) is additionally undeletable/undemotable/unblockable and self-service only.
+admin subject, its identity links and an admin token included, and the last admin who can sign in cannot be
+deleted, demoted, unconfirmed or blocked (never-zero-admin). The sovereign founder (the `isFounder` row, see 11.5)
+is additionally undeletable/undemotable/unblockable, and its password, second factor and identity links are its own to change.
+
+**Creating and updating a user.** `POST /users` needs a valid `email` (400 `Email not valid`). `password` is
+optional: a supplied one goes through the password rule, a missing one becomes a random secret nobody knows, and the
+person sets theirs through `/auth/forgot-password`. An address another account holds, in any case, is
+409 `EMAIL_ALREADY_REGISTERED` on both routes. `blocked`, `blockedReason` and `blockedAt` are not fields of either
+body and are ignored: `/block` and `/unblock` are the only routes that write them.
+
+**The password rule** is one, wherever a new password is set (registration, change, reset, `/users`,
+`/system/users`, the founder of a tenant, `ADMIN_PASSWORD`): at least 8 characters, with an upper case letter, a
+lower case letter, a digit and a special character, and at most 72 bytes in UTF-8, because bcrypt ignores what
+follows. Spaces and letters of any alphabet are accepted. A login never applies it.
 ⁶ MFA/password reset stay **admin-only** at the controller (a `users` capability is not enough), and the sovereign
 founder can only be reset by itself. `/password/reset` (admin resets another user's password by id) is additionally
 **opt-in**: it returns `404` unless `options.allow_admin_change_password_users: true` (`src/config/general.ts`,
@@ -4814,14 +4827,16 @@ error, rather than leaving the route unreachable. Prefer string codes (`roles: [
 - **Rule A** — only an `admin` may grant the `admin` role, to a **user or a token**, and only with
   `options.allow_multiple_admin: true` (default `false`); a `users`/`tokens` holder manages non-admin subjects but
   never mints an admin (closes the admin-token backdoor).
-- **Rule B** — no capability holder may `update`/`delete`/`block`/`unblock` an existing **admin** subject; only an
-  admin acts on an admin. MFA/password reset stay admin-only.
-- **Never-zero-admin**: the last admin cannot be deleted, demoted or blocked.
+- **Rule B**: no capability holder may `update`/`delete`/`block`/`unblock`/`approve` an existing **admin** subject,
+  link or unlink its provider identities, or write a **token** that carries `admin` (403 `TOKEN_ROLE_FORBIDDEN`); only
+  an admin acts on an admin. MFA/password reset stay admin-only.
+- **Never-zero-admin**: an update, a removal, a block or an unregister that would leave nobody who holds `admin` and
+  can sign in is refused with 403. A blocked, removed, unconfirmed or unapproved admin does not count.
 
 The control plane has the same apex in `system:admin`: only a superuser grants it to a system user,
 and only a superuser updates, deletes, blocks, unblocks or resets the MFA of one who holds it; a
 `system-users` holder gets 403 `SUPERUSER_ONLY`. A token never carries `system:admin`. The last
-superuser who can sign in cannot give the role away (409 `LAST_SUPERUSER`).
+superuser who can sign in cannot be demoted, removed or blocked (409 `LAST_SUPERUSER`).
 
 **Genesis and the sovereign founder** (at boot, when a data layer is present). `POST /auth/register`
 **never** grants `admin`. Without a `tenants` block, `ADMIN_EMAIL` is reconciled against the users of

@@ -11,6 +11,7 @@ import { expect } from 'expect'
 import fastify from 'fastify'
 import { create, update, remove, block, unblock, resetMfa } from '../../lib/api/system/controller/systemUser.js'
 import { loadSystem } from '../../lib/loader/roles.js'
+import { EMAIL_ALREADY_REGISTERED, LAST_ROLE_HOLDER } from '../../lib/config/constants.js'
 import { getData, getParams } from '../../lib/util/common.js'
 import { fakeGovernanceLog } from './fixtures/governanceLog.js'
 
@@ -29,8 +30,8 @@ async function build(over: any = {}) {
   ;(global as any).config = { options: { tenants: { strategy: 'schema', engine: 'postgres' } } }
 
   const caller = over.caller ?? ROOT
-  const rows: any[] = over.users ?? [ROOT, OTHER, MANAGER, PEER]
-  const counted: any[] = []
+  let rows: any[] = over.users ?? [ROOT, OTHER, MANAGER, PEER]
+  const store = (id: string, values: any) => (rows = rows.map((u) => (u.id === id ? { ...u, ...values } : u)))
   const created: any[] = []
   const updated: any[] = []
   const removed: string[] = []
@@ -43,26 +44,40 @@ async function build(over: any = {}) {
   server.decorate('systemUserManager', {
     isImplemented: () => over.systemUsers !== false,
     retrieveSystemUserById: async (_c: any, id: string) => rows.find((u) => u.id === id) ?? null,
-    // The one query the controller counts with, answered as Postgres would.
-    countQuery: async (_c: any, query: any) => {
-      counted.push(query)
-      return rows.filter((u) => u.roles.includes(query['roles:arrayContains']) && String(!!u.blocked) === query.blocked).length
+    // As the data layer's: the count comes after the change, and a refusal undoes it.
+    keepingLastHolder: async (ctx: any, id: string, role: string, change: any) => {
+      const holders = () => rows.filter((u) => u.roles.includes(role) && !u.blocked)
+      const counted = holders().some((u) => u.id === id)
+      const undo = { rows, updated: updated.length, removed: removed.length, blocked: blocked.length }
+      const result = await change(ctx)
+      if (counted && !holders().length) {
+        rows = undo.rows
+        updated.length = undo.updated
+        removed.length = undo.removed
+        blocked.length = undo.blocked
+        throw Object.assign(new Error('last holder'), { code: LAST_ROLE_HOLDER })
+      }
+      return result
     },
-    retrieveSystemUserByEmail: async () => null,
     createSystemUser: async (_c: any, data: any) => {
+      if (data.email === over.taken) throw Object.assign(new Error('taken'), { code: EMAIL_ALREADY_REGISTERED })
       created.push(data)
       return { ...OTHER, ...data }
     },
     updateSystemUserById: async (_c: any, id: string, data: any) => {
+      if (data.email && data.email === over.taken) throw Object.assign(new Error('taken'), { code: EMAIL_ALREADY_REGISTERED })
       updated.push({ id, data })
+      store(id, data)
       return { ...OTHER, ...data }
     },
     deleteSystemUser: async (_c: any, id: string) => {
       removed.push(id)
+      rows = rows.filter((u) => u.id !== id)
       return true
     },
     blockSystemUserById: async (_c: any, id: string, reason: string) => {
       blocked.push({ id, reason })
+      store(id, { blocked: true })
       return true
     },
     unblockSystemUserById: async (_c: any, id: string) => {
@@ -91,7 +106,7 @@ async function build(over: any = {}) {
   server.post('/system/users/:id/mfa/reset', { config: { tenantContext: false } }, resetMfa)
 
   await server.ready()
-  return { server, created, updated, removed, blocked, unblocked, reset, counted }
+  return { server, created, updated, removed, blocked, unblocked, reset }
 }
 
 const code = (res: any) => JSON.parse(res.body).code
@@ -195,13 +210,13 @@ describe('system users · what it refuses (T-9.5)', () => {
 
     // The other operators are still the manager's to manage.
     const onOther = [
-      server.inject({ method: 'PUT', url: `/system/users/${OTHER.id}`, payload: { roles: ['system:operator'] } }),
-      server.inject({ method: 'POST', url: `/system/users/${OTHER.id}/block`, payload: { reason: 'left' } }),
-      server.inject({ method: 'POST', url: `/system/users/${OTHER.id}/unblock` }),
-      server.inject({ method: 'POST', url: `/system/users/${OTHER.id}/mfa/reset` }),
-      server.inject({ method: 'DELETE', url: `/system/users/${OTHER.id}` })
+      { method: 'PUT', url: `/system/users/${OTHER.id}`, payload: { roles: ['system:operator'] } },
+      { method: 'POST', url: `/system/users/${OTHER.id}/block`, payload: { reason: 'left' } },
+      { method: 'POST', url: `/system/users/${OTHER.id}/unblock` },
+      { method: 'POST', url: `/system/users/${OTHER.id}/mfa/reset` },
+      { method: 'DELETE', url: `/system/users/${OTHER.id}` }
     ]
-    for (const res of await Promise.all(onOther)) expect(res.statusCode).toBe(200)
+    for (const request of onOther) expect((await server.inject(request as any)).statusCode).toBe(200)
     await server.close()
   })
 
@@ -220,11 +235,10 @@ describe('system users · what it refuses (T-9.5)', () => {
 
   it('never lets the last superuser who can sign in give system:admin away (LAST_SUPERUSER)', async () => {
     // The other superuser is blocked, and only a superuser could unblock it.
-    const { server, updated, counted } = await build({ users: [ROOT, OTHER, { ...PEER, blocked: true }] })
+    const { server, updated } = await build({ users: [ROOT, OTHER, { ...PEER, blocked: true }] })
 
     const demoted = await server.inject({ method: 'PUT', url: `/system/users/${ROOT.id}`, payload: { roles: ['system:auditor'] } })
     expect([demoted.statusCode, code(demoted)]).toEqual([409, 'LAST_SUPERUSER'])
-    expect(counted).toEqual([{ 'roles:arrayContains': 'system:admin', blocked: 'false' }])
     expect(updated).toEqual([])
 
     // Keeping the role, changing anything else, or demoting the blocked one is not giving it away.
@@ -236,6 +250,71 @@ describe('system users · what it refuses (T-9.5)', () => {
       expect((await server.inject({ method: 'PUT', url: `/system/users/${id}`, payload })).statusCode).toBe(200)
     }
     expect(updated.length).toBe(3)
+    await server.close()
+  })
+
+  it('refuses to remove or block the last superuser who can sign in, whoever asks (LAST_SUPERUSER)', async () => {
+    // Two requests, one session each: the caller still reads as a superuser after its own block.
+    const { server, removed, blocked } = await build({ users: [{ ...ROOT, blocked: true }, PEER] })
+
+    const asked = [
+      await server.inject({ method: 'DELETE', url: `/system/users/${PEER.id}` }),
+      await server.inject({ method: 'POST', url: `/system/users/${PEER.id}/block`, payload: { reason: 'left' } })
+    ]
+    expect(asked.map((res) => [res.statusCode, code(res)])).toEqual([
+      [409, 'LAST_SUPERUSER'],
+      [409, 'LAST_SUPERUSER']
+    ])
+    expect({ removed, blocked }).toEqual({ removed: [], blocked: [] })
+    await server.close()
+  })
+
+  it('answers 404 for an identity that does not exist, on every route that writes one', async () => {
+    const { server, updated, removed, blocked, unblocked, reset } = await build()
+    const url = '/system/users/sys-none'
+
+    for (const request of [
+      { method: 'PUT', url, payload: { roles: ['system:auditor'] } },
+      { method: 'DELETE', url },
+      { method: 'POST', url: `${url}/block`, payload: { reason: 'left' } },
+      { method: 'POST', url: `${url}/unblock` },
+      { method: 'POST', url: `${url}/mfa/reset` }
+    ]) {
+      const res = await server.inject(request as any)
+      expect([request.method, request.url, res.statusCode]).toEqual([request.method, request.url, 404])
+    }
+    expect({ updated, removed, blocked, unblocked, reset }).toEqual({ updated: [], removed: [], blocked: [], unblocked: [], reset: [] })
+    await server.close()
+  })
+
+  it('asks a new identity for an address and a password that pass the rule', async () => {
+    const { server, created } = await build()
+
+    for (const payload of [
+      { password: 'Str0ng-passw0rd!' },
+      { email: 'not an address', password: 'Str0ng-passw0rd!' },
+      { email: 'new@system.test' },
+      { email: 'new@system.test', password: 'weak' },
+      { email: 'new@system.test', password: `Aa1!${'x'.repeat(69)}` }
+    ]) {
+      expect((await server.inject({ method: 'POST', url: '/system/users', payload })).statusCode).toBe(400)
+    }
+    expect(created).toEqual([])
+    await server.close()
+  })
+
+  it('answers 409 EMAIL_ALREADY_REGISTERED for a taken address, on a create and on an update', async () => {
+    const taken = 'taken@system.test'
+    const { server } = await build({ taken })
+
+    const asked = [
+      await server.inject({ method: 'POST', url: '/system/users', payload: { email: taken, password: 'Str0ng-passw0rd!' } }),
+      await server.inject({ method: 'PUT', url: `/system/users/${OTHER.id}`, payload: { email: taken } })
+    ]
+    expect(asked.map((res) => [res.statusCode, code(res)])).toEqual([
+      [409, 'EMAIL_ALREADY_REGISTERED'],
+      [409, 'EMAIL_ALREADY_REGISTERED']
+    ])
     await server.close()
   })
 

@@ -82,7 +82,8 @@ export function appTables(schemaName: string) {
       ...stamps()
     },
     (t) => [
-      uniqueIndex('user_email_uq').on(t.email),
+      // On the expression, so one address is one account whatever wrote the row.
+      uniqueIndex('user_email_uq').on(sql`lower(${t.email})`),
       uniqueIndex('user_external_id_uq').on(t.externalId),
       uniqueIndex('user_username_uq').on(t.username).where(sql`${t.username} is not null`),
       index('user_reset_token_idx').on(t.resetPasswordToken),
@@ -435,7 +436,10 @@ export function registryTables(schemaName: string) {
       version: integer('version').notNull().default(1),
       ...stamps()
     },
-    (t) => [uniqueIndex('system_user_email_uq').on(t.email), uniqueIndex('system_user_external_id_uq').on(t.externalId)]
+    (t) => [
+      uniqueIndex('system_user_email_uq').on(sql`lower(${t.email})`),
+      uniqueIndex('system_user_external_id_uq').on(t.externalId)
+    ]
   )
 
   const impersonation = table(

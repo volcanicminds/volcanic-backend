@@ -59,7 +59,7 @@ const USER_METHODS = [
   'retrieveUserById', 'retrieveUserByExternalId', 'retrieveUserByEmail', 'retrieveUserByUsername',
   'retrieveUserByResetPasswordToken', 'retrieveUserByConfirmationToken', 'retrieveUserByPassword',
   'changePassword', 'forgotPassword', 'resetPassword', 'userConfirmation',
-  'blockUserById', 'unblockUserById', 'approveUserById', 'countQuery', 'findQuery',
+  'blockUserById', 'unblockUserById', 'approveUserById', 'keepingLastHolder', 'countQuery', 'findQuery',
   'saveMfaSecret', 'retrieveMfaSecret', 'enableMfa', 'disableMfa', 'forceDisableMfa'
 ] as const
 
@@ -81,7 +81,7 @@ const TENANT_METHODS = [
 const SYSTEM_USER_METHODS = [
   'createSystemUser', 'updateSystemUserById', 'deleteSystemUser', 'retrieveSystemUserById',
   'retrieveSystemUserByEmail', 'retrieveSystemUserByExternalId', 'retrieveSystemUserByPassword',
-  'blockSystemUserById', 'unblockSystemUserById', 'countQuery', 'findQuery',
+  'blockSystemUserById', 'unblockSystemUserById', 'keepingLastHolder', 'countQuery', 'findQuery',
   'saveMfaSecret', 'retrieveMfaSecret', 'enableMfa', 'disableMfa', 'recordMfaCounter'
 ] as const
 

@@ -96,7 +96,7 @@ CREATE INDEX "governance_log_action_idx" ON "governance_log" USING btree ("actio
 CREATE UNIQUE INDEX "migration_set_name_uq" ON "migration" USING btree ("set","name");--> statement-breakpoint
 CREATE UNIQUE INDEX "token_external_id_uq" ON "token" USING btree ("external_id");--> statement-breakpoint
 CREATE INDEX "token_deleted_at_idx" ON "token" USING btree ("deleted_at");--> statement-breakpoint
-CREATE UNIQUE INDEX "user_email_uq" ON "user" USING btree ("email");--> statement-breakpoint
+CREATE UNIQUE INDEX "user_email_uq" ON "user" USING btree (lower("email"));--> statement-breakpoint
 CREATE UNIQUE INDEX "user_external_id_uq" ON "user" USING btree ("external_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "user_username_uq" ON "user" USING btree ("username") WHERE "user"."username" is not null;--> statement-breakpoint
 CREATE INDEX "user_reset_token_idx" ON "user" USING btree ("reset_password_token");--> statement-breakpoint

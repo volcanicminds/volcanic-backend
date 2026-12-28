@@ -155,9 +155,17 @@ tokens carry `roles[]` used for authorization (`onRequest` normalizes `req.token
 `tokens` holder minting a `roles:['admin']` token would obtain admin. Only a real `admin` can grant
 `admin`, and only when `allow_multiple_admin` is `true` (§5).
 
-**Rule B — no action against admins.** A capability holder can never `update` / `delete` / `block` /
-`unblock` / `reset-password` / `reset-mfa` a subject that currently **is** an admin. Admins are
-**visible** in list/read to `users` holders, but **untouchable** except by a real admin.
+**Rule B: no action against admins.** A capability holder can never `update` / `delete` / `block` /
+`unblock` / `approve` / `reset-password` / `reset-mfa` a subject that currently **is** an admin, nor
+link or unlink its identities at a provider: a link is a credential, and whoever adds one signs in as
+that account. Admins are **visible** in list/read to `users` holders, but **untouchable** except by a
+real admin. The same holds for an integration token that carries `admin`: a `tokens` holder who is
+not an admin cannot update, remove, block or unblock it (403 `TOKEN_ROLE_FORBIDDEN`).
+
+Rule B and the founder's protections (§6.4) are one question, `accountActRefusal(req, target, act)`
+in `lib/util/authz.ts`. Every route that writes somebody's account asks it with the row as stored, so
+a route cannot apply one half and miss the other. A new kind of act is a new entry of the table
+beside it, which says who may do it to the founder.
 
 **Rule C — capabilities are immutable.** No one can create or associate capabilities at runtime;
 they live only in role definitions resolved at boot. A `users` holder **can assign roles** to users
@@ -179,9 +187,13 @@ may become "de facto admins" while remaining powerless against real admins.
 - The `allow_multiple_admin` guard must be enforced **symmetrically** on **create**, **update**, and
   **token creation** (today it exists only on `POST /users` create; `update` and token creation
   bypass it — see §8).
-- **Never zero admins.** At runtime, delete / demote / block is refused if it would drop the admin
-  count to zero (anti-lockout guard). This is separate from, and additional to, the sovereign
-  founder protection (§6).
+- **Never zero admins.** At runtime, a delete, an update (a demotion, `confirmed: false`), a block or
+  an unregister is refused when it would leave nobody who holds `admin` **and can sign in**: a
+  blocked, removed, unconfirmed or unapproved admin does not count. The manager method
+  `keepingLastHolder` holds the rule: it takes an advisory lock, applies the change and counts, in one
+  transaction, so two admins who remove each other at the same moment cannot both succeed. The
+  control plane keeps its last superuser the same way. This is separate from, and additional to, the
+  sovereign founder protection (§6).
 
 ## 6. Genesis of the first admin — Option Z
 
@@ -202,12 +214,12 @@ principle.
 > When the data layer *is* present, the reconciliation in §6.3 applies — including the fail-fast when
 > there is no admin and no `ADMIN_EMAIL` to bootstrap one.
 
-### 6.2 Founder identity = config match (no new column)
+### 6.2 Founder identity = a column of the row
 
-The founder is "the user whose `email === ADMIN_EMAIL`" (normalized lowercase/trim). Protection is
-**derived from the config match** at each mutation — **no persistent `protected` column, no
-migration**. Transfer/offboarding fits the env-driven deploy: **change `ADMIN_EMAIL` and redeploy →
-the new address becomes the founder; the previous one reverts to an ordinary admin.**
+The founder is the user whose `is_founder` column is `true`, in its own container
+(docs/AUTHORIZATION_V5.md §7). It is written once, on the first identity of an empty container, and
+the protections below read it from the stored row. `ADMIN_EMAIL` is read at boot only and does not
+move it: pointed at another admin, it logs a warning and leaves the founder where it is.
 
 ### 6.3 Boot reconciliation (base/system schema)
 
@@ -218,7 +230,9 @@ from provisioning and the system founder is seeded out-of-band, so genesis is sk
    - **not found →** create it as `admin`. Password: `ADMIN_PASSWORD` if provided, otherwise a
      strong random one **written to stdout only** (never the structured logger, which may be
      shipped/retained); rotation on first login is a documented follow-up, not yet enforced (§10).
-   - **found but not admin →** promote it to `admin` (config is authoritative).
+     An `ADMIN_PASSWORD` that the password rule refuses stops the boot, and nobody is created.
+   - **found but not admin →** promote it to `admin` only while nobody holds the role; otherwise log a
+     warning and promote nobody.
    - **found and admin →** no-op.
 2. `ADMIN_EMAIL` **unset** → allowed only when an admin already exists (peer admins, governed by
    never-zero); if there are **zero admins**, **fail-fast** at startup.
@@ -228,14 +242,13 @@ The instance therefore **never boots with zero admins**: either the founder is p
 
 ### 6.4 Sovereign founder protections (runtime)
 
-The founder (`email === ADMIN_EMAIL`) is protected against **everyone, admins included**:
+The founder (the `is_founder` row) is protected against **everyone, admins included**:
 
-- **not deletable**, **not demotable** (cannot lose the `admin` role), **not blockable**;
-- **email is immutable via API** (only changeable via env + redeploy — required to keep the config
-  match stable);
-- **sovereign credentials:** password/MFA are rotatable **only by the founder themselves** or via
-  env/redeploy. **No other admin can reset the founder** (prevents a co-admin from hijacking the
-  apex; recovery goes through operator-level env access).
+- **not deletable**, **not demotable** (cannot lose the `admin` role), **not blockable**, **not
+  unconfirmable**, and unable to unregister itself;
+- **email is immutable via API**;
+- **sovereign credentials:** password, MFA and the links to an identity provider change **only by the
+  founder's own hand**. No other admin can reset or link them, so a co-admin cannot take the apex over.
 
 ## 7. Multi-tenant
 

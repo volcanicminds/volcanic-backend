@@ -38,6 +38,12 @@ const subjectNotFound = (reply: FastifyReply, credential: Credential, plane: Pla
   return reply.status(404).send(httpError(404, 'Subject not found', 'SUBJECT_NOT_FOUND'))
 }
 
+/** A good signature naming somebody who may not act. The cookies go for the reason written above. */
+const subjectNotValid = (reply: FastifyReply, credential: Credential, plane: Plane) => {
+  if (credential.channel === 'cookie') clearSessionCookies(reply, plane)
+  return reply.status(403).send(httpError(403, 'User is not valid or blocked', 'USER_NOT_VALID'))
+}
+
 const normalizeRoles = (rolesArray: any[] | undefined): string[] => {
   if (!rolesArray || rolesArray.length === 0) {
     return [roles.public.code]
@@ -210,7 +216,7 @@ export default async (req: FastifyRequest, reply: FastifyReply) => {
             return subjectNotFound(reply, credential, plane)
           }
           if (!systemUserMayLogIn(systemUser)) {
-            return reply.status(403).send(httpError(403, 'User is not valid or blocked', 'USER_NOT_VALID'))
+            return subjectNotValid(reply, credential, plane)
           }
 
           req.systemUser = systemUser
@@ -219,14 +225,15 @@ export default async (req: FastifyRequest, reply: FastifyReply) => {
           return finishGates(req, reply, cfg, claims)
         }
 
-        const user: AuthenticatedUser | null = req.server['userManager']?.isImplemented()
+        const user: (AuthenticatedUser & { blocked?: boolean }) | null = req.server['userManager']?.isImplemented()
           ? await req.server['userManager'].retrieveUserByExternalId(dataContext(req), subjectId)
           : null
         if (!user) {
           return subjectNotFound(reply, credential, plane)
         }
-        if (!(await req.server['userManager'].isValidUser(user))) {
-          return reply.status(403).send(httpError(403, 'User is not valid or blocked', 'USER_NOT_VALID'))
+        // The row decides at every request, whoever wrote the block and whatever was signed before it.
+        if (user.blocked || !(await req.server['userManager'].isValidUser(user))) {
+          return subjectNotValid(reply, credential, plane)
         }
         req.user = user
 

@@ -1,13 +1,15 @@
 import { FastifyReply, FastifyRequest } from 'fastify'
 import type { ControlHandle, SystemUserManagement } from '../../../../types/global.js'
 import { httpError } from '../../../util/httpError.js'
-import * as regExp from '../../../util/regexp.js'
+import { EMAIL_ALREADY_REGISTERED, LAST_ROLE_HOLDER } from '../../../config/constants.js'
+import { normalizeEmail } from '../../../util/email.js'
+import { isEmail, passwordRefusal } from '../../../util/regexp.js'
 import { isSystemRoleCode } from '../../../loader/roles.js'
 import { includesRole } from '../../../util/authz.js'
 import { present } from './systemAuth.js'
 import { controlPolicy } from '../../../util/mfaPolicy.js'
 import { recordControlAccess } from '../../../util/accessLog.js'
-import { fieldNames, governed } from '../../../util/governance.js'
+import { fieldNames, governed, type GovernanceEvent } from '../../../util/governance.js'
 
 //
 // Platform identities, managed from the control scope.
@@ -50,22 +52,38 @@ const isSuperuser = (req: FastifyRequest) => includesRole(req.roles?.() ?? [], S
 
 const apexRefused = (reply: FastifyReply, message: string) => reply.status(403).send(httpError(403, message, 'SUPERUSER_ONLY'))
 
-async function actsOnSuperuser(req: FastifyRequest, id: unknown): Promise<boolean> {
-  if (isSuperuser(req)) return false
-  const target = await manager(req).retrieveSystemUserById(control(req), String(id))
-  return includesRole(target?.roles, SUPERUSER)
-}
+/** Whether the target is a superuser and the caller is not. */
+const isAboveOperator = (req: FastifyRequest, target: { roles?: unknown }) => !isSuperuser(req) && includesRole(target.roles, SUPERUSER)
+
+const emailRegistered = (reply: FastifyReply) =>
+  // The platform's own user list is not public, and this route is behind a capability, so
+  // an explicit conflict is safe here in a way it would not be on a public registration.
+  reply.status(409).send(httpError(409, 'A platform administrator with that email already exists', EMAIL_ALREADY_REGISTERED))
+
+const errorCode = (err: unknown) => (err as { code?: unknown } | null)?.code
 
 /**
- * Whether the subject is the last superuser who can sign in. Only a role change can take the plane
- * to none: a superuser cannot delete or block itself, and nobody else may act on one. A blocked
- * superuser does not count, since only a superuser could unblock it. `roles` is an array column,
- * so the filter is `arrayContains`: `in` compares the whole array and Postgres refuses it.
+ * Runs a write on the platform identity `id` with its governance row, and answers for the two rules
+ * the data layer enforces inside it: the plane always keeps a superuser who can sign in, since only
+ * a superuser could bring one back, and an address belongs to one identity. Every write on `change`
+ * goes through the handle it receives. `last` is what the refusal says of the last superuser.
  */
-async function isLastSuperuser(req: FastifyRequest, id: unknown): Promise<boolean> {
-  const target = await manager(req).retrieveSystemUserById(control(req), String(id))
-  if (!includesRole(target?.roles, SUPERUSER) || target?.blocked) return false
-  return Number(await manager(req).countQuery(control(req), { 'roles:arrayContains': SUPERUSER, blocked: 'false' })) <= 1
+async function changingAccount<T>(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  id: string,
+  last: string,
+  change: (tx: ControlHandle) => Promise<T>,
+  event: (result: T) => GovernanceEvent | null
+): Promise<{ done: T } | null> {
+  try {
+    return { done: await governed(req, (tx: ControlHandle) => manager(req).keepingLastHolder(tx, id, SUPERUSER, change), event) }
+  } catch (err) {
+    if (errorCode(err) === LAST_ROLE_HOLDER) reply.status(409).send(httpError(409, last, 'LAST_SUPERUSER'))
+    else if (errorCode(err) === EMAIL_ALREADY_REGISTERED) emailRegistered(reply)
+    else throw err
+    return null
+  }
 }
 
 /**
@@ -83,7 +101,7 @@ export async function resetMfa(req: FastifyRequest, reply: FastifyReply) {
 
   const target = await manager(req).retrieveSystemUserById(control(req), String(id))
   if (!target) return reply.status(404).send()
-  if (!isSuperuser(req) && includesRole(target.roles, SUPERUSER)) return apexRefused(reply, "Only a superuser resets a superuser's second factor")
+  if (isAboveOperator(req, target)) return apexRefused(reply, "Only a superuser resets a superuser's second factor")
 
   await governed(
     req,
@@ -118,12 +136,10 @@ export async function create(req: FastifyRequest, reply: FastifyReply) {
   if (unavailable(req, reply)) return
 
   const data = req.data()
-  if (!data.email || !regExp.email.test(String(data.email))) {
-    return reply.status(400).send(httpError(400, 'Email not valid'))
-  }
-  if (!data.password || !regExp.password.test(String(data.password))) {
-    return reply.status(400).send(httpError(400, 'Password not valid'))
-  }
+  if (!isEmail(data.email)) return reply.status(400).send(httpError(400, 'Email not valid'))
+  // Required here, unlike a tenant user's: the plane has no reset for its holder to set a first one.
+  const refused = passwordRefusal(data.password)
+  if (refused) return reply.status(400).send(httpError(400, refused))
 
   const unknown = invalidRoles(data.roles)
   if (unknown.length) {
@@ -131,19 +147,17 @@ export async function create(req: FastifyRequest, reply: FastifyReply) {
   }
   if (!isSuperuser(req) && includesRole(data.roles, SUPERUSER)) return apexRefused(reply, 'Only a superuser grants system:admin')
 
-  const existing = await manager(req).retrieveSystemUserByEmail(control(req), String(data.email))
-  if (existing) {
-    // The platform's own user list is not public, and this route is behind a capability, so
-    // an explicit conflict is safe here in a way it would not be on a public registration.
-    return reply.status(409).send(httpError(409, 'A platform administrator with that email already exists'))
+  try {
+    const created = await governed(
+      req,
+      (tx) => manager(req).createSystemUser(tx, data),
+      (row) => ({ action: 'system_user.created', targetId: row.id, detail: { roles: row.roles ?? [] } })
+    )
+    return reply.code(201).send(present(created))
+  } catch (err) {
+    if (errorCode(err) === EMAIL_ALREADY_REGISTERED) return emailRegistered(reply)
+    throw err
   }
-
-  const created = await governed(
-    req,
-    (tx) => manager(req).createSystemUser(tx, data),
-    (row) => ({ action: 'system_user.created', targetId: row.id, detail: { roles: row.roles ?? [] } })
-  )
-  return reply.code(201).send(present(created))
 }
 
 export async function update(req: FastifyRequest, reply: FastifyReply) {
@@ -157,15 +171,21 @@ export async function update(req: FastifyRequest, reply: FastifyReply) {
     return reply.status(400).send(httpError(400, `Not control roles: ${unknown.join(', ')}`, 'ROLE_NOT_IN_SCOPE'))
   }
   if (!isSuperuser(req) && includesRole(data.roles, SUPERUSER)) return apexRefused(reply, 'Only a superuser grants system:admin')
-  if (await actsOnSuperuser(req, id)) return apexRefused(reply, 'Only a superuser changes a superuser')
-  if (Array.isArray(data.roles) && !includesRole(data.roles, SUPERUSER) && (await isLastSuperuser(req, id))) {
-    return reply.status(409).send(httpError(409, 'The last superuser cannot give system:admin away', 'LAST_SUPERUSER'))
+
+  const target = await manager(req).retrieveSystemUserById(control(req), id)
+  if (!target) return reply.status(404).send()
+  if (isAboveOperator(req, target)) return apexRefused(reply, 'Only a superuser changes a superuser')
+  if (data.email !== undefined && normalizeEmail(data.email) !== normalizeEmail(target.email) && !isEmail(data.email)) {
+    return reply.status(400).send(httpError(400, 'Email not valid'))
   }
 
   // The roles are kept as they became: a grant is the change an auditor looks for first.
-  const updated = await governed(
+  const updated = await changingAccount(
     req,
-    (tx) => manager(req).updateSystemUserById(tx, id, data),
+    reply,
+    target.id,
+    'The last superuser cannot give system:admin away',
+    (tx) => manager(req).updateSystemUserById(tx, target.id, data),
     (row) =>
       row && {
         action: 'system_user.updated',
@@ -173,8 +193,8 @@ export async function update(req: FastifyRequest, reply: FastifyReply) {
         detail: { requested: fieldNames(data), ...(Array.isArray(data.roles) ? { roles: row.roles } : {}) }
       }
   )
-  if (!updated) return reply.status(404).send()
-  return reply.send(present(updated))
+  if (!updated) return reply
+  return updated.done ? reply.send(present(updated.done)) : reply.status(404).send()
 }
 
 export async function remove(req: FastifyRequest, reply: FastifyReply) {
@@ -186,15 +206,20 @@ export async function remove(req: FastifyRequest, reply: FastifyReply) {
   if (req.systemUser?.id === id) {
     return reply.status(409).send(httpError(409, 'A platform administrator cannot delete itself', 'SELF_DELETE'))
   }
-  if (await actsOnSuperuser(req, id)) return apexRefused(reply, 'Only a superuser removes a superuser')
+  const target = await manager(req).retrieveSystemUserById(control(req), id)
+  if (!target) return reply.status(404).send()
+  if (isAboveOperator(req, target)) return apexRefused(reply, 'Only a superuser removes a superuser')
 
-  const done = await governed(
+  const removed = await changingAccount(
     req,
-    (tx) => manager(req).deleteSystemUser(tx, id),
-    (changed) => (changed ? { action: 'system_user.deleted', targetId: id } : null)
+    reply,
+    target.id,
+    'The last superuser cannot be removed',
+    (tx) => manager(req).deleteSystemUser(tx, target.id),
+    (changed) => (changed ? { action: 'system_user.deleted', targetId: target.id } : null)
   )
-  if (!done) return reply.status(404).send()
-  return reply.send({ ok: true })
+  if (!removed) return reply
+  return removed.done ? reply.send({ ok: true }) : reply.status(404).send()
 }
 
 export async function block(req: FastifyRequest, reply: FastifyReply) {
@@ -205,27 +230,35 @@ export async function block(req: FastifyRequest, reply: FastifyReply) {
   if (req.systemUser?.id === id) {
     return reply.status(409).send(httpError(409, 'A platform administrator cannot block itself', 'SELF_BLOCK'))
   }
-  if (await actsOnSuperuser(req, id)) return apexRefused(reply, 'Only a superuser blocks a superuser')
+  // The manager answers true whether or not the row exists: this read is what tells a wrong id.
+  const target = await manager(req).retrieveSystemUserById(control(req), id)
+  if (!target) return reply.status(404).send()
+  if (isAboveOperator(req, target)) return apexRefused(reply, 'Only a superuser blocks a superuser')
 
-  // The manager answers true whether or not the row exists: the event is written only for one that does.
-  await governed(
+  const blocked = await changingAccount(
     req,
-    async (tx) =>
-      (await manager(req).retrieveSystemUserById(tx, id)) && (await manager(req).blockSystemUserById(tx, id, String(reason ?? ''))),
-    (changed) => (changed ? { action: 'system_user.blocked', targetId: id, detail: reason ? { reason: String(reason) } : null } : null)
+    reply,
+    target.id,
+    'The last superuser cannot be blocked',
+    (tx) => manager(req).blockSystemUserById(tx, target.id, String(reason ?? '')),
+    () => ({ action: 'system_user.blocked', targetId: target.id, detail: reason ? { reason: String(reason) } : null })
   )
-  return reply.send(present(await manager(req).retrieveSystemUserById(control(req), id)))
+  if (!blocked) return reply
+  return reply.send(present(await manager(req).retrieveSystemUserById(control(req), target.id)))
 }
 
 export async function unblock(req: FastifyRequest, reply: FastifyReply) {
   if (unavailable(req, reply)) return
 
   const { id } = req.parameters()
-  if (await actsOnSuperuser(req, id)) return apexRefused(reply, 'Only a superuser unblocks a superuser')
+  const target = await manager(req).retrieveSystemUserById(control(req), id)
+  if (!target) return reply.status(404).send()
+  if (isAboveOperator(req, target)) return apexRefused(reply, 'Only a superuser unblocks a superuser')
+
   await governed(
     req,
-    async (tx) => (await manager(req).retrieveSystemUserById(tx, id)) && (await manager(req).unblockSystemUserById(tx, id)),
-    (changed) => (changed ? { action: 'system_user.unblocked', targetId: id } : null)
+    (tx) => manager(req).unblockSystemUserById(tx, target.id),
+    () => ({ action: 'system_user.unblocked', targetId: target.id })
   )
-  return reply.send(present(await manager(req).retrieveSystemUserById(control(req), id)))
+  return reply.send(present(await manager(req).retrieveSystemUserById(control(req), target.id)))
 }

@@ -101,7 +101,9 @@ export interface UserManagement {
 
   // `created`, when given, runs in the transaction that inserts the user, with that transaction as
   // its handle: a throw undoes both. Not run when the address is taken (EMAIL_ALREADY_REGISTERED).
+  // Without a password the account gets a random secret nobody knows.
   createUser(ctx: DataHandle, data: NewUser, created?: (tx: DataHandle, user: User) => Promise<void>): Promise<User>
+  // An address another account holds throws EMAIL_ALREADY_REGISTERED, as on a creation.
   updateUserById(ctx: DataHandle, id: string, data: Partial<User>): Promise<User | null>
   deleteUser(ctx: DataHandle, id: string): Promise<boolean>            // soft delete: sets deleted_at
   resetExternalId(ctx: DataHandle, id: string): Promise<string>        // invalidates every token of the user
@@ -124,6 +126,8 @@ export interface UserManagement {
   unblockUserById(ctx: DataHandle, id: string): Promise<boolean>
   /** Ends the wait of an account created under `approval`; false when it was not waiting. */
   approveUserById(ctx: DataHandle, id: string): Promise<boolean>
+  /** Runs `change` on the account `id`; throws `LAST_ROLE_HOLDER` when nobody who can sign in holds `role` after it. */
+  keepingLastHolder<T>(ctx: DataHandle, id: string, role: string, change: (tx: DataHandle) => Promise<T>): Promise<T>
 
   countQuery(ctx: DataHandle, data: VQuery): Promise<number>
   findQuery(ctx: DataHandle, data: VQuery): Promise<VFindResult<User>>
@@ -139,6 +143,15 @@ export interface UserManagement {
 
 `isValidUser` is asked with the row at every request and at every renewal of a session: it must
 refuse a removed user (`deletedAt`), or `deleteUser` changes nothing for the sessions already open.
+The core itself refuses a row that carries `blocked`, whatever this method answers.
+
+An address is stored and looked up trimmed and lowercase, on creation, update and every lookup: a
+manager that stores it as typed locks its owner out.
+
+`keepingLastHolder` takes a lock, applies the change and counts, in one transaction, and a refusal
+undoes the change. The change writes through the `tx` it receives: a write on another handle stays out
+of the transaction, and a refusal does not undo it. The core calls it for an update, a removal, a
+block and an unregister.
 
 **Changes from v4**: `disableUserById` is removed (it duplicated `blockUserById`);
 `forceDisableMfaForAdmin(email)` becomes `forceDisableMfa(ctx, userId)` (the old name described
@@ -247,6 +260,8 @@ export interface SystemUserManagement {
   retrieveSystemUserByPassword(ctx: ControlHandle, email: string, password: string): Promise<SystemUser | null>
   blockSystemUserById(ctx: ControlHandle, id: string, reason: string): Promise<boolean>
   unblockSystemUserById(ctx: ControlHandle, id: string): Promise<boolean>
+  /** As `UserManagement.keepingLastHolder`, on the control plane. */
+  keepingLastHolder<T>(ctx: ControlHandle, id: string, role: string, change: (tx: ControlHandle) => Promise<T>): Promise<T>
   countQuery(ctx: ControlHandle, data: VQuery): Promise<number>
   findQuery(ctx: ControlHandle, data: VQuery): Promise<VFindResult<SystemUser>>
   // MFA, same four methods as UserManagement

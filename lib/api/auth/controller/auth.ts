@@ -1,11 +1,13 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { FastifyReply, FastifyRequest } from 'fastify'
-import * as regExp from '../../../util/regexp.js'
+import { isEmail, passwordRefusal } from '../../../util/regexp.js'
+import { normalizeEmail } from '../../../util/email.js'
+import { accountActRefusal } from '../../../util/authz.js'
 import { allowsEnrolment, allowsSelfDisable, mfaAvailable, tenantPolicy } from '../../../util/mfaPolicy.js'
 import { httpError } from '../../../util/httpError.js'
 import { dataContext, isTenancyEnabled } from '../../../util/tenancy.js'
 import { uuidv7 } from '../../../util/uuid.js'
-import { EMAIL_ALREADY_REGISTERED } from '../../../config/constants.js'
+import { EMAIL_ALREADY_REGISTERED, LAST_ROLE_HOLDER } from '../../../config/constants.js'
 import { authRegisterBodySchema } from '../../../schemas/auth.js'
 import { createUserWith, projectFields } from '../../../util/userCreation.js'
 import { envInt } from '../../../util/env.js'
@@ -95,26 +97,20 @@ async function registerOnce(req: FastifyRequest, reply: FastifyReply) {
   if (!data.username) {
     return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'Username not valid' })
   }
-  if (!regExp.isEmail(data.email)) {
+  if (!isEmail(data.email)) {
     return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'Email not valid' })
   }
-  if (!password || !regExp.password.test(password)) {
-    return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'Password not valid' })
+  const refused = passwordRefusal(password)
+  if (refused) {
+    return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: refused })
   }
   if (!password2 || password2 !== password) {
     return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'Repeated password not match' })
   }
 
-  // Registration never grants the admin role — the admin apex is provisioned only at boot
-  // from ADMIN_EMAIL (see docs/AUTHORIZATION_MODEL.md §6). `public` is the default.
-  const publicRole = global.roles?.public?.code || 'public'
-  const adminRole = global.roles?.admin?.code || 'admin'
-  data.roles = (data.requiredRoles || [])
-    .map((r: string) => global.roles[r]?.code)
-    .filter((r?: string) => !!r && r !== adminRole)
-  if (!data.roles.includes(publicRole)) {
-    data.roles.push(publicRole)
-  }
+  // The visitor never chooses a role: whoever registers holds `public`, and an administrator grants
+  // the rest (docs/AUTHORIZATION_MODEL.md §6).
+  data.roles = [global.roles?.public?.code || 'public']
 
   // No lookup before the insert, on purpose. A pre-check answers before anything expensive
   // has happened, so a taken address comes back in milliseconds and a free one comes back
@@ -163,7 +159,7 @@ async function registerOnce(req: FastifyRequest, reply: FastifyReply) {
       id: uuidv7(),
       externalId: uuidv7(),
       username: data.username ?? null,
-      email: String(data.email).trim().toLowerCase(),
+      email: normalizeEmail(data.email),
       roles: data.roles
     }
   }
@@ -183,29 +179,37 @@ async function registerOnce(req: FastifyRequest, reply: FastifyReply) {
   return user
 }
 
+/**
+ * The signed in person closes their own account: the target is the caller, never a name in the body.
+ *
+ * Closing is a block, since the framework does not delete accounts: every credential stops working
+ * and an administrator can undo it.
+ */
 export async function unregister(req: FastifyRequest, reply: FastifyReply) {
-  const { email, password } = req.data()
-
-  const user = await req.server['userManager'].retrieveUserByPassword(dataContext(req), email, password)
-  const isValid = await req.server['userManager'].isValidUser(user)
-
-  // A blocked account answers as a wrong secret does: telling the two apart tells whoever holds
-  // the secret that the account exists and has been blocked.
-  if (!isValid || user.blocked) {
-    return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'Wrong credentials' })
+  const user = req.user
+  // An integration token passes `isAuthenticated` and has no account to close.
+  if (!user) {
+    return reply.status(401).send({ statusCode: 401, error: 'Unauthorized', message: 'Unauthorized' })
   }
 
-  // Blocking is the operation the contract actually has, and it is what this route means in a
-  // framework that does not delete accounts: the credentials stop working and an administrator
-  // can undo it.
-  const blocked = await req.server['userManager'].blockUserById(dataContext(req), user.id, 'unregistered by the user')
-  if (!blocked) {
-    return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'User not valid' })
+  const refused = accountActRefusal(req, user, 'unregister')
+  if (refused) {
+    return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: refused })
   }
-  // The request hook does not read `blocked`: without a new identifier every access token already
-  // signed would keep working until its own expiry.
-  await req.server['userManager'].resetExternalId(dataContext(req), user.id)
 
+  const users = req.server['userManager']
+  try {
+    await users.keepingLastHolder(dataContext(req), user.id, roles.admin.code, async (tx) => {
+      await users.blockUserById(tx, user.id, 'unregistered by the user')
+      // An unblock brings the account back, not the tokens signed before.
+      await users.resetExternalId(tx, user.id)
+    })
+  } catch (err: any) {
+    if (err?.code !== LAST_ROLE_HOLDER) throw err
+    return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'Cannot unregister the last admin' })
+  }
+
+  clearSessionCookies(reply, 'tenant')
   return { ok: true }
 }
 
@@ -216,12 +220,12 @@ export async function validatePassword(req: FastifyRequest, reply: FastifyReply)
     return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'Password cannot be null' })
   }
 
-  const match = regExp.password.test(password)
-  if (!match) {
-    return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'Password is not valid' })
+  const refused = passwordRefusal(password)
+  if (refused) {
+    return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: refused })
   }
 
-  return { ok: match }
+  return { ok: true }
 }
 
 export async function changePassword(req: FastifyRequest, reply: FastifyReply) {
@@ -236,20 +240,21 @@ export async function changePassword(req: FastifyRequest, reply: FastifyReply) {
 
   const { email, oldPassword, newPassword1, newPassword2 } = req.data()
 
-  if (_user.email !== email) {
+  if (normalizeEmail(_user.email) !== normalizeEmail(email)) {
     return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'Email not valid' })
   }
 
-  if (!newPassword1 || !regExp.password.test(newPassword1)) {
-    return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'New password is not valid' })
+  const refused = passwordRefusal(newPassword1, 'New password')
+  if (refused) {
+    return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: refused })
   }
 
   if (!newPassword2 || newPassword2 !== newPassword1) {
     return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'Repeated new password not match' })
   }
 
-  let user = await req.server['userManager'].retrieveUserByPassword(dataContext(req), email, oldPassword)
-  let isValid = await req.server['userManager'].isValidUser(user)
+  const user = await req.server['userManager'].retrieveUserByPassword(dataContext(req), email, oldPassword)
+  const isValid = await req.server['userManager'].isValidUser(user)
 
   // A blocked account answers as a wrong secret does: telling the two apart tells whoever holds
   // the secret that the account exists and has been blocked.
@@ -257,9 +262,7 @@ export async function changePassword(req: FastifyRequest, reply: FastifyReply) {
     return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'Wrong credentials' })
   }
 
-  user = await req.server['userManager'].changePassword(dataContext(req), email, newPassword1, oldPassword)
-  isValid = await req.server['userManager'].isValidUser(user)
-  return { ok: isValid }
+  return { ok: await req.server['userManager'].changePassword(dataContext(req), email, newPassword1, oldPassword) }
 }
 
 export async function forgotPassword(req: FastifyRequest, reply: FastifyReply) {
@@ -269,7 +272,7 @@ export async function forgotPassword(req: FastifyRequest, reply: FastifyReply) {
     throw new Error('Not implemented')
   }
 
-  if (!username && !regExp.isEmail(email)) {
+  if (!username && !isEmail(email)) {
     return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'Missing a valid user identifier' })
   }
 
@@ -307,8 +310,8 @@ export async function confirmEmail(req: FastifyRequest, reply: FastifyReply) {
     return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'Missing the confirm email token' })
   }
 
-  let user = await req.server['userManager'].retrieveUserByConfirmationToken(dataContext(req), code)
-  let isValid = await req.server['userManager'].isValidUser(user)
+  const user = await req.server['userManager'].retrieveUserByConfirmationToken(dataContext(req), code)
+  const isValid = await req.server['userManager'].isValidUser(user)
 
   // A blocked account answers as a wrong secret does: telling the two apart tells whoever holds
   // the secret that the account exists and has been blocked.
@@ -316,10 +319,7 @@ export async function confirmEmail(req: FastifyRequest, reply: FastifyReply) {
     return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'Wrong credentials' })
   }
 
-  user = await req.server['userManager'].userConfirmation(dataContext(req), user)
-  isValid = await req.server['userManager'].isValidUser(user)
-
-  return { ok: isValid }
+  return { ok: await req.server['userManager'].userConfirmation(dataContext(req), user) }
 }
 
 export async function resetPassword(req: FastifyRequest, reply: FastifyReply) {
@@ -329,16 +329,17 @@ export async function resetPassword(req: FastifyRequest, reply: FastifyReply) {
     throw new Error('Not implemented')
   }
 
-  if (!newPassword1 || !regExp.password.test(newPassword1)) {
-    return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'New password not valid' })
+  const refused = passwordRefusal(newPassword1, 'New password')
+  if (refused) {
+    return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: refused })
   }
 
   if (!newPassword2 || newPassword2 !== newPassword1) {
     return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'Repeated new password not match' })
   }
 
-  let user = await req.server['userManager'].retrieveUserByResetPasswordToken(dataContext(req), code)
-  let isValid = await req.server['userManager'].isValidUser(user)
+  const user = await req.server['userManager'].retrieveUserByResetPasswordToken(dataContext(req), code)
+  const isValid = await req.server['userManager'].isValidUser(user)
 
   // A blocked account answers as a wrong secret does: telling the two apart tells whoever holds
   // the secret that the account exists and has been blocked.
@@ -352,9 +353,7 @@ export async function resetPassword(req: FastifyRequest, reply: FastifyReply) {
     return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'Reset token expired' })
   }
 
-  user = await req.server['userManager'].resetPassword(dataContext(req), user, newPassword1)
-  isValid = await req.server['userManager'].isValidUser(user)
-  return { ok: isValid, user }
+  return { ok: await req.server['userManager'].resetPassword(dataContext(req), user, newPassword1) }
 }
 
 /**
@@ -415,8 +414,7 @@ export async function refreshToken(req: FastifyRequest, reply: FastifyReply) {
 }
 
 export async function invalidateTokens(req: FastifyRequest, reply: FastifyReply) {
-  let isValid = await req.server['userManager'].isValidUser(req.user)
-  if (!req.user || !isValid) {
+  if (!req.user || !(await req.server['userManager'].isValidUser(req.user))) {
     return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'User not linked' })
   }
 
@@ -434,10 +432,9 @@ export async function invalidateTokens(req: FastifyRequest, reply: FastifyReply)
   // subject carries: the next rows will carry the new one.
   await recordTenantAccess(req, { event: 'tokens.invalidated', outcome: 'success', subjectId: req.user.externalId ?? null })
 
-  const user = await req.server['userManager'].resetExternalId(dataContext(req), req.user.id)
-  isValid = await req.server['userManager'].isValidUser(user)
+  const externalId = await req.server['userManager'].resetExternalId(dataContext(req), req.user.id)
   clearSessionCookies(reply, 'tenant')
-  return { ok: isValid }
+  return { ok: Boolean(externalId) }
 }
 
 /**

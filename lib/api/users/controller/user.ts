@@ -1,7 +1,10 @@
 import { FastifyReply, FastifyRequest } from 'fastify'
-import type { AuthenticatedUser } from '../../../../types/global.js'
+import type { AuthenticatedUser, DataHandle } from '../../../../types/global.js'
+import { EMAIL_ALREADY_REGISTERED, LAST_ROLE_HOLDER } from '../../../config/constants.js'
 import { tenantPolicy } from '../../../util/mfaPolicy.js'
-import { includesRole, isFounder } from '../../../util/authz.js'
+import { accountActRefusal, includesRole, type AccountAct } from '../../../util/authz.js'
+import { normalizeEmail } from '../../../util/email.js'
+import { isEmail, passwordRefusal } from '../../../util/regexp.js'
 import { dataContext } from '../../../util/tenancy.js'
 import { recordTenantAccess } from '../../../util/accessLog.js'
 import { httpError } from '../../../util/httpError.js'
@@ -11,13 +14,36 @@ import { userBodySchema } from '../../../schemas/user.js'
 const forbidden = (reply: FastifyReply, message: string) =>
   reply.status(403).send({ statusCode: 403, error: 'Forbidden', message })
 
-// The admin role is a restricted apex (default single, see allow_multiple_admin). This
-// guards against dropping to zero admins, which would lock the instance out. `roles` is an array
-// column: `in` compares the whole array, and Postgres refuses it.
-async function isLastAdmin(req: FastifyRequest): Promise<boolean> {
-  const total = await req.server['userManager'].countQuery(dataContext(req), { 'roles:arrayContains': roles.admin.code })
-  return Number(total) <= 1
+const badRequest = (reply: FastifyReply, message: string) =>
+  reply.status(400).send({ statusCode: 400, error: 'Bad Request', message })
+
+const errorCode = (err: unknown) => (err as { code?: unknown } | null)?.code
+
+/**
+ * Runs a write on the account `id` and answers for the two rules the data layer enforces inside it:
+ * a container never drops to zero admins who can sign in, which would lock it out, and an address
+ * belongs to one account. Every write on `change` goes through the handle it receives.
+ */
+async function changingAccount<T>(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  id: string,
+  act: AccountAct,
+  change: (tx: DataHandle) => Promise<T>
+): Promise<T | FastifyReply> {
+  try {
+    return await req.server['userManager'].keepingLastHolder(dataContext(req), id, roles.admin.code, change)
+  } catch (err) {
+    if (errorCode(err) === LAST_ROLE_HOLDER) return forbidden(reply, `Cannot ${act} the last admin`)
+    if (errorCode(err) === EMAIL_ALREADY_REGISTERED) return emailRegistered(reply)
+    throw err
+  }
 }
+
+// The route is behind the `users` capability, whose holder can list the accounts: the conflict
+// tells it nothing new, as it would tell a visitor of the public registration.
+const emailRegistered = (reply: FastifyReply) =>
+  reply.status(409).send(httpError(409, 'Email already registered', EMAIL_ALREADY_REGISTERED))
 
 export async function getRoles(_req: FastifyRequest, reply: FastifyReply) {
   const allRoles = Object.keys(roles).map((key) => roles[key])
@@ -52,22 +78,28 @@ export async function create(req: FastifyRequest, reply: FastifyReply) {
   ) {
     return forbidden(reply, 'Cannot assign the admin role')
   }
+  // Checked here and not in the schema, which a project may replace.
+  if (!isEmail(data.email)) return badRequest(reply, 'Email not valid')
+  // Without a password the account gets a secret nobody knows, and its holder sets one by the reset.
+  const refused = data.password === undefined ? null : passwordRefusal(data.password)
+  if (refused) return badRequest(reply, refused)
 
-  // Pass req.runner so creation lands in the resolved tenant schema (multi-tenant);
-  // createUser already persists and returns the saved entity, so do NOT re-save via
-  // entity.User.save() — that active-record call always targets the global/public
-  // connection and would both double-write and break tenant isolation.
-  const user = await createUserWith(
-    req.server.onUserCreated,
-    req.server['userManager'],
-    dataContext(req),
-    data,
-    'admin',
-    req.server.onUserCreated ? projectFields(req.server, 'userBodySchema', userBodySchema.properties, data) : {}
-  )
-  if (!user) {
-    return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'User not creatable' })
+  // The handle of the request, so the row lands in the container the tenant resolved to.
+  let user
+  try {
+    user = await createUserWith(
+      req.server.onUserCreated,
+      req.server['userManager'],
+      dataContext(req),
+      data,
+      'admin',
+      req.server.onUserCreated ? projectFields(req.server, 'userBodySchema', userBodySchema.properties, data) : {}
+    )
+  } catch (err) {
+    if (errorCode(err) === EMAIL_ALREADY_REGISTERED) return emailRegistered(reply)
+    throw err
   }
+  if (!user) return badRequest(reply, 'User not creatable')
 
   // Opt-in (allow_admin_create_confirmed_users): admin-created users are activated
   // immediately (confirmed, no pending confirmation token) so they can log in right
@@ -75,7 +107,8 @@ export async function create(req: FastifyRequest, reply: FastifyReply) {
   // Self-registration (POST /auth/register) is unaffected: createUser always starts
   // users unconfirmed.
   if (config.options?.allow_admin_create_confirmed_users === true && data.confirmed !== false) {
-    return await req.server['userManager'].userConfirmation(dataContext(req), user)
+    await req.server['userManager'].userConfirmation(dataContext(req), user)
+    return await req.server['userManager'].retrieveUserById(dataContext(req), user.id)
   }
 
   return user
@@ -87,29 +120,22 @@ export async function update(req: FastifyRequest, reply: FastifyReply) {
     return reply.status(400).send('Missing required id parameter')
   }
 
-  const { id: _id, ...userData } = req.data()
+  // A block has routes of its own, which also stop the tokens already signed: its columns are
+  // dropped here whatever the body schema lets through, since a project may replace the schema.
+  const { id: _id, blocked: _blocked, blockedReason: _reason, blockedAt: _at, ...userData } = req.data()
 
   const target = await req.server['userManager'].retrieveUserById(dataContext(req), id)
-  const targetIsAdmin = includesRole(target?.roles, roles.admin.code)
   const changingRoles = Object.prototype.hasOwnProperty.call(userData, 'roles')
+  const changingEmail = userData.email !== undefined && normalizeEmail(userData.email) !== normalizeEmail(target?.email)
 
-  // Sovereign founder: cannot be demoted or have its email changed through the API. The
-  // question is asked of the ROW, so the answer belongs to this container and to no other.
-  if (isFounder(target)) {
-    if (changingRoles && !includesRole(userData.roles, roles.admin.code)) {
-      return forbidden(reply, 'Cannot demote the sovereign admin')
-    }
-    if (
-      typeof userData.email === 'string' &&
-      userData.email.trim().toLowerCase() !== (target.email || '').trim().toLowerCase()
-    ) {
-      return forbidden(reply, 'Cannot change the sovereign admin email')
-    }
-  }
-
-  // Rule B: only an admin may modify an admin subject.
-  if (targetIsAdmin && !req.hasRole(roles.admin)) {
-    return forbidden(reply, 'Cannot modify an admin user')
+  // One request may be several acts, and each has its own rule.
+  const acts: AccountAct[] = ['modify']
+  if (changingRoles && !includesRole(userData.roles, roles.admin.code)) acts.push('demote')
+  if (changingEmail) acts.push('change the email of')
+  if (userData.confirmed === false) acts.push('unconfirm')
+  for (const act of acts) {
+    const refused = accountActRefusal(req, target, act)
+    if (refused) return forbidden(reply, refused)
   }
   // Rule A: assigning the admin role requires an admin caller AND allow_multiple_admin.
   if (
@@ -119,12 +145,11 @@ export async function update(req: FastifyRequest, reply: FastifyReply) {
   ) {
     return forbidden(reply, 'Cannot assign the admin role')
   }
-  // Never drop to zero admins: refuse demoting the last admin.
-  if (targetIsAdmin && changingRoles && !includesRole(userData.roles, roles.admin.code) && (await isLastAdmin(req))) {
-    return forbidden(reply, 'Cannot demote the last admin')
-  }
+  if (changingEmail && !isEmail(userData.email)) return badRequest(reply, 'Email not valid')
 
-  return await req.server['userManager'].updateUserById(dataContext(req), id, userData)
+  return await changingAccount(req, reply, id, acts.includes('demote') ? 'demote' : 'unconfirm', (tx) =>
+    req.server['userManager'].updateUserById(tx, id, userData)
+  )
 }
 
 export async function remove(req: FastifyRequest, reply: FastifyReply) {
@@ -134,22 +159,10 @@ export async function remove(req: FastifyRequest, reply: FastifyReply) {
   }
 
   const target = await req.server['userManager'].retrieveUserById(dataContext(req), id)
-  const targetIsAdmin = includesRole(target?.roles, roles.admin.code)
+  const refused = accountActRefusal(req, target, 'delete')
+  if (refused) return forbidden(reply, refused)
 
-  // Sovereign founder: cannot be deleted.
-  if (isFounder(target)) {
-    return forbidden(reply, 'Cannot delete the sovereign admin')
-  }
-  // Rule B: only an admin may delete an admin subject.
-  if (targetIsAdmin && !req.hasRole(roles.admin)) {
-    return forbidden(reply, 'Cannot delete an admin user')
-  }
-  // Never drop to zero admins.
-  if (targetIsAdmin && (await isLastAdmin(req))) {
-    return forbidden(reply, 'Cannot delete the last admin')
-  }
-
-  return await req.server['userManager'].deleteUser(dataContext(req), id)
+  return await changingAccount(req, reply, id, 'delete', (tx) => req.server['userManager'].deleteUser(tx, id))
 }
 
 export async function getCurrentUser(req: FastifyRequest, reply: FastifyReply) {
@@ -208,25 +221,16 @@ export async function block(req: FastifyRequest, reply: FastifyReply) {
   const { reason } = req.data()
 
   const target = await req.server['userManager'].retrieveUserById(dataContext(req), userId)
-  const targetIsAdmin = includesRole(target?.roles, roles.admin.code)
-  // Sovereign founder: cannot be blocked.
-  if (isFounder(target)) {
-    return forbidden(reply, 'Cannot block the sovereign admin')
-  }
-  // Rule B: only an admin may block an admin subject.
-  if (targetIsAdmin && !req.hasRole(roles.admin)) {
-    return forbidden(reply, 'Cannot block an admin user')
-  }
-  // Never drop to zero admins (blocking the last admin locks the instance out).
-  if (targetIsAdmin && (await isLastAdmin(req))) {
-    return forbidden(reply, 'Cannot block the last admin')
-  }
+  const refused = accountActRefusal(req, target, 'block')
+  if (refused) return forbidden(reply, refused)
 
-  const blocked = await req.server['userManager'].blockUserById(dataContext(req), userId, reason)
-  // The request hook does not read `blocked`: the new identifier is what stops the access tokens
-  // already signed.
-  if (blocked) await req.server['userManager'].resetExternalId(dataContext(req), userId)
-  return { ok: blocked }
+  return await changingAccount(req, reply, userId, 'block', async (tx) => {
+    const blocked = await req.server['userManager'].blockUserById(tx, userId, reason)
+    // The request hook refuses a blocked user; the new identifier is what keeps the tokens signed
+    // before the block refused after an unblock.
+    if (blocked) await req.server['userManager'].resetExternalId(tx, userId)
+    return { ok: blocked }
+  })
 }
 
 /**
@@ -244,6 +248,9 @@ export async function approve(req: FastifyRequest, reply: FastifyReply) {
   if (!target) {
     return reply.status(404).send(httpError(404, 'User not found', 'NOT_FOUND'))
   }
+  const refused = accountActRefusal(req, target, 'approve')
+  if (refused) return forbidden(reply, refused)
+
   if (!(await req.server['userManager'].approveUserById(dataContext(req), target.id))) {
     return reply.status(409).send(httpError(409, 'The account is not waiting for approval', 'USER_NOT_PENDING'))
   }
@@ -259,10 +266,8 @@ export async function unblock(req: FastifyRequest, reply: FastifyReply) {
   const { id: userId } = req.parameters()
 
   const target = await req.server['userManager'].retrieveUserById(dataContext(req), userId)
-  // Rule B: only an admin may unblock an admin subject.
-  if (includesRole(target?.roles, roles.admin.code) && !req.hasRole(roles.admin)) {
-    return forbidden(reply, 'Cannot unblock an admin user')
-  }
+  const refused = accountActRefusal(req, target, 'unblock')
+  if (refused) return forbidden(reply, refused)
 
   return { ok: await req.server['userManager'].unblockUserById(dataContext(req), userId) }
 }
@@ -279,9 +284,8 @@ export async function resetMfaByAdmin(req: FastifyRequest, reply: FastifyReply) 
   }
 
   const mfaTarget = await req.server['userManager'].retrieveUserById(dataContext(req), id)
-  if (isFounder(mfaTarget) && !isFounder(req.user)) {
-    return forbidden(reply, 'Cannot reset the sovereign admin MFA')
-  }
+  const refused = accountActRefusal(req, mfaTarget, 'reset the MFA of')
+  if (refused) return forbidden(reply, refused)
 
   try {
     await req.server['userManager'].disableMfa(dataContext(req), id)
@@ -321,9 +325,10 @@ export async function resetPasswordByAdmin(req: FastifyRequest, reply: FastifyRe
       return reply.status(404).send({ statusCode: 404, error: 'Not Found', message: 'User not found' })
     }
 
-    if (isFounder(user) && !isFounder(req.user)) {
-      return forbidden(reply, 'Cannot reset the sovereign admin password')
-    }
+    const refused = accountActRefusal(req, user, 'reset the password of')
+    if (refused) return forbidden(reply, refused)
+    const invalid = passwordRefusal(password)
+    if (invalid) return badRequest(reply, invalid)
 
     await req.server['userManager'].resetPassword(dataContext(req), user, password)
     return { ok: true }

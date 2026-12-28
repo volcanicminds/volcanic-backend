@@ -1,6 +1,6 @@
 import { FastifyReply, FastifyRequest } from 'fastify'
 import type { DataHandle } from '../../../../types/global.js'
-import { includesRole } from '../../../util/authz.js'
+import { includesRole, isAboveCaller } from '../../../util/authz.js'
 import { INTEGRATION_TYP } from '../../../util/credential.js'
 import { dataContext, isPlatformRoute } from '../../../util/tenancy.js'
 import { fieldNames, governed, type GovernanceEvent } from '../../../util/governance.js'
@@ -251,6 +251,7 @@ export async function remove(req: FastifyRequest, reply: FastifyReply) {
   if (!token) {
     return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'Token not found' })
   }
+  if (isAboveCaller(req, token)) return sovereignRefused(reply, 'Cannot delete a token with the admin role')
   // Removed already: nothing changes, and the log keeps the one removal there was.
   if (token.deletedAt) return { ok: true }
 
@@ -272,6 +273,7 @@ export async function update(req: FastifyRequest, reply: FastifyReply) {
   if (!token || !token.id) {
     return reply.status(404).send()
   }
+  if (isAboveCaller(req, token)) return sovereignRefused(reply, 'Cannot modify a token with the admin role')
 
   // A field outside the list is dropped, whatever the body schema lets through: a project may
   // replace the schema, and the manager writes every key it is given.
@@ -299,7 +301,9 @@ export async function block(req: FastifyRequest, reply: FastifyReply) {
   const { id } = req.parameters()
   const { reason } = req.data()
 
-  if (!(await req.server['tokenManager'].retrieveTokenById(dataContext(req), id))?.id) return reply.status(404).send()
+  const token = await req.server['tokenManager'].retrieveTokenById(dataContext(req), id)
+  if (!token?.id) return reply.status(404).send()
+  if (isAboveCaller(req, token)) return sovereignRefused(reply, 'Cannot block a token with the admin role')
   await governedToken(
     req,
     (tx) => req.server['tokenManager'].blockTokenById(tx, id, reason),
@@ -311,7 +315,9 @@ export async function block(req: FastifyRequest, reply: FastifyReply) {
 export async function unblock(req: FastifyRequest, reply: FastifyReply) {
   const { id } = req.parameters()
 
-  if (!(await req.server['tokenManager'].retrieveTokenById(dataContext(req), id))?.id) return reply.status(404).send()
+  const token = await req.server['tokenManager'].retrieveTokenById(dataContext(req), id)
+  if (!token?.id) return reply.status(404).send()
+  if (isAboveCaller(req, token)) return sovereignRefused(reply, 'Cannot unblock a token with the admin role')
   await governedToken(
     req,
     (tx) => req.server['tokenManager'].unblockTokenById(tx, id),

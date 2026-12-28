@@ -1,6 +1,7 @@
 import { FastifyReply, FastifyRequest } from 'fastify'
 import type { ControlHandle, ExternalIdentityManagement } from '../../../../types/global.js'
 import { httpError } from '../../../util/httpError.js'
+import { accountActRefusal, isFounder } from '../../../util/authz.js'
 import { dataContext } from '../../../util/tenancy.js'
 import { recordTenantAccess } from '../../../util/accessLog.js'
 import { PROVIDER_KEY, resolveProvider } from '../../../auth/providers.js'
@@ -17,15 +18,33 @@ function unavailable(req: FastifyRequest, reply: FastifyReply): boolean {
   return true
 }
 
+interface Target {
+  externalId: string
+  roles: unknown
+  isFounder: boolean
+}
+
 /** The user the path names, by its row id, or null once a 404 has been sent. */
-async function target(req: FastifyRequest, reply: FastifyReply): Promise<{ externalId: string } | null> {
+async function target(req: FastifyRequest, reply: FastifyReply): Promise<Target | null> {
   const { id } = req.params as { id: string }
   const user = await req.server['userManager'].retrieveUserById(dataContext(req), String(id))
   if (!user?.externalId) {
     reply.status(404).send(httpError(404, 'User not found', 'NOT_FOUND'))
     return null
   }
-  return { externalId: String(user.externalId) }
+  return { externalId: String(user.externalId), roles: user.roles, isFounder: isFounder(user) }
+}
+
+/**
+ * The same user, to write its identities, or null once the refusal has been sent. A link is a
+ * credential: whoever adds one to an account signs in as that account.
+ */
+async function writableTarget(req: FastifyRequest, reply: FastifyReply): Promise<Target | null> {
+  const user = await target(req, reply)
+  const refused = user && accountActRefusal(req, user, 'change the identities of')
+  if (!refused) return user
+  reply.status(403).send(httpError(403, refused, 'FORBIDDEN'))
+  return null
 }
 
 export async function list(req: FastifyRequest, reply: FastifyReply) {
@@ -37,7 +56,7 @@ export async function list(req: FastifyRequest, reply: FastifyReply) {
 
 export async function create(req: FastifyRequest, reply: FastifyReply) {
   if (unavailable(req, reply)) return
-  const user = await target(req, reply)
+  const user = await writableTarget(req, reply)
   if (!user) return
   const { provider, issuer, subject } = req.body as { provider: string; issuer: string; subject: string }
 
@@ -66,7 +85,7 @@ export async function create(req: FastifyRequest, reply: FastifyReply) {
 
 export async function remove(req: FastifyRequest, reply: FastifyReply) {
   if (unavailable(req, reply)) return
-  const user = await target(req, reply)
+  const user = await writableTarget(req, reply)
   if (!user) return
   const { linkId } = req.params as { linkId: string }
   const link = (await links(req).listOfSubject(dataContext(req), user.externalId, 'tenant')).find((row) => row.id === linkId)

@@ -902,6 +902,16 @@ describe('tenants · the restore of a package (T-17.4)', () => {
     }
   })
 
+  it("refuses a founder's password that fails the rule, before anything is built", async () => {
+    const { server, steps } = build()
+    const name = await exported(server)
+    const before = steps.length
+    const res = await restore(server, { package: name, slug: 'b', founderPassword: 'weak' })
+    expect([res.statusCode, JSON.parse(res.body).message]).toEqual([400, 'founderPassword not valid'])
+    expect(steps.length).toBe(before)
+    await server.close()
+  })
+
   it('refuses a changed package, an unknown one, and a data layer that cannot restore', async () => {
     const changed = build()
     const name = await exported(changed.server)

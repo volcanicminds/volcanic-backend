@@ -242,6 +242,16 @@ describe('tenants · what provisioning refuses (T-9.5)', () => {
     await server.close()
   })
 
+  it("refuses a founder's password that fails the rule, before anything is provisioned", async () => {
+    const { server, created, started } = await build({ validated: true })
+    for (const password of ['weak', 'long-enough-but-plain', `Aa1!${'x'.repeat(69)}`]) {
+      const res = await provision(server, { slug: 'acme', name: 'Acme', admin: { email: 'admin@acme.test', password } })
+      expect([res.statusCode, JSON.parse(res.body).message]).toEqual([400, expect.stringContaining('admin.password not valid')])
+    }
+    expect({ created, started }).toEqual({ created: [], started: [] })
+    await server.close()
+  })
+
   it('refuses an engine other than postgres, before anything is provisioned (F59)', async () => {
     // The registry still records the engine, and there is one: a body naming another is
     // refused at the edge instead of being written into the row.

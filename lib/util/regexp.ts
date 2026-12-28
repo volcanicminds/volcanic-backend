@@ -34,10 +34,26 @@ export const isEmail = (value: unknown): boolean =>
 
 /*
  * password must contain at least: 1 lowercase, 1 uppercase, 1 digit, 1 special char
- * password is at least 8 characters with no space
+ * password is at least 8 characters; letters of any alphabet and spaces are allowed, a space
+ * does not count as a special char
  * NOTE: the `-` inside the special-char class is escaped (`\-`). Without the
  * escape, `()-_` is parsed as the range )..._ (0x29-0x5F), which makes letters
  * and digits satisfy the "1 special char" requirement (i.e. it is NOT enforced).
  */
-export const password =
-  /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[!@#$%&*()\-_=+[\]{}|;:'",.<>?^])[A-Za-z\d!@#$%&*()\-_=+[\]{}|;:'",.<>?^]{8,}$/
+const password =
+  /^(?=.*\p{Ll})(?=.*\p{Lu})(?=.*\d)(?=.*[!@#$%&*()\-_=+[\]{}|;:'",.<>?^])[\p{L}\p{M}\d !@#$%&*()\-_=+[\]{}|;:'",.<>?^]{8,}$/u
+
+// bcrypt reads 72 bytes and ignores the rest: past them, two different passwords are the same one.
+export const MAX_PASSWORD_BYTES = 72
+
+/*
+ * Why a new password is refused, or null when it may be stored. The one rule of every place that
+ * sets a password; a login never asks it, since a stored password is compared and not judged.
+ * The length comes first: it bounds what the pattern reads, and its message names the limit.
+ */
+export function passwordRefusal(value: unknown, subject = 'Password'): string | null {
+  if (typeof value === 'string' && Buffer.byteLength(value, 'utf8') > MAX_PASSWORD_BYTES) {
+    return `${subject} not valid: longer than ${MAX_PASSWORD_BYTES} bytes`
+  }
+  return typeof value === 'string' && password.test(value) ? null : `${subject} not valid`
+}

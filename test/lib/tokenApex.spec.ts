@@ -366,6 +366,20 @@ describe('tokens · roles, and the apex rule that applies to them too (T-9.5)', 
     expect(released.calls[0]).toEqual(['unblockTokenById', EXISTING.id])
   })
 
+  it('keeps a token that carries admin out of the reach of a caller who does not', async () => {
+    ;(global as any).config = { options: { allow_multiple_admin: true } }
+    const existing = { roles: ['admin', 'public'] }
+    for (const [name, act] of [['update', update], ['remove', remove], ['block', block], ['unblock', unblock]] as const) {
+      const asked = request({ callerRoles: ['editor'], existing, data: { name: 'renamed', reason: 'x' } })
+      await act(asked.req, asked.reply)
+      expect([name, asked.reply.sent.code, asked.reply.sent.body?.code, asked.calls]).toEqual([name, 403, 'TOKEN_ROLE_FORBIDDEN', []])
+
+      const sovereign = request({ callerRoles: ['admin'], existing, data: { name: 'renamed', reason: 'x' } })
+      await act(sovereign.req, sovereign.reply)
+      expect([name, sovereign.reply.sent.code, sovereign.calls.length]).toEqual([name, 200, 1])
+    }
+  })
+
   it('reissues a bearer for the same row under a new externalId, with its expiry and its tenant (T-17.7)', async () => {
     // The old bearer carries the old externalId in `sub`: once the row has a new one, nothing
     // resolves it any more. The order is the property: rotated first, then signed.

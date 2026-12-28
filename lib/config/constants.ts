@@ -20,3 +20,10 @@ export enum MfaPolicy {
  * `lib/database/managers/user.ts` carries the same literal with a pointer back here.
  */
 export const EMAIL_ALREADY_REGISTERED = 'EMAIL_ALREADY_REGISTERED'
+
+/**
+ * Code of the error `keepingLastHolder` raises when a change would leave a container with nobody
+ * who holds the role and can sign in. A literal for the reason above, repeated in
+ * `lib/database/managers/lastHolder.ts`.
+ */
+export const LAST_ROLE_HOLDER = 'LAST_ROLE_HOLDER'

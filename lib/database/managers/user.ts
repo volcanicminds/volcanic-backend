@@ -1,11 +1,14 @@
+import { randomBytes } from 'crypto'
 import bcrypt from 'bcrypt'
-import { eq, and, isNull, sql, type SQL } from 'drizzle-orm'
+import { eq, ne, and, isNull, sql, type SQL } from 'drizzle-orm'
 import type { UserManagement, DataHandle, VQuery } from '../../../types/global.js'
 import { executeFind, executeCount } from '../query/index.js'
 import { encrypt, decrypt } from '../crypto.js'
-import { runtime, table, column, inTransaction } from './runtime.js'
+import { runtime, table, column, inTransaction, type UntypedDb } from './runtime.js'
 import { firstBy } from '../prepared.js'
 import { envInt } from '../env.js'
+import { hasEmail, normalizeEmail } from '../email.js'
+import { keepingLastHolder } from './lastHolder.js'
 
 //
 // The user manager, over Drizzle.
@@ -38,6 +41,9 @@ const DUMMY_PASSWORD_HASH = '$2b$12$4sLKI6Ag4n6KjUBPqA4oJuAthEdYgbwUj7oIR8yj7Iek
 // layer from pulling a runtime value out of the core.
 const EMAIL_TAKEN_CODE = 'EMAIL_ALREADY_REGISTERED'
 
+/** The error of a write that would give one address to two accounts, on either plane. */
+export const emailTaken = () => Object.assign(new Error('Email already registered'), { code: EMAIL_TAKEN_CODE })
+
 // Postgres names a unique violation with the code 23505, and in the message. Drizzle wraps what
 // the driver throws in its own "Failed query" error, so the answer is searched down the cause
 // chain, a few links deep. The test is deliberately loose because it is not what decides: the
@@ -50,6 +56,26 @@ export function isUniqueViolation(err: unknown): boolean {
     if (code === '23505' || message.includes('unique')) return true
   }
   return false
+}
+
+/**
+ * A write that changes an address, with the collision reported as the code the callers know.
+ *
+ * It has a transaction of its own because it may run inside another: nested, that is a savepoint,
+ * so the violation undoes the write alone and `holder` can still ask the table who has the address.
+ */
+export async function writingEmail<T>(
+  ctx: unknown,
+  what: string,
+  write: (db: UntypedDb) => Promise<T>,
+  holder: () => Promise<unknown>
+): Promise<T> {
+  try {
+    return await inTransaction(ctx, what, async (tx) => await write(tx.db))
+  } catch (err) {
+    if (isUniqueViolation(err) && (await holder())) throw emailTaken()
+    throw err
+  }
 }
 
 // The shape every reader of `attributes` relies on: names to lists of non-empty strings, a
@@ -138,8 +164,12 @@ export function createUserManager(): UserManagement {
      */
     async createUser(ctx: DataHandle, data: Record<string, unknown>, created?: (tx: DataHandle, user: unknown) => Promise<void>) {
       const { user } = users(ctx, 'createUser')
-      const email = String(data.email).trim().toLowerCase()
-      const password = await bcrypt.hash(String(data.password), BCRYPT_COST)
+      const email = normalizeEmail(data.email)
+      if (!email) throw new Error('A user needs an email')
+      // Without a password the account gets one nobody knows: its holder sets the first through
+      // the reset, and no value a caller could guess is ever stored.
+      const secret = data.password ? String(data.password) : randomBytes(32).toString('base64url')
+      const password = await bcrypt.hash(secret, BCRYPT_COST)
 
       const insert = async (on: unknown) => {
         const rows = await runtime(on, 'userManager.createUser')
@@ -176,11 +206,8 @@ export function createUserManager(): UserManagement {
         // error: if a row now holds that address, the address is why the insert failed.
         // Anything else is rethrown as it is, because a caller that reads a taken address into
         // a broken migration is worse off than one that sees the real error.
-        if (isUniqueViolation(err)) {
-          const existing = await one(ctx, 'createUser', eq(column(user, 'email'), email as never))
-          if (existing) {
-            throw Object.assign(new Error('Email already registered'), { code: EMAIL_TAKEN_CODE })
-          }
+        if (isUniqueViolation(err) && (await one(ctx, 'createUser', hasEmail(column(user, 'email'), email)))) {
+          throw emailTaken()
         }
         throw err
       }
@@ -194,12 +221,25 @@ export function createUserManager(): UserManagement {
       delete values.id
       if ('attributes' in values) values.attributes = attributesOf(values.attributes)
 
-      const rows = await handle.db
-        .update(user)
-        .set({ ...values, version: sql`${column(user, 'version')} + 1` })
-        .where(eq(column(user, 'id'), id as never))
-        .returning()
-      return rows[0] ?? null
+      const write = async (db: UntypedDb) => {
+        const rows = await db
+          .update(user)
+          .set({ ...values, version: sql`${column(user, 'version')} + 1` })
+          .where(eq(column(user, 'id'), id as never))
+          .returning()
+        return rows[0] ?? null
+      }
+      if (!('email' in values)) return await write(handle.db)
+
+      const email = normalizeEmail(values.email)
+      if (!email) throw new Error('A user needs an email')
+      values.email = email
+      return await writingEmail(
+        ctx,
+        `${NAME}.updateUserById`,
+        write,
+        async () => await one(ctx, 'updateUserById', and(hasEmail(column(user, 'email'), email), ne(column(user, 'id'), id as never)))
+      )
     },
 
     async deleteUser(ctx: DataHandle, id: string) {
@@ -231,15 +271,17 @@ export function createUserManager(): UserManagement {
     retrieveUserByConfirmationToken: (ctx, token) =>
       byColumn(ctx, 'retrieveUserByConfirmationToken', 'confirmationToken', token),
 
-    retrieveUserByEmail: async (ctx, email) =>
-      await byColumn(ctx, 'retrieveUserByEmail', 'email', String(email ?? '').trim().toLowerCase()),
+    retrieveUserByEmail: async (ctx, email) => {
+      const { user } = users(ctx, 'retrieveUserByEmail')
+      return await one(ctx, 'retrieveUserByEmail', hasEmail(column(user, 'email'), email))
+    },
 
     async retrieveUserByPassword(ctx: DataHandle, email: string, password: string) {
       const { user } = users(ctx, 'retrieveUserByPassword')
       const found = await one(
         ctx,
         'retrieveUserByPassword',
-        and(eq(column(user, 'email'), String(email ?? '').trim().toLowerCase() as never), isNull(column(user, 'deletedAt')))
+        and(hasEmail(column(user, 'email'), email), isNull(column(user, 'deletedAt')))
       )
       // Always compare, even with no user: the cost of the answer must not reveal the answer.
       const matches = await bcrypt.compare(String(password ?? ''), found?.password || DUMMY_PASSWORD_HASH)
@@ -326,6 +368,17 @@ export function createUserManager(): UserManagement {
         .returning({ id: column(user, 'id') })
       return rows.length > 0
     },
+
+    // Who can sign in is what `tenantRefusal` (lib/auth/subjects.ts) lets through.
+    keepingLastHolder: async (ctx, id, role, change) =>
+      await keepingLastHolder(
+        ctx,
+        `${NAME}.keepingLastHolder`,
+        { table: 'user', canSignIn: { blocked: false, confirmed: true, approved: true } },
+        id,
+        role,
+        change
+      ),
 
     async countQuery(ctx: DataHandle, data: VQuery) {
       const { handle, user } = users(ctx, 'countQuery')

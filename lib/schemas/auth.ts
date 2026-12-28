@@ -1,14 +1,3 @@
-/** The credentials `/auth/unregister` asks for again before blocking the account. */
-export const authUnregisterBodySchema = {
-  $id: 'authUnregisterBodySchema',
-  type: 'object',
-  nullable: true,
-  properties: {
-    email: { type: 'string' },
-    password: { type: 'string' }
-  }
-}
-
 export const authForgotPasswordBodySchema = {
   $id: 'authForgotPasswordBodySchema',
   type: 'object',
@@ -27,8 +16,7 @@ export const authRegisterBodySchema = {
     username: { type: 'string' },
     email: { type: 'string' },
     password1: { type: 'string' },
-    password2: { type: 'string' },
-    requiredRoles: { type: 'array', items: { type: 'string' } }
+    password2: { type: 'string' }
   }
 }
 

@@ -526,7 +526,8 @@ A route declared with `freshAuth: true` (docs/AUTHORIZATION_V5.md §10) answers 
 whose person proved to be there within the last `STEP_UP_MAX_AGE` seconds (300 by default,
 docs/CONFIGURATION_V5.md). The framework marks `POST /tenants/:id/impersonate`, `/auth/mfa/setup`,
 `/auth/mfa/disable` and `/system/auth/mfa/setup`: the operations that give a stolen session a power
-that outlives it.
+that outlives it. `POST /auth/unregister` is marked too, since the person cannot undo it alone. Its
+step-up asks for the second factor of whoever has one, so the password by itself closes no account.
 
 **The moment.** `session.authenticated_at` is written by the login and moved only by a step-up. The
 access token carries it as `auth_time`, in seconds, so the check reads a signed claim and costs no

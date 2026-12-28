@@ -1,7 +1,7 @@
 # volcanic-backend, piano operativo
 
-Ultimo aggiornamento: 29 dicembre 2026, chiusa la 4.6; 28 dicembre 2026, fase 4 dalla revisione del
-codice; 2 dicembre 2026, piano creato.
+Ultimo aggiornamento: 29 dicembre 2026, chiuse la 4.1 e la 4.6; 28 dicembre 2026, fase 4 dalla
+revisione del codice; 2 dicembre 2026, piano creato.
 
 ## Contesto
 
@@ -66,23 +66,30 @@ Le sigle dopo ogni passo (`AUTH-1`, `CORE-5`) sono quelle del rapporto di revisi
 pacchetto e la documentazione descrive la regola. Le modifiche allo schema riscrivono la migrazione
 che possiede la tabella.
 
-- [ ] **4.1 Utenti e operatori.** Creazione, modifica, blocco e cancellazione degli account seguono
+- [x] **4.1 Utenti e operatori.** Creazione, modifica, blocco e cancellazione degli account seguono
   le stesse regole da ogni rotta. Verifica: `npm run test:lib` e `npm run test:db` verdi con i casi
   nuovi.
-  - [ ] AUTH-1: la registrazione assegna solo il ruolo pubblico, qualunque cosa chieda il corpo.
-  - [ ] AUTH-2: un account creato senza password non ha una password utilizzabile.
-  - [ ] AUTH-3: collegare un'identità esterna segue le regole delle altre modifiche a un
+  - [x] AUTH-1: la registrazione assegna solo il ruolo pubblico, qualunque cosa chieda il corpo.
+  - [x] AUTH-2: un account creato senza password non ha una password utilizzabile.
+  - [x] AUTH-3: collegare un'identità esterna segue le regole delle altre modifiche a un
     amministratore o al fondatore.
-  - [ ] AUTH-6: le operazioni riuscite su password, conferma e token rispondono `ok: true`.
-  - [ ] AUTH-7: riaccendere, modificare o eliminare un token di integrazione amministratore richiede
+  - [x] AUTH-6: le operazioni riuscite su password, conferma e token rispondono `ok: true`.
+  - [x] AUTH-7: riaccendere, modificare o eliminare un token di integrazione amministratore richiede
     il ruolo amministratore.
-  - [ ] AUTH-8: `/auth/unregister` richiede un'autenticazione recente e rifiuta fondatore e ultimo
+  - [x] AUTH-8: `/auth/unregister` richiede un'autenticazione recente e rifiuta fondatore e ultimo
     amministratore.
-  - [ ] AUTH-11 (con DATA-11): bloccare con `PUT /users/:id` ha gli effetti e le guardie della rotta
-    di blocco.
-  - [ ] AUTH-12 (con DATA-7): l'e-mail modificata è normalizzata come in creazione.
-  - [ ] AUTH-20: password oltre 72 byte rifiutate, spazi e Unicode ammessi.
-  - [ ] CORE-31: bloccare un operatore inesistente risponde 404.
+  - [x] AUTH-11 (con DATA-11): `PUT /users/:id` non scrive il blocco, che ha le sue rotte; un account
+    bloccato è rifiutato alla richiesta successiva, chiunque abbia scritto la riga.
+  - [x] AUTH-12 (con DATA-7): l'e-mail modificata è normalizzata come in creazione.
+  - [x] AUTH-20: password oltre 72 byte rifiutate, spazi e Unicode ammessi.
+  - [x] CORE-31: bloccare un operatore inesistente risponde 404.
+  - 29 dicembre 2026, insieme alla 4.6: `test:lib` 863 prove verdi, `test:db` 304 (24 saltate,
+    chiedono `DATABASE_URL`), `test:migrations` 22 (19 saltate), `check-all` verde. Gli script della
+    prova danno l'esito opposto, undici difetti piantati nel codice sono tutti colti dalle prove. Non
+    eseguiti su Postgres: la corsa fra due rimozioni e `test:e2e:mt:pg`.
+  - L'indice unico sull'indirizzo sta nelle migrazioni iniziali: i database locali si ricreano. Un
+    `ADMIN_PASSWORD` che la regola rifiuta ferma l'avvio quando il primo amministratore va creato. Un
+    progetto con un `userManager` o `systemUserManager` proprio implementa `keepingLastHolder`.
 - [ ] **4.2 Sessioni, flussi di accesso e segreti.** Una sessione appartiene al browser che l'ha
   aperta, ogni segreto si può ruotare, ogni tentativo ha un tetto. Verifica: `npm run test:lib` e
   `npm run test:db` verdi con i casi nuovi; flusso OIDC provato con un provider finto.

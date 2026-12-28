@@ -43,7 +43,7 @@ async function build(opts: any = {}) {
   server.decorate('userManager', {
     isImplemented: () => opts.users !== false,
     isValidUser: async () => opts.userValid !== false,
-    retrieveUserByExternalId: async (_ctx: any, id: string) => (opts.userExists === false ? null : id === USER.externalId ? USER : null)
+    retrieveUserByExternalId: async (_ctx: any, id: string) => (opts.userExists === false ? null : id === USER.externalId ? { ...USER, blocked: opts.blocked === true } : null)
   })
   server.decorate('tokenManager', {
     isImplemented: () => opts.tokens === true,
@@ -142,6 +142,17 @@ describe('hooks/onRequest · the refusals, each one provoked (T-9.5)', () => {
     // legitimate, so there is nothing to hide from them here.
     expect(res.statusCode).toBe(403)
     expect(codeOf(res)).toBe('USER_NOT_VALID')
+    await server.close()
+  })
+
+  it('answers 403 USER_NOT_VALID for a row that is blocked, even when the manager lets it through', async () => {
+    // The columns can change without the block route, which is what rotates the identifier.
+    const server = await build({ blocked: true })
+    const token = server.jwt.sign({ sub: USER.externalId })
+    for (const url of ['/orders', '/open']) {
+      const res = await call(server, url, token)
+      expect([url, res.statusCode, codeOf(res)]).toEqual([url, 403, 'USER_NOT_VALID'])
+    }
     await server.close()
   })
 

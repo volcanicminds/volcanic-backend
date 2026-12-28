@@ -33,7 +33,9 @@ export const tenantBodySchema = {
       required: ['email', 'password'],
       properties: {
         email: { type: 'string', minLength: 3, maxLength: 320 },
-        password: { type: 'string', minLength: 8, maxLength: 128 },
+        // The rule of every new password is in the controller (`passwordRefusal`): a length in
+        // characters here would disagree with its limit in bytes.
+        password: { type: 'string' },
         // Defaults to TRUE on this route, unlike POST /auth/register: administrative
         // provisioning and public self-registration are different paths with different
         // meanings.
@@ -69,7 +71,7 @@ export const tenantImportBodySchema = {
     locator: { type: 'string', minLength: 1, maxLength: 63, pattern: '^[a-zA-Z0-9_]+$' },
     // Every password in a package is a placeholder: without this one nobody could enter the tenant
     // to reset the others, on a machine whose mail may not work yet.
-    founderPassword: { type: 'string', minLength: 8, maxLength: 128 }
+    founderPassword: { type: 'string' }
   }
 }
 

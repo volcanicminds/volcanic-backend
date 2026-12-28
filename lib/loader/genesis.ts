@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify'
 import crypto from 'crypto'
 import type { ControlHandle, DataHandle, DataProvider } from '../../types/global.js'
 import { includesRole, isFounder } from '../util/authz.js'
+import { passwordRefusal } from '../util/regexp.js'
 import { isTenancyEnabled } from '../util/tenancy.js'
 import { createUserWith } from '../util/userCreation.js'
 
@@ -126,6 +127,8 @@ export async function ensureGenesisAdmin(server: FastifyInstance, opts: GenesisO
   }
 
   const envPassword = process.env.ADMIN_PASSWORD
+  const refused = envPassword ? passwordRefusal(envPassword, 'ADMIN_PASSWORD') : null
+  if (refused) return onFatal(`Startup: ${refused}. The first admin is not created.`)
   const password = envPassword || generatePassword()
   const created = await createUserWith(
     server.onUserCreated,
@@ -205,6 +208,8 @@ async function ensureGenesisSystemAdmin(
   }
 
   const envPassword = process.env.ADMIN_PASSWORD
+  const refused = envPassword ? passwordRefusal(envPassword, 'ADMIN_PASSWORD') : null
+  if (refused) return onFatal(`Startup: ${refused}. The first platform administrator is not created.`)
   const password = envPassword || generatePassword()
   await sm.createSystemUser(ctx, { email, password, roles: ['system:admin'] })
 

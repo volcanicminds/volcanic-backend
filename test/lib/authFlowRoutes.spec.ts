@@ -637,5 +637,10 @@ describe('auth · the flow routes of both planes (T-12.15, T-12.16, T-12.19 to T
       expect(limitOf(tenantRoutes, '/refresh-token')).toEqual({ max: 60, timeWindow: 60000 })
       expect(limitOf(systemRoutes, '/auth/refresh-token')).toEqual(credential)
     })
+
+    it('opens unregister to a signed in person who has just proved who they are, and to nobody else', () => {
+      const route: any = tenantRoutes.routes.find((r: any) => r.path === '/unregister')
+      expect([route.middlewares, route.freshAuth, route.config.body]).toEqual([['global.isAuthenticated'], true, undefined])
+    })
   })
 })

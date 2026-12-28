@@ -1,11 +1,14 @@
 import bcrypt from 'bcrypt'
-import { eq, and, isNull, sql, type SQL } from 'drizzle-orm'
+import { eq, ne, and, isNull, sql, type SQL } from 'drizzle-orm'
 import type { SystemUserManagement, ControlHandle, VQuery } from '../../../types/global.js'
 import { executeFind, executeCount } from '../query/index.js'
 import { encrypt, decrypt } from '../crypto.js'
-import { control, table, column } from './runtime.js'
+import { control, table, column, type UntypedDb } from './runtime.js'
 import { firstBy } from '../prepared.js'
 import { envInt } from '../env.js'
+import { hasEmail, normalizeEmail } from '../email.js'
+import { keepingLastHolder } from './lastHolder.js'
+import { writingEmail } from './user.js'
 
 //
 // Platform identities.
@@ -59,17 +62,23 @@ export function createSystemUserManager(): SystemUserManagement {
     isImplemented: () => true,
 
     async createSystemUser(ctx: ControlHandle, data: Record<string, unknown>) {
-      const { handle, user } = users(ctx, 'createSystemUser')
-      const rows = await handle.db
-        .insert(user)
-        .values({
-          email: String(data.email).trim().toLowerCase(),
-          password: await bcrypt.hash(String(data.password), BCRYPT_COST),
-          roles: data.roles ?? [],
-          mfaEnabled: data.mfaEnabled ?? false
-        })
-        .returning()
-      return rows[0]
+      const { user } = users(ctx, 'createSystemUser')
+      const email = normalizeEmail(data.email)
+      if (!email || !data.password) throw new Error('A system user needs an email and a password')
+      const password = await bcrypt.hash(String(data.password), BCRYPT_COST)
+
+      return await writingEmail(
+        ctx,
+        `${NAME}.createSystemUser`,
+        async (db) => {
+          const rows = await db
+            .insert(user)
+            .values({ email, password, roles: data.roles ?? [], mfaEnabled: data.mfaEnabled ?? false })
+            .returning()
+          return rows[0]
+        },
+        async () => await one(ctx, 'createSystemUser', hasEmail(column(user, 'email'), email))
+      )
     },
 
     async updateSystemUserById(ctx: ControlHandle, id: string, data: Record<string, unknown>) {
@@ -80,12 +89,25 @@ export function createSystemUserManager(): SystemUserManagement {
       delete values.id
       delete values.externalId
 
-      const rows = await handle.db
-        .update(user)
-        .set({ ...values, version: sql`${column(user, 'version')} + 1` })
-        .where(eq(column(user, 'id'), id as never))
-        .returning()
-      return rows[0] ?? null
+      const write = async (db: UntypedDb) => {
+        const rows = await db
+          .update(user)
+          .set({ ...values, version: sql`${column(user, 'version')} + 1` })
+          .where(eq(column(user, 'id'), id as never))
+          .returning()
+        return rows[0] ?? null
+      }
+      if (!('email' in values)) return await write(handle.db)
+
+      const email = normalizeEmail(values.email)
+      if (!email) throw new Error('A system user needs an email')
+      values.email = email
+      return await writingEmail(
+        ctx,
+        `${NAME}.updateSystemUserById`,
+        write,
+        async () => await one(ctx, 'updateSystemUserById', and(hasEmail(column(user, 'email'), email), ne(column(user, 'id'), id as never)))
+      )
     },
 
     async deleteSystemUser(ctx: ControlHandle, id: string) {
@@ -104,15 +126,17 @@ export function createSystemUserManager(): SystemUserManagement {
       const { handle, user } = users(ctx, 'retrieveSystemUserByExternalId')
       return await firstBy(handle.db, user, 'externalId', externalId)
     },
-    retrieveSystemUserByEmail: async (ctx, email) =>
-      await byColumn(ctx, 'retrieveSystemUserByEmail', 'email', String(email ?? '').trim().toLowerCase()),
+    retrieveSystemUserByEmail: async (ctx, email) => {
+      const { user } = users(ctx, 'retrieveSystemUserByEmail')
+      return await one(ctx, 'retrieveSystemUserByEmail', hasEmail(column(user, 'email'), email))
+    },
 
     async retrieveSystemUserByPassword(ctx: ControlHandle, email: string, password: string) {
       const { user } = users(ctx, 'retrieveSystemUserByPassword')
       const found = await one(
         ctx,
         'retrieveSystemUserByPassword',
-        and(eq(column(user, 'email'), String(email ?? '').trim().toLowerCase() as never), isNull(column(user, 'deletedAt')))
+        and(hasEmail(column(user, 'email'), email), isNull(column(user, 'deletedAt')))
       )
       const matches = await bcrypt.compare(String(password ?? ''), found?.password || DUMMY_PASSWORD_HASH)
       return found && matches ? found : null
@@ -135,6 +159,18 @@ export function createSystemUserManager(): SystemUserManagement {
         .where(eq(column(user, 'id'), id as never))
       return true
     },
+
+    // Who can sign in is what `systemUserMayLogIn` (lib/auth/subjects.ts) lets through.
+    keepingLastHolder: async (ctx, id, role, change) =>
+      await keepingLastHolder(
+        ctx,
+        `${NAME}.keepingLastHolder`,
+        { table: 'systemUser', canSignIn: { blocked: false } },
+        id,
+        role,
+        // The bound handle is the one it was given, so the plane is the control plane still.
+        async (tx) => await change(tx as ControlHandle)
+      ),
 
     // --- MFA ---------------------------------------------------------------------------
     //

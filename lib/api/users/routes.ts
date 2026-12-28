@@ -265,7 +265,7 @@ export default {
           type: 'object',
           required: ['password'],
           properties: {
-            password: { type: 'string', minLength: 6 }
+            password: { type: 'string' }
           }
         },
         response: {

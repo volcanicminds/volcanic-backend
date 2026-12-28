@@ -86,7 +86,7 @@ layer on every update. An update whose `version` does not match responds `409`.
 | `id` | uuid | no | generated | primary key |
 | `external_id` | text | no | generated | **public** identifier: it is the JWT subject. Rotating it invalidates every token of that user (`resetExternalId`) |
 | `username` | text | yes | | unique per container when present |
-| `email` | text | no | | unique per container, stored lowercase, trimmed |
+| `email` | text | no | | unique per container whatever its case, stored lowercase, trimmed |
 | `password` | text | no | | bcrypt hash, cost 12. Never selected by default (see §5) |
 | `confirmed` | boolean | no | `false` | `POST /auth/register` always creates `false`; tenant provisioning may create `true` |
 | `confirmed_at` | timestamp | yes | | |
@@ -111,7 +111,7 @@ layer on every update. An update whose `version` does not match responds `409`.
 | `updated_at` | timestamp | no | now | |
 | `deleted_at` | timestamp | yes | | soft delete |
 
-**Indexes**: unique on `email`, unique on `external_id`, unique on `username` where not null,
+**Indexes**: unique on `lower(email)`, unique on `external_id`, unique on `username` where not null,
 index on `reset_password_token`, index on `confirmation_token`, index on `deleted_at`.
 
 **Removed from v4**: nothing. Every v4 field survives; `is_founder` and `attributes` are added.

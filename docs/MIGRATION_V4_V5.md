@@ -308,7 +308,7 @@ data remains in any backup taken before the destruction, and the response says s
 | wrong password | 403 `Wrong credentials` | **401** `AUTH_INVALID_CREDENTIALS` |
 | unconfirmed account | 403 `User email unconfirmed` | **401** `AUTH_INVALID_CREDENTIALS` |
 | blocked account | 403 `User blocked` | **401** `AUTH_INVALID_CREDENTIALS` |
-| blocked account on `unregister`, `change-password`, `confirm-email`, `reset-password` | 403 `User blocked` | 403 `Wrong credentials`, the answer of a wrong secret |
+| blocked account on `change-password`, `confirm-email`, `reset-password` | 403 `User blocked` | 403 `Wrong credentials`, the answer of a wrong secret |
 | expired password | 403 `PASSWORD_TO_BE_CHANGED` | unchanged: 403 `PASSWORD_TO_BE_CHANGED` |
 | `POST /auth/register` on an address already registered | 400 `Email already registered` | **200**, the body of a successful registration, and nothing created |
 
@@ -712,7 +712,7 @@ has the mechanism.
 - A platform console meets both on `/system/users` too: creating an operator, changing one,
   unblocking one and resetting its second factor are marked routes. Only a superuser grants
   `system:admin` or acts on an operator who holds it; anyone else gets 403 `SUPERUSER_ONLY`. The
-  last superuser who can sign in cannot drop the role: 409 `LAST_SUPERUSER`.
+  last superuser who can sign in cannot be demoted, removed or blocked: 409 `LAST_SUPERUSER`.
 - An HTTP layer that reads 401 as "session expired" is unaffected: both answers are 403.
 
 ---
@@ -810,6 +810,21 @@ at every renewal: it refuses a removed user (`deletedAt`), or removing a user on
 login and leaves the sessions already open renewing. `blockUserById` and `unblockUserById` answer a
 boolean, not the row as in v4: the route answers `ok` with it and rotates the identifier only on
 `true`. A custom `systemUserManager` returns `deletedAt` on its rows, or never returns a removed one.
+
+**What a client has to do.**
+
+- `POST /auth/unregister` takes no body: it needs a signed in person with a fresh proof (403
+  `STEP_UP_REQUIRED` otherwise, §30) and acts on that account. The founder and the last admin who can
+  sign in get 403.
+- `PUT /users/:id` ignores `blocked`, `blockedReason` and `blockedAt`: call `/block` and `/unblock`.
+- `POST /auth/register` ignores every field about roles: the account holds `public`.
+- `change-password`, `reset-password`, `confirm-email` and `invalidate-tokens` answer `{ ok: true }`,
+  without the user.
+- A new password is refused over 72 bytes in UTF-8, and accepts spaces and letters of any alphabet
+  (docs/API_V5.md §2.1).
+
+A custom `userManager` or `systemUserManager` also implements `keepingLastHolder`, and stores every
+address trimmed and lowercase (docs/MANAGERS_V5.md §3).
 
 ## 35. The upload endpoint wants a subject
 

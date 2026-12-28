@@ -1,5 +1,5 @@
-// Throttle the endpoints that take a secret (login, register, unregister, change and reset
-// password, email confirmation)
+// Throttle the endpoints that take a secret (login, register, change and reset password, email
+// confirmation) and the one that closes the caller's account
 // to blunt brute-force / credential-stuffing / password-spray (OWASP API2/API4).
 // Per-IP, configurable via env. The rateLimit plugin is registered global:false,
 // so only routes carrying this opt in.
@@ -48,12 +48,13 @@ export default {
       path: '/unregister',
       roles: [],
       handler: 'auth.unregister',
-      middlewares: ['global.preAuth', 'global.postAuth'],
+      middlewares: ['global.isAuthenticated'],
       rateLimit: authRateLimit,
+      freshAuth: true,
       config: {
-        title: 'Unregister existing user (actually disables it)',
-        description: 'Unregister an existing user (actually disables it)',
-        body: { $ref: 'authUnregisterBodySchema#' },
+        title: 'Unregister the signed in user (actually disables it)',
+        description:
+          'The signed in user closes their own account, which is blocked and not deleted. Needs a fresh step-up; the founder and the last admin are refused.',
         response: {
           200: { $ref: 'defaultResponse#' }
         }

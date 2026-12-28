@@ -139,14 +139,14 @@ CREATE INDEX "destruction_expires_idx" ON "destruction_request" USING btree ("ex
 CREATE INDEX "impersonation_tenant_idx" ON "impersonation" USING btree ("tenant_id","created_at");--> statement-breakpoint
 CREATE INDEX "impersonation_actor_idx" ON "impersonation" USING btree ("system_user_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "migration_set_name_uq" ON "migration" USING btree ("set","name");--> statement-breakpoint
-CREATE UNIQUE INDEX "system_user_email_uq" ON "system_user" USING btree ("email");--> statement-breakpoint
+CREATE UNIQUE INDEX "system_user_email_uq" ON "system_user" USING btree (lower("email"));--> statement-breakpoint
 CREATE UNIQUE INDEX "system_user_external_id_uq" ON "system_user" USING btree ("external_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "tenant_slug_uq" ON "tenant" USING btree ("slug") WHERE "tenant"."status" <> 'destroyed';--> statement-breakpoint
 CREATE UNIQUE INDEX "tenant_locator_uq" ON "tenant" USING btree ("engine","locator") WHERE "tenant"."status" <> 'destroyed';--> statement-breakpoint
 CREATE INDEX "tenant_status_idx" ON "tenant" USING btree ("status");--> statement-breakpoint
 CREATE UNIQUE INDEX "token_external_id_uq" ON "token" USING btree ("external_id");--> statement-breakpoint
 CREATE INDEX "token_deleted_at_idx" ON "token" USING btree ("deleted_at");--> statement-breakpoint
-CREATE UNIQUE INDEX "user_email_uq" ON "user" USING btree ("email");--> statement-breakpoint
+CREATE UNIQUE INDEX "user_email_uq" ON "user" USING btree (lower("email"));--> statement-breakpoint
 CREATE UNIQUE INDEX "user_external_id_uq" ON "user" USING btree ("external_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "user_username_uq" ON "user" USING btree ("username") WHERE "user"."username" is not null;--> statement-breakpoint
 CREATE INDEX "user_reset_token_idx" ON "user" USING btree ("reset_password_token");--> statement-breakpoint
