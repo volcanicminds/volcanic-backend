@@ -1,6 +1,7 @@
 # volcanic-backend, piano operativo
 
-Ultimo aggiornamento: 2 dicembre 2026, piano creato.
+Ultimo aggiornamento: 28 dicembre 2026, fase 4 dalla revisione del codice; 2 dicembre 2026, piano
+creato.
 
 ## Contesto
 
@@ -57,3 +58,138 @@ e le fasi); questo file tiene solo il lavoro aperto. Le voci comuni ai quattro p
 - [ ] **3.5 SAST su rag e CI del sample.** Restano fuori dalla CI; la CI dei repository è spenta
   per risparmiare minuti, quindi la voce parte quando la CI si riaccende. Verifica: un'esecuzione
   verde su GitHub con il job SAST e quello del sample.
+
+## Fase 4, revisione del codice
+
+Le sigle dopo ogni passo (`AUTH-1`, `CORE-5`) sono quelle del rapporto di revisione del 28 dicembre
+2026. Una voce si chiude quando lo script della prova dà l'esito opposto, il caso è un test del
+pacchetto e la documentazione descrive la regola. Le modifiche allo schema riscrivono la migrazione
+che possiede la tabella.
+
+- [ ] **4.1 Utenti e operatori.** Creazione, modifica, blocco e cancellazione degli account seguono
+  le stesse regole da ogni rotta. Verifica: `npm run test:lib` e `npm run test:db` verdi con i casi
+  nuovi.
+  - [ ] AUTH-1: la registrazione assegna solo il ruolo pubblico, qualunque cosa chieda il corpo.
+  - [ ] AUTH-2: un account creato senza password non ha una password utilizzabile.
+  - [ ] AUTH-3: collegare un'identità esterna segue le regole delle altre modifiche a un
+    amministratore o al fondatore.
+  - [ ] AUTH-6: le operazioni riuscite su password, conferma e token rispondono `ok: true`.
+  - [ ] AUTH-7: riaccendere, modificare o eliminare un token di integrazione amministratore richiede
+    il ruolo amministratore.
+  - [ ] AUTH-8: `/auth/unregister` richiede un'autenticazione recente e rifiuta fondatore e ultimo
+    amministratore.
+  - [ ] AUTH-11 (con DATA-11): bloccare con `PUT /users/:id` ha gli effetti e le guardie della rotta
+    di blocco.
+  - [ ] AUTH-12 (con DATA-7): l'e-mail modificata è normalizzata come in creazione.
+  - [ ] AUTH-20: password oltre 72 byte rifiutate, spazi e Unicode ammessi.
+  - [ ] CORE-31: bloccare un operatore inesistente risponde 404.
+- [ ] **4.2 Sessioni, flussi di accesso e segreti.** Una sessione appartiene al browser che l'ha
+  aperta, ogni segreto si può ruotare, ogni tentativo ha un tetto. Verifica: `npm run test:lib` e
+  `npm run test:db` verdi con i casi nuovi; flusso OIDC provato con un provider finto.
+  - [ ] AUTH-4: il ritorno da un provider esterno vale solo per il browser che lo ha completato
+    (`returnCode` monouso).
+  - [ ] AUTH-5: cambiare o ripristinare la password chiude le altre sessioni.
+  - [ ] AUTH-9: i tentativi sul codice TOTP hanno un tetto per account.
+  - [ ] AUTH-10: ogni riuso di un refresh token speso chiude la sessione.
+  - [ ] AUTH-13: attivare il secondo fattore richiede un'autenticazione recente.
+  - [ ] AUTH-14: il logout verifica la firma del token.
+  - [ ] AUTH-15: i tempi di risposta del login non distinguono un indirizzo noto da uno ignoto.
+  - [ ] AUTH-16: le richieste anonime non esauriscono i codici di una persona.
+  - [ ] AUTH-18 (con DATA-12): token di ripristino e conferma salvati come hash, con scadenza, a uso
+    singolo.
+  - [ ] AUTH-19: la chiave dei segreti MFA si può ruotare (`MFA_DB_SECRET_PREVIOUS`).
+  - [ ] AUTH-21: cookie di sessione `Secure` fuori da sviluppo e test.
+  - [ ] CORE-3 (con AUTH-17): un guasto del livello dati durante l'autenticazione è un errore del
+    server, mai un 401 o un accesso anonimo.
+- [ ] **4.3 Registro delle modifiche, hook, cache e log.** Il registro vede ogni cambio di privilegi
+  e non conserva segreti; hook e cache rispettano l'ordine dei controlli. Verifica: `npm run
+  test:lib` e `npm run test:db` verdi con i casi nuovi.
+  - [ ] CORE-1: il registro vede i cambi di array e di oggetti JSON, ruoli compresi.
+  - [ ] CORE-2: la riga di confronto viene solo dai parametri della rotta.
+  - [ ] CORE-8: le `DELETE` tracciate rispondono correttamente e vengono registrate.
+  - [ ] CORE-9: gli hook `onError` dei progetti vengono eseguiti.
+  - [ ] CORE-12: la cache si legge dopo i middleware della rotta.
+  - [ ] CORE-13: la chiave di cache distingue gli operatori e l'impersonazione.
+  - [ ] CORE-32: livelli di log corretti, nessuna e-mail nei log, codici interni nascosti al client.
+  - [ ] DATA-6 (con CORE-7): il registro non conserva hash, token e segreti.
+  - [ ] DATA-20: un solo elenco di campi riservati, dichiarato accanto alla colonna, per query,
+    registro ed esportazione.
+- [ ] **4.4 Avvio, arresto, pianificazione e configurazione.** Un errore di configurazione ferma
+  l'avvio; l'arresto lascia finire il lavoro in corso; un lavoro pianificato gira una volta sola.
+  Verifica: `npm run test:lib` e `npm run test:db` verdi con i casi nuovi; arresto con `SIGTERM`
+  osservato su un server avviato.
+  - [ ] CORE-4 (con TOOLS-12): i caricamenti riprendibili funzionano da un browser su un'altra
+    origine.
+  - [ ] CORE-5: `SIGTERM` chiude richieste, lavori e pool prima di uscire.
+  - [ ] CORE-15: una scrittura fallita del manifesto esce con un codice di errore.
+  - [ ] CORE-16: regole MFA e di creazione account verificate prima di `listen`.
+  - [ ] CORE-17: rotte e controller con errori fermano l'avvio con un messaggio unico.
+  - [ ] CORE-18: un manager con un nome sconosciuto è rifiutato.
+  - [ ] CORE-19: un lavoro pianificato gira su una sola istanza.
+  - [ ] CORE-22: tempo massimo per ricevere il corpo di una richiesta.
+  - [ ] CORE-24: il sottodominio si legge da `req.hostname`; un indirizzo IP non nomina un tenant.
+  - [ ] CORE-26 (con DATA-23): lavoro interno di ritenzione per accessi, sessioni e flussi, che
+    prosegue se un tenant fallisce.
+  - [ ] CORE-28: `GET /health/ready`.
+  - [ ] CORE-33: numeri di configurazione letti da una sola funzione, che rifiuta i valori non
+    validi.
+- [ ] **4.5 Tenant ed esportazioni.** Distruzione, esportazione e modifica di un tenant senza
+  perdite e senza scorciatoie. Verifica: `npm run test:lib` e `npm run test:db` verdi con i casi
+  nuovi; esportazione e ripristino su Postgres 18 in Docker.
+  - [ ] CORE-6: un tenant in distruzione non accetta scritture durante l'esportazione.
+  - [ ] CORE-10: `PUT /tenants/:id` modifica solo nome e configurazione.
+  - [ ] CORE-11: la password del fondatore segue la regola di robustezza.
+  - [ ] CORE-14: tentativi limitati e registrati sul codice che autorizza la distruzione.
+  - [ ] CORE-20: esportazioni elencabili e scaricabili dopo una risposta persa.
+  - [ ] CORE-21: `.env` e `data/` fuori dal contesto di build, immagine senza utente root.
+  - [ ] CORE-23: slug fino a 56 caratteri.
+  - [ ] CORE-27: `Dockerfile.prod` installa solo ciò che il pacchetto usa.
+  - [ ] DATA-14: password del database fuori dalla riga di comando.
+  - [ ] DATA-19: l'esportazione non tocca colonne e valori che contengono il nome dello schema.
+- [ ] **4.6 Query e paginazione.** Una query malformata è un errore di chi chiama, e una lista si
+  sfoglia senza saltare righe. Verifica: `npm run test:lib` e `npm run test:db` verdi con i casi
+  nuovi.
+  - [ ] DATA-3: i cicli interni sui tenant leggono tutte le pagine.
+  - [ ] DATA-4: ordinamento stabile fra le pagine.
+  - [ ] DATA-8: le query malformate rispondono 400.
+  - [ ] DATA-15: date e numeri nei soli formati dichiarati.
+  - [ ] DATA-16: totale disattivabile, tetto allo scorrimento, paginazione a cursore.
+  - [ ] DATA-22: descrizione e comportamento delle query coincidono.
+- [ ] **4.7 Pool, migrazioni e connessioni.** Un pool in uso non si chiude, una migrazione mancante
+  si vede, nessuna attesa è infinita. Verifica: `npm run test:lib`, `npm run test:db` e `npm run
+  test:migrations` verdi con i casi nuovi; pool e lock su Postgres 18 in Docker.
+  - [ ] DATA-1 (con DATA-2): migrazioni di progetto mancanti segnalate all'avvio, file del framework
+    applicati per primi.
+  - [ ] DATA-5 (con CORE-25): un pool in uso non si chiude e il numero massimo di pool è rispettato.
+  - [ ] DATA-9: file di migrazione letti una volta per processo.
+  - [ ] DATA-10: tempi massimi su connessioni, istruzioni e lock.
+  - [ ] DATA-13: password del database con caratteri riservati.
+  - [ ] DATA-17: `npm run db:migrate` funziona.
+  - [ ] DATA-18: `search_path` riportato al valore iniziale prima del rilascio di una connessione.
+  - [ ] DATA-21: due migrazioni del piano di controllo insieme si mettono in fila.
+- [ ] **4.8 Dipendenze, tipi e pacchetto.** Solo le dipendenze che servono, tipi al posto di `any`
+  nei contratti pubblici, un pacchetto senza doppioni. Verifica: `npm run check-all`, `npm audit
+  --omit=dev` senza segnalazioni, `npm pack --dry-run`.
+  - [ ] CORE-29: rimuovere `semver`, `object-sizeof`, `dayjs`, `root-require`, `dotenv`, `glob`,
+    `lodash`.
+  - [ ] CORE-30: `UserRecord`, `TokenRecord` e `NewUser` nei contratti dei manager.
+  - [ ] PKG-2: dipendenze con vulnerabilità note alla versione corretta.
+  - [ ] PKG-9: `useUnknownInCatchVariables` e `noImplicitReturns` attivi.
+  - [ ] PKG-10: una sola copia delle migrazioni e niente sorgenti nel pacchetto.
+  - [ ] PKG-11: `SECURITY.md`.
+  - [ ] PKG-12: flussi con `permissions: contents: read`, azioni fissate per hash, `--provenance`,
+    versioni esatte.
+  - [ ] PKG-13: `@types/node` alla versione del motore richiesto.
+- [ ] **4.9 Progetto di esempio (`volcanic-backend-sample`).** L'esempio è il codice da cui parte
+  ogni progetto: deve essere sicuro così com'è. Verifica: `npm run check-all` e `npm test` verdi su
+  una copia pulita.
+  - [ ] SAMPLE-3 (con TOOLS-7): rotte di ricerca semantica riservate ai ruoli del progetto.
+  - [ ] SAMPLE-4: limite di tentativi attivo sulle rotte di accesso.
+  - [ ] SAMPLE-5: ricerca semantica funzionante per ogni tenant.
+  - [ ] SAMPLE-6: l'immagine di produzione si costruisce e porta le migrazioni del progetto.
+  - [ ] SAMPLE-7: `.env` e database locali fuori dall'immagine.
+  - [ ] SAMPLE-13: un corpo non valido risponde 400.
+  - [ ] SAMPLE-14: rotte dimostrative riservate e nessun contenuto di file nel log.
+  - [ ] SAMPLE-15: collegamento MCP preso da `@volcanicminds/tools/mcp`.
+  - [ ] SAMPLE-21: `.env.example`, istruzioni complete e test eseguibili su una copia pulita.
+  - [ ] PKG-5: dipendenze con vulnerabilità note aggiornate o rimosse.
