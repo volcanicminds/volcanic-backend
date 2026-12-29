@@ -82,7 +82,7 @@ async function build(over: any = {}) {
       return true
     },
     dropContainer: async (locator: string) => void started.push(`drop ${locator}`),
-    forLocator: async (locator: string) => ({ kind: 'tenant', locator }),
+    withContainer: async (locator: string, _id: string, fn: (handle: any) => Promise<unknown>) => await fn({ kind: 'tenant', locator }),
     withLock: fakeLock().withLock,
     // A data layer that cannot export: one injected without `exportContainer`.
     ...(over.canExport === false

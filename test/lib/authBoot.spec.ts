@@ -129,7 +129,7 @@ describe('auth · booting with the default flows and no data layer (T-12.3, T-12
   it('takes what a data layer brings beside its managers, and closes it with the server', async () => {
     let closed = 0
     // Without the `provider`, which the genesis would ask for its tables.
-    const layer = { migrations: {}, migrateTenants: async () => {}, shutdown: async () => void closed++ }
+    const layer = { migrations: {}, migrateTenants: async () => {}, migrateControl: async () => {}, shutdown: async () => void closed++ }
     // The dump that ends the boot closes the server.
     await boot(layer)
     expect(closed).toBe(1)

@@ -74,7 +74,7 @@
     "depcruise": "depcruise index.ts db.ts lib --config .dependency-cruiser.cjs",
     "check:session-state": "node scripts/check-session-state.mjs",
     "check:migration-sets": "node scripts/check-migration-sets.mjs",
-    "db:migrate": "tsx --env-file-if-exists=.env scripts/migrate-control.ts",
+    "db:migrate": "npm run build && node --env-file-if-exists=.env bin/volcanic.mjs migrate --control",
     "db:generate": "cross-env MIGRATION_SET=control drizzle-kit generate",
     "db:generate:tenant": "cross-env MIGRATION_SET=tenant drizzle-kit generate",
     "test:migrations": "cross-env NODE_ENV=memory mocha --import=tsx ./test/migrations/**/*.spec.ts -t 30000 --exit",

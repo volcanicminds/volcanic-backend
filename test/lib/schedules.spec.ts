@@ -518,4 +518,19 @@ describe('schedules · the configured retention', () => {
     await expect(run).rejects.toThrow('accessLogManager: relation is locked')
     expect(purged).toEqual(['sessions', 'flows'])
   })
+
+  it('purges on connections apart from the ones requests use, where the data layer lends them', async () => {
+    const APART = { kind: 'control', apart: true }
+    const lent: unknown[] = []
+    const purged: unknown[] = []
+    ;(global as any).server = {
+      provider: { maintain: async (tenant: unknown, fn: (ctx: any) => Promise<unknown>) => (lent.push(tenant), await fn(APART)) },
+      sessionManager: { isImplemented: () => true, purgeExpired: async (ctx: unknown) => (purged.push(ctx), 0) }
+    }
+    const tenant: any = { id: 'id-acme', slug: 'acme' }
+    await jobs.control.job(CONTROL, { jobName: 'retention.job:control', signal: never })
+    await jobs.tenants.job(CONTROL, { jobName: 'retention.job:tenants', signal: never, tenant } as any)
+    expect(lent).toEqual([null, tenant])
+    expect(purged).toEqual([APART, APART])
+  })
 })

@@ -12,6 +12,7 @@ import { sql } from 'drizzle-orm'
 import { PostgresProvider, openPglite } from '../../lib/database/adapters/postgres/index.js'
 import { functionsNaming } from '../../lib/database/containers/functions.js'
 import { RESTORED_PASSWORD, countRows, scrubCredentials } from '../../lib/database/containers/scrub.js'
+import { handleOn } from './fixtures/handleOn.js'
 
 const trigger = (name: string, body: string, settings = '') =>
   `create function acme.${name}() returns trigger language plpgsql ${settings} as $$ begin ${body} return new; end $$;`
@@ -40,7 +41,7 @@ describe('containers · what the catalog says of one (§6.4)', function () {
     await run(trigger('quoted', 'insert into "acme"."audit" values (new.id);'))
     await run(trigger('uppercase', 'insert into ACME.audit values (new.id);'))
     await run(trigger('in_a_string', "execute 'insert into acme.audit values ($1)' using new.id;"))
-    // In quotes: the guard of the session's own search_path reads text, and would take this one for it.
+    // A clause of the function, which the guard of the session's own search_path lets through.
     await run(trigger('by_its_path', 'insert into audit values (new.id);', 'set "search_path" = acme, public'))
     // Two with one name, and different arguments: one name.
     await run('create function acme.total() returns bigint language sql as $$ select count(*) from acme.audit $$')
@@ -97,7 +98,7 @@ describe('containers · what the catalog says of one (§6.4)', function () {
     await run(`insert into tenant_t.device values ('d1', 's1')`)
     await run('alter schema tenant_t rename to vm_package')
 
-    const copy = await provider.forLocator('vm_package', 'id-copy')
+    const copy = await handleOn(provider, 'vm_package', 'id-copy')
     const states = async () =>
       (
         await run(`select tgname as name, tgenabled::text as state from pg_trigger t join pg_class c on c.oid = t.tgrelid

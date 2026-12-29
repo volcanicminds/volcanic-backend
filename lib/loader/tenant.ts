@@ -2,7 +2,7 @@ import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import type { ControlHandle, DataProvider, Tenant, TenantManagement } from '../../types/global.js'
 import { isTenancyEnabled, tenantsConfig } from '../util/tenancy.js'
 import { declaredTenant } from '../util/tenantResolution.js'
-import { migrationChecks, migrationsOf } from './schemaVersion.js'
+import { migrationChanged, migrationChecks, migrationsOf, schemaProblem, type SchemaVersionPort } from './schemaVersion.js'
 import { credentialOf } from '../util/credential.js'
 import { parseFlowState } from '../util/flowCredential.js'
 import { httpError } from '../util/httpError.js'
@@ -275,7 +275,7 @@ export async function apply(server: FastifyInstance) {
     // rather than from a process that will not start.
     const behind = await containerBehind(req, tenant)
     if (behind) {
-      if (log.e) log.error(`Schema 🧱 ${tenant.slug} is at ${behind.applied ?? 'no migration'}, the code expects ${behind.expected}`)
+      if (log.e) log.error(`Schema 🧱 ${tenant.slug} ${behind}`)
       return reply
         .code(503)
         .send(httpError(503, 'This tenant is being upgraded and cannot be served right now', 'SCHEMA_BEHIND'))
@@ -288,7 +288,7 @@ export async function apply(server: FastifyInstance) {
 }
 
 /**
- * Containers already seen at the version the code expects.
+ * Containers already seen with nothing to apply, per data layer.
  *
  * Only the GOOD answer is remembered, and that asymmetry is the whole design: a container
  * cannot move backwards without a restore, which is an operational event and a restart; a
@@ -296,27 +296,28 @@ export async function apply(server: FastifyInstance) {
  * immediately instead of after a deploy. Bounded by the number of tenants, which is bounded
  * by the registry.
  */
-const current = new Map<string, string>()
+const current = new WeakMap<SchemaVersionPort, Set<string>>()
 
-async function containerBehind(
-  req: FastifyRequest,
-  tenant: Tenant
-): Promise<{ applied: string | null; expected: string } | null> {
+/** What keeps this tenant from being served, for the log, or null. */
+async function containerBehind(req: FastifyRequest, tenant: Tenant): Promise<string | null> {
   if (!migrationChecks().onResolve) return null
 
   const migrations = migrationsOf(req.server)
-  if (!migrations?.expected) return null
+  if (!migrations?.pending) return null
 
-  const container = { tenantId: tenant.id, locator: tenant.locator }
-  const expected = migrations.expected(container)
-  if (!expected || current.get(tenant.id) === expected) return null
+  const seen = current.get(migrations) ?? new Set<string>()
+  current.set(migrations, seen)
+  if (seen.has(tenant.id)) return null
 
-  const applied = await migrations.version(container)
-  if (applied === expected) {
-    current.set(tenant.id, expected)
-    return null
+  try {
+    const behind = await schemaProblem(migrations, { tenantId: tenant.id, locator: tenant.locator })
+    if (!behind) seen.add(tenant.id)
+    return behind
+  } catch (error) {
+    // Its schema is not the one of this code, and it is alone in that: the others keep being served.
+    if (migrationChanged(error)) return `does not match this code. ${(error as Error).message}`
+    throw error
   }
-  return { applied, expected }
 }
 
 /** The routing of the `state` a return carries, under the parameter name its method declares. */
@@ -369,7 +370,9 @@ function claimedTenant(req: FastifyRequest): string | typeof CONTROL_TOKEN | typ
 export async function openTenantContext(req: FastifyRequest, tenant: Tenant): Promise<void> {
   const provider = providerOf(req.server)
   if (!provider) throw new Error('No data layer is loaded: a tenant context cannot be opened')
+  const scope = req.dataScope
+  if (!scope) throw new Error('The request has no data scope: nothing would give the tenant container back')
   // A container taken on a scope already given back would be held for good.
-  if (req.dataScope?.released) throw new RequestAbandonedError()
-  req.tenant = await provider.tenant(tenant, req.dataScope)
+  if (scope.released) throw new RequestAbandonedError()
+  req.tenant = await provider.tenant(tenant, scope)
 }

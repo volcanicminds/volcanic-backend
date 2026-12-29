@@ -14,7 +14,8 @@ import os from 'os'
 import path from 'path'
 import { expect } from 'expect'
 import { PostgresProvider } from '../../lib/database/adapters/postgres/index.js'
-import { createMigrationRunner } from '../../lib/database/migrations/runner.js'
+import { handleOn } from '../db/fixtures/handleOn.js'
+import { createMigrationRunner, MigrationBlockedError } from '../../lib/database/migrations/runner.js'
 import { migrateFleet, SnapshotRequiredError, type FleetDeps } from '../../lib/database/migrations/fleet.js'
 
 ;(global as any).log = {}
@@ -36,7 +37,14 @@ const tenantOf = (n: number) => ({
 describe('fleet · what it refuses (T-5.3)', () => {
   const deps: FleetDeps = {
     tenants: async () => [],
-    migrations: { pending: async () => [], apply: async () => '', version: async () => null, expected: () => null },
+    migrations: {
+      pending: async () => [],
+      apply: async () => '',
+      applied: async () => [],
+      unknown: () => [],
+      version: async () => null,
+      expected: () => null
+    },
     withContainerLock: async (_l, fn) => await fn()
   }
 
@@ -60,6 +68,79 @@ describe('fleet · what it refuses (T-5.3)', () => {
     expect(result.snapshot).toBe('rds:acme-2026-09-08T10:00Z')
     expect(result.total).toBe(0)
   })
+
+  it('tells a container that was too busy from a migration that is broken, and counts both as not done', async () => {
+    const file = { name: '0001_more', hash: 'h', sql: '' } as any
+    const errors = [new MigrationBlockedError('0001_more', tenantOf(0).locator, 10_000, null), new Error('syntax error at or near "crate"')]
+    const result = await migrateFleet(
+      {
+        ...deps,
+        tenants: async () => [tenantOf(0), tenantOf(1)],
+        migrations: {
+          ...deps.migrations,
+          pending: async () => [file],
+          apply: async ({ locator }) => Promise.reject(errors[locator === tenantOf(0).locator ? 0 : 1])
+        }
+      },
+      { snapshot: 'ref' }
+    )
+    expect(result.outcomes.map((o) => o.status).sort()).toEqual(['blocked', 'failed'])
+    expect(result.failed.length).toBe(2)
+    expect(result.outcomes.find((o) => o.status === 'blocked')?.error).toContain('run the migrations again')
+  })
+
+  it('names once the migrations some container applied and this installation has no file for', async () => {
+    const warnings: string[] = []
+    ;(global as any).log = { w: true, warn: (line: string) => warnings.push(line) }
+    try {
+      const row = (name: string) => ({ name, hash: 'h' })
+      const result = await migrateFleet(
+        {
+          ...deps,
+          tenants: async () => [tenantOf(0), tenantOf(1), tenantOf(2)],
+          migrations: {
+            ...deps.migrations,
+            applied: async ({ locator }) => (locator === tenantOf(2).locator ? [row('0000_init')] : [row('0000_init'), row('0001_gone')]),
+            unknown: (_container, migrations) => migrations.map((m) => m.name).filter((name) => name !== '0000_init')
+          }
+        },
+        { snapshot: 'ref' }
+      )
+      expect(result.missingMigrations).toEqual(['0001_gone'])
+      expect(result.outcomes.map((o) => [o.status, o.from])).toEqual([
+        ['up-to-date', '0001_gone'],
+        ['up-to-date', '0001_gone'],
+        ['up-to-date', '0000_init']
+      ])
+      expect(warnings.length).toBe(1)
+      expect(warnings[0]).toContain('0001_gone')
+    } finally {
+      ;(global as any).log = {}
+    }
+  })
+
+  it('refuses a name that is no tenant before it opens any container', async () => {
+    const opened: string[] = []
+    const fleet: FleetDeps = {
+      ...deps,
+      tenants: async () => [tenantOf(0), tenantOf(1)],
+      migrations: { ...deps.migrations, applied: async ({ locator }) => (opened.push(locator), []) }
+    }
+    const { slug, id } = tenantOf(0)
+    await expect(migrateFleet(fleet, { snapshot: 'ref', only: [slug, 'acmee'] })).rejects.toMatchObject({
+      code: 'MIGRATION_TENANT_UNKNOWN',
+      message: expect.stringContaining("'acmee'")
+    })
+    expect(opened).toEqual([])
+    for (const only of [[slug], [id], [` ${slug} `, id]]) expect((await migrateFleet(fleet, { snapshot: 'ref', only })).total).toBe(1)
+  })
+
+  it('refuses a concurrency that is not a whole number from 1, and takes more than its maximum for it', async () => {
+    for (const concurrency of [0, -1, 2.5, NaN, '3' as never]) {
+      await expect(migrateFleet(deps, { snapshot: 'ref', concurrency })).rejects.toThrow(/concurrency must be a whole number from 1/)
+    }
+    expect((await migrateFleet(deps, { snapshot: 'ref', concurrency: 100 })).total).toBe(0)
+  })
 })
 
 suite('fleet · twenty-four containers (T-5.3)', function () {
@@ -72,7 +153,7 @@ suite('fleet · twenty-four containers (T-5.3)', function () {
   const runnerOn = (folder: string) =>
     createMigrationRunner(
       async (container) => ({
-        handle: await provider.forLocator(container.locator, container.tenantId as string),
+        handle: await handleOn(provider, container.locator, container.tenantId as string),
         locator: container.locator
       }),
       { tenant: { name: 'tenant', folders: [folder] }, control: { name: 'control', folders: [folder] } }
@@ -244,6 +325,11 @@ suite('fleet · twenty-four containers (T-5.3)', function () {
       await provider.dropSchema(t.locator)
       await provider.createSchema(t.locator)
     }
+
+    // A name that is no tenant stops the run before the ones that are.
+    const mistyped = migrateFleet(depsOn(dir, third as never), { snapshot: 'staged', only: [third[0].slug, 'acmee'] })
+    await expect(mistyped).rejects.toMatchObject({ code: 'MIGRATION_TENANT_UNKNOWN', message: expect.stringContaining("'acmee'") })
+    expect(await runnerOn(dir).version({ tenantId: third[0].id, locator: third[0].locator })).toBe(null)
 
     const only = await migrateFleet(depsOn(dir, third as never), {
       snapshot: 'staged',

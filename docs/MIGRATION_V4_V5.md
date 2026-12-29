@@ -69,6 +69,11 @@ flag and the strategy can no longer contradict each other. A deployment without 
 the block entirely. The merge is deep, so declaring one key inside a block no longer erases
 its siblings.
 
+**Every pool has limits that v4 did not have**: 5 seconds to get a connection, 60 for a statement, 60
+for a transaction left open. Past them a request answers 503 `DATABASE_UNAVAILABLE` with
+`Retry-After`. A report that needs longer runs in `provider.maintain`, or the deployment raises
+`DB_STATEMENT_TIMEOUT_MS` (docs/CONFIGURATION_V5.md §4).
+
 ## 3. The context of a request
 
 | v4 | v5 |
@@ -81,6 +86,12 @@ its siblings.
 the control plane is required does not compile. A call with no context does not fall back to
 a global connection: it throws `NO_DATA_CONTEXT`. That fallback was how a request that lost
 its context read whatever the pool happened to hold.
+
+A tenant's handle taken outside a request has a holder: `withTenant` in application code,
+`provider.withContainer` or a scope given to `provider.tenant` below it, and `closeContainer` in a
+`finally` after `tenantManager.openContainer`. Under the `container` strategy no more than
+`tenants.containers.maxOpen` are open at once, and a request that finds them all in use waits, then
+answers 503 `TENANT_CONTAINERS_BUSY` (llms.txt §2.11).
 
 ## 4. Route declarations
 
@@ -238,8 +249,10 @@ is a code deploy and never a data restore.
 **New refusals.** The instance does not start when the control plane is behind the code, and a
 tenant container that is behind answers 503 `SCHEMA_BEHIND` for that tenant alone. Both are on
 by default (`tenants.migrations.refuseStartIfControlBehind`, `tenants.migrations.checkOnResolve`).
+A file of the project that begins or ends a transaction of its own, and one that is an applied
+migration under another name, are refused before anything runs (llms.txt §2.6).
 A v4 deployment that relied on the schema being synchronised at boot has to run
-`npm run db:migrate` as a deploy step instead.
+`npx volcanic migrate --control` as a deploy step instead.
 
 ## 14. Provisioning a tenant
 
@@ -571,7 +584,7 @@ and it makes the theft an event somebody can count. The full reasoning is `docs/
 
 - **Apply the new migrations**, `0001_sessions_control` and `0001_sessions_tenant`. The control
   plane takes both sets, every tenant container takes the tenant one
-  (`npm run db:migrate`, then `npx volcanic migrate --tenants`). Without the table there is no
+  (`npx volcanic migrate --control`, then `npx volcanic migrate --tenants --snapshot <ref>`). Without the table there is no
   registry, and without a registry there is no renewal at all.
 - **Drop `JWT_REFRESH_SECRET` and `JWT_REFRESH_EXPIRES_IN`** from the environment, and set the
   lifetimes instead: `SESSION_IDLE_TTL` (30 days by default), `SESSION_ABSOLUTE_TTL` (180 days),

@@ -16,6 +16,7 @@ import { PostgresProvider, openPglite, type PgliteDb } from '../../../lib/databa
 import { createMigrationRunner } from '../../../lib/database/migrations/runner.js'
 import type { RuntimeHandle } from '../../../lib/database/managers/runtime.js'
 import { migrationSets } from '../../../db.js'
+import { handleOn } from './handleOn.js'
 
 export interface Migrated {
   control: ControlHandle
@@ -51,7 +52,7 @@ async function fixture(
   schemas: Migrated['schemas'],
   close: () => Promise<void>
 ): Promise<Migrated> {
-  const tenant = await provider.forLocator(schemas.tenant, TENANT_ID)
+  const tenant = await handleOn(provider, schemas.tenant, TENANT_ID)
   return {
     schemas,
     control: provider.control(),

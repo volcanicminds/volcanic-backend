@@ -85,6 +85,8 @@ export interface ExportedPackage {
   signed: boolean
   bytes: number
   schemaVersion: string | null
+  /** The migrations of the container this installation has no file for: with one of them, it cannot restore the package. */
+  missingMigrations: string[]
   artifacts: { name: string; bytes: number }[]
 }
 
@@ -103,7 +105,8 @@ export type ContainerPreview = {
 export interface ContainerProvider extends DataProvider {
   readonly strategy: TenantStrategy
   createContainer(tenant: Tenant): Promise<boolean>
-  forLocator(locator: string, tenantId: string): Promise<TenantHandle>
+  /** Runs `fn` on a container no registry row points at yet, held from its first query to its last. */
+  withContainer<T>(locator: string, tenantId: string, fn: (handle: TenantHandle) => Promise<T>): Promise<T>
   /** Idempotent: a container already gone is not a failure. */
   dropContainer(locator: string): Promise<void>
   /**
@@ -124,7 +127,10 @@ export interface ContainerProvider extends DataProvider {
   inspectContainer(tenant: Tenant): Promise<ContainerPreview>
   /** Runs `fn` under a lock no other process holds, or answers null when one does. */
   withLock?<T>(name: string, fn: () => Promise<T>): Promise<T | null>
-  /** Runs `fn` with no request on the container, new ones refused until it ends, or answers null after `timeoutMs`. */
+  /**
+   * Runs `fn` with no request on the container, new ones refused until it ends, or answers null after
+   * `timeoutMs`. No work on the container may outlive `fn`.
+   */
   whenIdle?<T>(locator: string, timeoutMs: number, fn: () => Promise<T>): Promise<T | null>
   /** Why a declared container name is not allowed, or null: a word of the DDL, a name of the platform. */
   locatorRefusal?(locator: string): string | null
@@ -133,7 +139,10 @@ export interface ContainerProvider extends DataProvider {
 export interface MigrationPort {
   apply(container: ContainerRef, target?: string): Promise<string>
   version(container: ContainerRef): Promise<string | null>
-  expected?(container: ContainerRef): string | null
+  /** Everything the container has applied, in order. */
+  applied(container: ContainerRef): Promise<{ name: string; hash: string }[]>
+  /** The names in `migrations` this installation does not have, or has with another content. */
+  unknown(container: ContainerRef, migrations: readonly { name: string; hash: string }[]): string[]
 }
 
 export const providerOf = (req: FastifyRequest): ContainerProvider | undefined =>
@@ -239,6 +248,11 @@ export async function exportTenant(
     // A data layer written by a project may not know the hook: its dump would hand out what the
     // application meant to empty.
     if (!packed.unpack && lifecycles.some((l) => l.pack)) throw new Error('The data layer exported the container without running pack')
+    // After the dump: a migration that ran in between is then listed without being in it, and a
+    // restore is refused where it is unknown. The other way round it would be in the dump unseen.
+    const container: ContainerRef = { tenantId: tenant.id, locator: tenant.locator }
+    const migrations = (await migrationsOf(req)?.applied?.(container)) ?? []
+    const missingMigrations = migrationsOf(req)?.unknown?.(container, migrations) ?? []
     const artifacts: ExportedArtifact[] = await exportFromPackages(lifecycles, tenant, dump.path)
     const described = await describePackages(lifecycles, tenant)
     const sealed = await sealPackage(dir, {
@@ -246,6 +260,7 @@ export async function exportTenant(
       tenant: { name: tenant.name, slug: tenant.slug },
       profile,
       schemaVersion,
+      migrations: migrations.map(({ name, hash }) => ({ name, hash })),
       strategy: provider.strategy,
       engine: tenant.engine,
       dump: { file: DUMP, schema: dump.schema, rowCounts: dump.rowCounts, boundFunctions: dump.boundFunctions },
@@ -266,6 +281,12 @@ export async function exportTenant(
       ...(slot ? { slot } : {}),
       identityProviders: idps?.isImplemented?.() ? await idps.list(control(req), tenant.id) : []
     })
+    if (missingMigrations.length && log.w) {
+      log.warn(
+        `Tenant ${tenant.slug}: package ${name} carries migrations this installation has no file for, and cannot be restored here: ` +
+          missingMigrations.join(', ')
+      )
+    }
     if (!signed && log.w) log.warn(`Tenant ${tenant.slug}: package ${name} is not signed, and no instance will restore it (PACKAGE_SIGNING_KEY)`)
     return {
       package: name,
@@ -275,6 +296,7 @@ export async function exportTenant(
       signed,
       bytes: sealed.bytes,
       schemaVersion,
+      missingMigrations,
       artifacts: artifacts.map((a) => ({ name: a.name, bytes: a.bytes }))
     }
   } catch (error) {

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import type { DataRequestScope } from '../../types/global.js'
 
 /**
@@ -10,6 +11,19 @@ export class ContainerClosedError extends Error {
   constructor() {
     super('Tenant not found')
     this.name = 'ContainerClosedError'
+  }
+}
+
+/**
+ * Every container this process may keep open is in use, and none was given back in time. The core
+ * answers it with `Retry-After` (lib/util/unavailable.ts): the tenant is there, this instance is full.
+ */
+export class ContainersBusyError extends Error {
+  readonly statusCode = 503
+  readonly code = 'TENANT_CONTAINERS_BUSY'
+  constructor(maxOpen: number, waitedMs: number) {
+    super(`All the ${maxOpen} tenant containers this process may keep open are in use, and none was given back in ${waitedMs} ms`)
+    this.name = 'ContainersBusyError'
   }
 }
 
@@ -36,16 +50,20 @@ export class RequestLeases {
   /** Containers no new request may take, with how many callers closed each. */
   private readonly closed = new Map<string, number>()
   private readonly waiting = new Map<string, Set<() => void>>()
+  /** The containers the running work has closed for itself (`whenIdle`), and may therefore take. */
+  private readonly alone = new AsyncLocalStorage<ReadonlySet<string>>()
 
   /**
    * Records that a request is using a container. Idempotent per scope and locator: on a closed
-   * container a request that already holds it goes on, and one that does not is refused.
+   * container a request that already holds it goes on, the work that closed it too, and any other is
+   * refused.
    */
-  take(scope: DataRequestScope | undefined, locator: string): void {
-    if (!scope) return
+  take(scope: DataRequestScope, locator: string): void {
+    // Without a borrower nothing keeps the container open: it is closed under whoever works on it.
+    if (!scope) throw new Error(`The container '${locator}' was asked for without a scope to hold it`)
     let taken = this.byScope.get(scope)
     if (taken?.has(locator)) return
-    if (this.closed.has(locator)) throw new ContainerClosedError()
+    if (this.closed.has(locator) && !this.alone.getStore()?.has(locator)) throw new ContainerClosedError()
     if (!taken) {
       taken = new Set<string>()
       this.byScope.set(scope, taken)
@@ -58,11 +76,15 @@ export class RequestLeases {
    * Runs `fn` with no request on the container: new ones are refused from the call to the end of
    * `fn`, and those already on it are waited for. Null, with `fn` not run, when one is still there
    * after `timeoutMs`. What this process lent is all it sees: another instance keeps its own leases.
+   *
+   * No work on the container may outlive `fn`: what it starts and does not wait for keeps the right
+   * to take the container, while the requests let back in are using it.
    */
   async whenIdle<T>(locator: string, timeoutMs: number, fn: () => Promise<T>): Promise<T | null> {
     this.closed.set(locator, (this.closed.get(locator) || 0) + 1)
     try {
-      return (await this.idle(locator, timeoutMs)) ? await fn() : null
+      if (!(await this.idle(locator, timeoutMs))) return null
+      return await this.alone.run(new Set([...(this.alone.getStore() ?? []), locator]), fn)
     } finally {
       const left = (this.closed.get(locator) || 1) - 1
       if (left > 0) this.closed.set(locator, left)
@@ -87,19 +109,25 @@ export class RequestLeases {
     })
   }
 
-  /** Gives back everything a scope took. A second call is a no-op, never a double free. */
-  release(scope: DataRequestScope | undefined): void {
-    const taken = scope && this.byScope.get(scope)
-    if (!taken) return
+  /**
+   * Gives back everything a scope took, and answers the containers nobody holds any more. A second
+   * call is a no-op, never a double free.
+   */
+  release(scope: DataRequestScope): string[] {
+    const taken = this.byScope.get(scope)
+    if (!taken) return []
     this.byScope.delete(scope)
+    const free: string[] = []
     for (const locator of taken) {
       const left = (this.holders.get(locator) || 1) - 1
       if (left > 0) this.holders.set(locator, left)
       else {
         this.holders.delete(locator)
+        free.push(locator)
         for (const freed of [...(this.waiting.get(locator) ?? [])]) freed()
       }
     }
+    return free
   }
 
   /** True while at least one live request is holding this container. */

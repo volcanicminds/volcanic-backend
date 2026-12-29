@@ -11,6 +11,7 @@ import { expect } from 'expect'
 import fastify from 'fastify'
 import jwtValidator from '@fastify/jwt'
 import authHook from '../../lib/hooks/onRequest.js'
+import { errorHandler } from '../../lib/util/errorHandler.js'
 import { loadSystem } from '../../lib/loader/roles.js'
 import { preHandler as isAuthenticated } from '../../lib/middleware/isAuthenticated.js'
 import { me } from '../../lib/api/system/controller/systemAuth.js'
@@ -88,6 +89,7 @@ function serverWith(opts: any = {}) {
 async function build(opts: any = {}) {
   const server = serverWith(opts)
   await server.register(jwtValidator, { secret: SECRET })
+  server.setErrorHandler(errorHandler)
 
   server.addHook('onRequest', async (req: any) => {
     req.data = () => (req.body as any) ?? {}
@@ -159,6 +161,26 @@ describe('control scope · platform identities (T-4.1)', () => {
     // slot, which is the shape this phase exists to remove.
     expect(body.user).toBe(null)
     expect(body.roles).toEqual(['system:admin'])
+    await server.close()
+  })
+
+  it('does not refuse a credential the database could not be asked about', async () => {
+    const server = await build({ tenants: MULTI })
+    const down = async () => Promise.reject(Object.assign(new Error('Failed query'), { cause: { code: '57P01' } }))
+    server.systemUserManager.retrieveSystemUserByExternalId = down
+    server.userManager.retrieveUserByExternalId = down
+    const quiet = (global as any).log
+    ;(global as any).log = { error: () => undefined }
+    for (const [url, claims] of [
+      ['/platform', { sub: ROOT.externalId, scp: 'control' }],
+      ['/system/auth/me', { sub: ROOT.externalId, scp: 'control' }],
+      ['/orders', { sub: TENANT_USER.externalId, tid: 'id-acme' }]
+    ] as const) {
+      const res = await get(server, url, server.jwt.sign(claims))
+      expect([url, res.statusCode, res.json().code]).toEqual([url, 503, 'DATABASE_UNAVAILABLE'])
+      expect(res.headers['retry-after']).toBe('5')
+    }
+    ;(global as any).log = quiet
     await server.close()
   })
 

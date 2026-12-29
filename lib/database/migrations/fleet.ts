@@ -1,5 +1,7 @@
 import type { Tenant } from '../../../types/global.js'
 import type { ContainerRef, MigrationRunner } from '../ports.js'
+import { wholeNumber } from '../env.js'
+import { MigrationBlockedError } from './runner.js'
 
 //
 // The fleet migrator.
@@ -28,7 +30,7 @@ export interface FleetOptions {
   snapshot?: string
   /** Report what would happen and touch nothing. The documentation recommends running it first. */
   dryRun?: boolean
-  /** Containers worked at a time. Deliberately low. */
+  /** Containers worked at a time, a whole number from 1. Deliberately low: past 16 it counts as 16. */
   concurrency?: number
   /** Only these tenants, by slug or id: for retrying failures, or for a staged rollout. */
   only?: string[]
@@ -38,7 +40,11 @@ export interface FleetOptions {
   signal?: AbortSignal
 }
 
-export type OutcomeStatus = 'migrated' | 'up-to-date' | 'failed' | 'locked' | 'not-attempted' | 'would-migrate'
+/**
+ * `locked`: another run is migrating it. `blocked`: a table was in use for longer than the migration
+ * may wait, nothing of that migration was applied, and the same command run again takes it from there.
+ */
+export type OutcomeStatus = 'migrated' | 'up-to-date' | 'failed' | 'locked' | 'blocked' | 'not-attempted' | 'would-migrate'
 
 export interface ContainerOutcome {
   readonly tenantId: string
@@ -58,8 +64,14 @@ export interface FleetResult {
   readonly finishedAt: string
   readonly total: number
   readonly outcomes: ContainerOutcome[]
+  /** The ones this run was to migrate and did not: `failed` and `blocked`. */
   readonly failed: ContainerOutcome[]
   readonly interrupted: boolean
+  /**
+   * The migrations some container has applied and this installation has no file for. They change
+   * nothing in the run, but a package that carries one cannot be restored here.
+   */
+  readonly missingMigrations: string[]
 }
 
 export interface FleetDeps {
@@ -81,6 +93,15 @@ export class SnapshotRequiredError extends Error {
   }
 }
 
+/** A name in `only` that is no tenant of this run. Refused before anything runs: passed over, a typing mistake reads as a finished migration. */
+export class UnknownTenantError extends Error {
+  readonly code = 'MIGRATION_TENANT_UNKNOWN'
+  constructor(names: string[]) {
+    super(`No tenant to migrate is called ${names.map((name) => `'${name}'`).join(', ')}: nothing was started`)
+    this.name = 'UnknownTenantError'
+  }
+}
+
 const DEFAULT_CONCURRENCY = 2
 const MAX_CONCURRENCY = 16
 
@@ -89,11 +110,14 @@ export async function migrateFleet(deps: FleetDeps, options: FleetOptions): Prom
   if (!snapshot) throw new SnapshotRequiredError()
 
   const dryRun = options.dryRun === true
-  const width = Math.min(Math.max(1, Math.trunc(Number(options.concurrency) || DEFAULT_CONCURRENCY)), MAX_CONCURRENCY)
+  const width = Math.min(wholeNumber('concurrency', options.concurrency ?? DEFAULT_CONCURRENCY, 1), MAX_CONCURRENCY)
   const startedAt = new Date().toISOString()
 
   const wanted = new Set((options.only ?? []).map((s) => String(s).trim()).filter(Boolean))
-  const fleet = (await deps.tenants())
+  const tenants = await deps.tenants()
+  const unknown = [...wanted].filter((name) => !tenants.some((t) => t.slug === name || t.id === name))
+  if (unknown.length) throw new UnknownTenantError(unknown)
+  const fleet = tenants
     .filter((t) => wanted.size === 0 || wanted.has(t.slug) || wanted.has(t.id))
     // Sorted by slug so two runs walk the fleet in the same order: a staged rollout that
     // reorders itself between attempts is not staged.
@@ -107,6 +131,7 @@ export async function migrateFleet(deps: FleetDeps, options: FleetOptions): Prom
   }
 
   const outcomes: ContainerOutcome[] = []
+  const missing = new Set<string>()
   let next = 0
   let interrupted = false
 
@@ -118,7 +143,7 @@ export async function migrateFleet(deps: FleetDeps, options: FleetOptions): Prom
       }
       const index = next++
       if (index >= fleet.length) return
-      outcomes.push(await one(deps, fleet[index], options, dryRun))
+      outcomes.push(await one(deps, fleet[index], options, dryRun, missing))
     }
   }
 
@@ -136,7 +161,7 @@ export async function migrateFleet(deps: FleetDeps, options: FleetOptions): Prom
   }
 
   outcomes.sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
-  const failed = outcomes.filter((o) => o.status === 'failed')
+  const failed = outcomes.filter((o) => o.status === 'failed' || o.status === 'blocked')
 
   const result: FleetResult = {
     snapshot,
@@ -146,7 +171,8 @@ export async function migrateFleet(deps: FleetDeps, options: FleetOptions): Prom
     total: fleet.length,
     outcomes,
     failed,
-    interrupted
+    interrupted,
+    missingMigrations: [...missing].sort()
   }
 
   if (globalThis.log?.i) {
@@ -155,6 +181,12 @@ export async function migrateFleet(deps: FleetDeps, options: FleetOptions): Prom
       `Fleet migration finished: ${done} migrated, ${outcomes.filter((o) => o.status === 'up-to-date').length} already current, ` +
         `${failed.length} failed, ${outcomes.filter((o) => o.status === 'locked').length} locked, ` +
         `${outcomes.filter((o) => o.status === 'not-attempted').length} not attempted. Snapshot '${snapshot}'`
+    )
+  }
+  if (missing.size && globalThis.log?.w) {
+    globalThis.log.warn(
+      `Fleet migration: applied to some container, and this installation has no file for them: ${result.missingMigrations.join(', ')}. ` +
+        'A package that carries one cannot be restored here.'
     )
   }
   for (const failure of failed) {
@@ -174,14 +206,23 @@ const notAttempted = (tenant: Tenant): ContainerOutcome => ({
   pending: []
 })
 
-async function one(deps: FleetDeps, tenant: Tenant, options: FleetOptions, dryRun: boolean): Promise<ContainerOutcome> {
+async function one(
+  deps: FleetDeps,
+  tenant: Tenant,
+  options: FleetOptions,
+  dryRun: boolean,
+  missing: Set<string>
+): Promise<ContainerOutcome> {
   const container: ContainerRef = { tenantId: tenant.id, locator: tenant.locator }
   const base = { tenantId: tenant.id, slug: tenant.slug, locator: tenant.locator }
+  let from: string | null = null
 
   try {
-    const from = await deps.migrations.version(container)
-    const pending = (await deps.migrations.pending(container)).map((m) => m.name)
-    const planned = options.target ? pending.filter((name) => name <= options.target!) : pending
+    const applied = await deps.migrations.applied(container)
+    from = applied.at(-1)?.name ?? null
+    const planned = (await deps.migrations.pending(container, options.target)).map((m) => m.name)
+    // After `pending`, which refuses a container with a changed file: what is left here is a file that is not there.
+    for (const name of deps.migrations.unknown(container, applied)) missing.add(name)
 
     if (planned.length === 0) {
       return { ...base, status: 'up-to-date', from, to: from, pending: [] }
@@ -202,7 +243,8 @@ async function one(deps: FleetDeps, tenant: Tenant, options: FleetOptions, dryRu
     if (globalThis.log?.i) globalThis.log.info(`Fleet migration: ${tenant.slug} ${from ?? 'empty'} to ${reached}`)
     return { ...base, status: 'migrated', from, to: reached, pending: [] }
   } catch (error) {
-    return { ...base, status: 'failed', from: null, to: null, pending: [], error: describeError(error) }
+    const status = error instanceof MigrationBlockedError ? 'blocked' : 'failed'
+    return { ...base, status, from, to: null, pending: [], error: describeError(error) }
   }
 }
 

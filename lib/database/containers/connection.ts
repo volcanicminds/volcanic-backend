@@ -136,12 +136,29 @@ export function databaseOf(url: string): string {
  * socket goes in the `host` parameter, which every form of the string can carry.
  */
 export function databaseUrl(controlUrl: string, database: string): string {
-  const { host, port, user, password, parameters } = parseConnection(controlUrl)
+  return connectionUrl({ ...parseConnection(controlUrl), database })
+}
+
+/**
+ * The one place that writes a connection string: every part is encoded, so none of them can end
+ * another. The name of the database is the part `pg` decodes only by half (`decodeURI`), so some
+ * names have no spelling it reads back: those are refused, never swapped for a neighbour's.
+ */
+export function connectionUrl(parts: Connection): string {
+  const url = written(parts)
+  if (parseConnection(url).database !== parts.database) {
+    throw new Error('The name of the database holds characters a connection string cannot carry, such as `#` and `?`')
+  }
+  return url
+}
+
+function written({ host, port, user, password, database, parameters }: Connection): string {
+  if (port && !/^\d{1,5}$/.test(port)) throw new Error('The port of the database is not a number')
   const folder = host.startsWith('/')
   const query = new URLSearchParams(folder ? { host, ...parameters } : parameters).toString()
   const account = encodeURIComponent(user) + (password ? `:${encodeURIComponent(password)}` : '')
   const address = folder ? 'localhost' : host.includes(':') ? `[${host}]` : encodeURIComponent(host)
-  return `postgres://${account ? `${account}@` : ''}${address}${port ? `:${port}` : ''}/${encodeURIComponent(database)}${query ? `?${query}` : ''}`
+  return `postgres://${account ? `${account}@` : ''}${address}${port ? `:${port}` : ''}/${encodeURI(database)}${query ? `?${query}` : ''}`
 }
 
 /** The modes `libpq` and `pg` both know, which `pg` takes as `libpq` does under `uselibpqcompat=true` alone. */

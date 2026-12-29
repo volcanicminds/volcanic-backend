@@ -545,8 +545,8 @@ chiuse queste voci, perché due di esse rendono il sample non funzionante su un 
 
 - [x] **T-10.20** Lo schema del control plane si legge dalla configurazione, non dall'ambiente.
   **Dove**: `index.ts:30` e `scripts/migrate.ts:18` leggono `process.env.DB_SCHEMA || 'public'`;
-  lo script omologo del framework legge `config.options.control.schema`
-  (`scripts/migrate-control.ts:25`).
+  il comando omologo del framework (`volcanic migrate --control`) legge
+  `config.options.control.schema`.
   **Chiuso quando**: entrambi i punti passano dalla configurazione già caricata.
   **Evidenza**: `index.ts:30-31`, `scripts/migrate.ts` e `test/common/bootstrap.ts:24` leggono
   `global.config.options.control.schema`; lo script di migrazione ora passa da `preload()` invece di

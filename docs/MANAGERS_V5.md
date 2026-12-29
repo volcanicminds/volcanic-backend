@@ -284,9 +284,9 @@ export interface TenantManagement {
   markTenantDestroyed(ctx: ControlHandle, id: string): Promise<boolean>
 
   // ---- containers ----
-  /** Opens (or reuses from the LRU cache) a connection to the tenant's container. */
+  /** Opens the tenant's container, or takes the one already open, and holds it until `closeContainer`. */
   openContainer(tenantId: string): Promise<TenantHandle>
-  /** Returns the handle to the cache; never destroys session state, because none is kept. */
+  /** Gives the container back. A handle never closed keeps one of the `maxOpen` places. */
   closeContainer(handle: TenantHandle): Promise<void>
   /** Applies the tenant migration set to a container and returns the version reached. */
   migrateContainer(tenantId: string, target?: string): Promise<string>
@@ -490,7 +490,8 @@ export interface ConnectionProvider {
   /**
    * Runs `work` once no request of this process holds the container, and opens it to none
    * meanwhile; `null` when they did not end within `timeoutMs`. With `withLock`, it is what the
-   * destruction and the move of a tenant need.
+   * destruction and the move of a tenant need. No work on the container may outlive `work`: wait
+   * for everything it starts.
    */
   whenIdle?<T>(locator: string, timeoutMs: number, work: () => Promise<T>): Promise<T | null>
   /**

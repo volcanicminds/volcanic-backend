@@ -15,7 +15,14 @@
 import { expect } from 'expect'
 import { sql } from 'drizzle-orm'
 import { PostgresProvider, openPglite, type PgliteDb } from '../../lib/database/adapters/postgres/index.js'
-import { assertNoSessionState, guardPool, queryTextOf, SessionStateError } from '../../lib/database/adapters/postgres/guard.js'
+import {
+  assertNoSessionState,
+  assertNoTransactionControl,
+  guardPool,
+  queryTextOf,
+  SessionStateError
+} from '../../lib/database/adapters/postgres/guard.js'
+import { RESET } from '../../lib/database/adapters/postgres/lend.js'
 import { RequestLeases } from '../../lib/database/leases.js'
 
 const EMPTY = { rows: [], rowCount: 0, command: 'SELECT', fields: [], oid: 0 }
@@ -38,7 +45,9 @@ class RecordingPool {
     },
     release: () => {
       this.released.push(true)
-    }
+    },
+    on: () => undefined,
+    off: () => undefined
   }
 
   async connect() {
@@ -80,6 +89,140 @@ describe('database · session state (T-3.1)', () => {
     it('allows SET LOCAL inside a transaction, and only that', () => {
       expect(() => assertNoSessionState('set local search_path to tenant_acme', true)).not.toThrow()
       expect(() => assertNoSessionState('set search_path to tenant_acme', true)).toThrow(SessionStateError)
+    })
+
+    it('refuses the other names of the same setting, and a comment between two words', () => {
+      const spellings = [
+        "set schema 'tenant_acme'",
+        "select 1; set session schema 'tenant_acme'",
+        "select set_config('search_path', 'tenant_acme', false)",
+        "select pg_catalog.set_config( 'search_path' , 'tenant_acme', $1)",
+        'set /* x */ search_path to tenant_acme',
+        'set -- x\n search_path to tenant_acme',
+        'set /* a /* nested */ one */ session search_path to tenant_acme',
+        'set "search_path" to tenant_acme',
+        "select '/*'; set search_path to tenant_acme; select '*/'",
+        'do $$ begin set search_path to tenant_acme; end $$',
+        'do $a$ begin execute $b$ set search_path to tenant_acme $b$; end $a$',
+        `select "set_config"('search_path', 'tenant_acme', false)`,
+        "select set_config(E'search\\x5fpath', 'tenant_acme', false)",
+        "select set_config(setting_name => 'search_path', new_value => 'tenant_acme', is_local => false)",
+        'set U&"search\\005fpath" to tenant_acme',
+        "alter role app set search_path = 'tenant_acme'"
+      ]
+      for (const inTransaction of [false, true]) {
+        for (const text of spellings) expect(() => assertNoSessionState(text, inTransaction)).toThrow(SessionStateError)
+      }
+    })
+
+    it('allows in a transaction what the transaction undoes, whatever its spelling, and nothing beside it', () => {
+      const local = ["set local schema 'acme'", "select set_config('search_path', 'a, b', true)", 'set local /* x */ search_path to acme']
+      for (const text of local) {
+        expect(() => assertNoSessionState(text, true)).not.toThrow()
+        expect(() => assertNoSessionState(text, false)).toThrow(SessionStateError)
+        expect(() => assertNoSessionState(`${text}; set search_path to globex`, true)).toThrow(SessionStateError)
+      }
+    })
+
+    it('refuses a set_config that does not write down which setting it sets, unless the transaction undoes it', () => {
+      const named = ['$1', "'search' || '_path'", 'lower($1)', '(select name from setting)', 'k', '$$search_path$$', "coalesce($1, 'a')"]
+      for (const name of named) {
+        const call = (isLocal: string) => `select set_config(${name}, 'tenant_acme', ${isLocal})`
+        for (const isLocal of ['false', '$2', 'true and false', "'true'"]) {
+          expect(() => assertNoSessionState(call(isLocal), false)).toThrow(SessionStateError)
+          expect(() => assertNoSessionState(call(isLocal), true)).toThrow(SessionStateError)
+        }
+        expect(() => assertNoSessionState(call('true'), false)).toThrow(SessionStateError)
+        expect(() => assertNoSessionState(call('true'), true)).not.toThrow()
+      }
+      // One call inside another: each is judged by its own arguments.
+      const nested = "select set_config('app.tenant', set_config($1, 'x', false), true)"
+      expect(() => assertNoSessionState(nested, true)).toThrow(SessionStateError)
+      // Written where a row is, it runs all the same.
+      expect(() => assertNoSessionState('update widget set tag = set_config($1, $2, false)', false)).toThrow(SessionStateError)
+      for (const isLocal of ['true', 'false']) {
+        expect(() => assertNoSessionState(`select set_config('app.tenant', $1, ${isLocal})`, false)).not.toThrow()
+      }
+    })
+
+    it('reads the code of a function as code that runs in a transaction', () => {
+      const body = (code: string) => `create function f() returns void language plpgsql as $f$ begin ${code} end $f$`
+      expect(() => assertNoSessionState(body('set local search_path to acme;'), false)).not.toThrow()
+      expect(() => assertNoSessionState(body("perform set_config('search_path', 'acme', true);"), false)).not.toThrow()
+      expect(() => assertNoSessionState(body('set search_path to acme;'), true)).toThrow(SessionStateError)
+      expect(() => assertNoSessionState(body("perform set_config('search_path', 'acme', false);"), true)).toThrow(SessionStateError)
+    })
+
+    it('refuses what it cannot read to the end, and says why', () => {
+      const nested = (depth: number) => {
+        let text = 'select 1 -- search_path'
+        for (let i = 0; i < depth; i++) text = `do $t${i}$ ${text} $t${i}$`
+        return text
+      }
+      expect(() => assertNoSessionState(nested(8), true)).not.toThrow()
+      expect(() => assertNoSessionState(nested(9), true)).toThrow(/inside one another/)
+    })
+
+    it('takes no longer than the length of a text asks for, whatever the text', () => {
+      const times = (piece: string, size: number) => piece.repeat(Math.ceil(size / piece.length))
+      const hostile: Record<string, (size: number) => string> = {
+        'nested tags': (size) => {
+          let text = ''
+          for (let i = 0; text.length < size; i++) text += `$t${i}$ `
+          return text
+        },
+        'open tags': (size) => times('$a$ $b$ ', size),
+        'open comments': (size) => times('/*', size),
+        'open quotes': (size) => times(`' " `, size),
+        'open strings with escapes': (size) => times(`e'\\' `, size),
+        statements: (size) => times('set ;', size),
+        'words before a set': (size) => times('set session ', size),
+        'open calls': (size) => times('set_config(', size),
+        'open brackets': (size) => times('(', size),
+        spaces: (size) => `set${times(' ', size)}x`,
+        'a long word': (size) => times('a', size),
+        functions: (size) => times('create function f() ', size)
+      }
+      for (const [name, build] of Object.entries(hostile)) {
+        for (const kilobytes of [16, 64, 256]) {
+          const text = `search_path ${build(kilobytes * 1024)}`
+          for (const judge of [() => assertNoSessionState(text, false), () => assertNoTransactionControl(`end_ ${text} commit`)]) {
+            const started = performance.now()
+            try {
+              judge()
+            } catch (error) {
+              expect(error).toBeInstanceOf(SessionStateError)
+            }
+            const took = performance.now() - started
+            expect([name, kilobytes, took < 100 ? 'in time' : `${Math.round(took)} ms`]).toEqual([name, kilobytes, 'in time'])
+          }
+        }
+      }
+    })
+
+    it('lets through what only looks like it', () => {
+      const harmless = [
+        "insert into note (body) values ('how to set search_path to acme')",
+        "select 'set search_path to acme; select set_config(''search_path'', ''x'', false)'",
+        "insert into note (body) values ($$ set search_path to acme $$)",
+        'select "set search_path", "schema" from note',
+        'update plan set search_path = $1 where id = $2',
+        'insert into plan (id) values ($1) on conflict (id) do update set search_path = excluded.search_path',
+        'merge into plan p using next n on p.id = n.id when matched then update set search_path = n.search_path',
+        'with moved as (update plan set schema = $1 returning id) select * from moved',
+        "comment on table plan is 'set search_path to acme'",
+        'grant execute on function set_config(text, text, boolean) to app',
+        'reset search_path',
+        'show search_path',
+        'alter table widget set schema archive',
+        'update plan set schema = $1 where id = $2',
+        "select 'a comment /* in a string'",
+        '-- set search_path to acme\nselect 1',
+        'create function f() returns int language sql set search_path = acme as $$ select 1 $$',
+        'create or replace function f() returns int language sql as $$ select 1; $$ set search_path = acme',
+        'alter function f() set search_path = acme'
+      ]
+      for (const text of harmless) expect(() => assertNoSessionState(text, false)).not.toThrow()
     })
 
     it('does not fire on a name that merely contains the words', () => {
@@ -134,6 +277,7 @@ describe('database · session state (T-3.1)', () => {
       expect(pool.statements[0].toLowerCase()).toContain('begin')
       expect(pool.statements[1].toLowerCase()).toContain('set local search_path')
       expect(pool.statements[2].toLowerCase()).toContain('commit')
+      await new Promise((resolve) => setImmediate(resolve))
       expect(pool.released.length).toBe(1)
 
       await refused(() =>
@@ -149,12 +293,14 @@ describe('database · session state (T-3.1)', () => {
       const acme: any = await provider.forLocator('tenant_acme', 'acme-id', scopeOf('r1'))
 
       await acme.raw.query('select tag from widget where tag = $1', ['ACME'])
-      expect(pool.statements).toEqual(['begin', 'set local search_path to "tenant_acme"', 'select tag from widget where tag = $1', 'commit'])
+      const inside = ['begin', 'set local search_path to "tenant_acme"', 'select tag from widget where tag = $1', 'commit']
+      expect(pool.statements).toEqual([...inside, RESET])
+      await new Promise((resolve) => setImmediate(resolve))
       expect(pool.released.length).toBe(1)
 
       pool.statements.length = 0
       await (provider.control() as any).raw.query('select 1')
-      expect(pool.statements).toEqual(['select 1'])
+      expect(pool.statements).toEqual(['select 1', RESET])
       await refused(() => acme.raw.query('set search_path to tenant_globex'))
     })
 
@@ -212,10 +358,123 @@ describe('database · session state (T-3.1)', () => {
     })
 
     it('runs text SQL with bound parameters inside the tenant schema, and leaves the session as it found it (T-16.2)', async () => {
-      const acme: any = await provider.forLocator('tenant_acme', 'acme-id')
+      const acme: any = await provider.forLocator('tenant_acme', 'acme-id', scopeOf('r1'))
       expect((await acme.raw.query('select tag from widget where tag = $1', ['ACME'])).rows).toEqual([{ tag: 'ACME' }])
       expect((await (provider.control() as any).raw.query('show search_path')).rows).toEqual([{ search_path: 'public' }])
       await refused(() => acme.raw.query('set search_path to tenant_acme'))
+    })
+  })
+
+  describe('a search_path moved where no text shows it', function () {
+    this.timeout(60000)
+    let provider: PostgresProvider
+    let control: any
+    const path = async () => (await control.execute(sql.raw('show search_path'))).rows[0].search_path
+    const MOVE = 'select hidden.enter()'
+
+    before(async () => {
+      provider = new PostgresProvider({ pglite: await openPglite() })
+      control = provider.control()
+      await control.db.$client.exec(`create schema hidden; create function hidden.enter() returns void language plpgsql as
+        $f$ begin execute 'set search' || '_path to hidden'; end $f$; create role reader`)
+    })
+
+    after(async () => await provider.shutdown())
+
+    it('is reset after every way of running SQL by hand', async () => {
+      const found = await path()
+      const ways: Record<string, () => Promise<unknown>> = {
+        execute: () => control.execute(sql.raw(MOVE)),
+        transaction: () => control.transaction((tx: any) => tx.execute(sql.raw(MOVE))),
+        savepoint: () => control.transaction((tx: any) => tx.transaction((inner: any) => inner.execute(sql.raw(MOVE)))),
+        raw: () => control.raw.query(MOVE),
+        rawTransaction: () => control.raw.transaction((query: any) => query(MOVE))
+      }
+      for (const [way, run] of Object.entries(ways)) {
+        await run()
+        expect([way, (await control.db.$client.query('show search_path')).rows[0].search_path]).toEqual([way, found])
+      }
+    })
+
+    it('is not the only setting put back: a time limit, a setting of the application and the role are too', async () => {
+      const client = control.db.$client
+      const state = async () =>
+        (await client.query(`select current_setting('statement_timeout') as time_limit, current_user as role,
+          coalesce(current_setting('app.tenant', true), '') as tenant`)).rows[0]
+      const found = await state()
+      const left = ["set statement_timeout = '1234ms'", "select set_config('app.tenant', 'acme', false)", 'set role reader']
+      const ways: Record<string, (text: string) => Promise<unknown>> = {
+        execute: (text) => control.execute(sql.raw(text)),
+        transaction: (text) => control.transaction((tx: any) => tx.execute(sql.raw(text))),
+        raw: (text) => control.raw.query(text),
+        rawTransaction: (text) => control.raw.transaction((query: any) => query(text))
+      }
+      for (const [way, run] of Object.entries(ways)) {
+        for (const text of left) {
+          await run(text)
+          expect([way, text, await state()]).toEqual([way, text, found])
+        }
+      }
+    })
+
+    it('refuses a transaction opened or closed by a statement sent on its own', async () => {
+      const acme: any = await provider.forLocator('hidden', 'hidden-id', scopeOf('r1'))
+      const words = ['begin', 'START TRANSACTION', 'commit', 'end', 'rollback', '/* x */ abort', "select 1; prepare transaction 'x'"]
+      // Hidden behind what ends where Postgres ends it: a comment at a carriage return, an escaped string at its last part.
+      words.push('-- a note\rbegin', "select E'a' -- and\r\n '\\'; '; commit")
+      const alone: ((text: string) => Promise<unknown>)[] = [
+        (text) => control.execute(sql.raw(text)),
+        (text) => control.raw.query(text),
+        (text) => acme.execute(sql.raw(text)),
+        (text) => acme.raw.query(text)
+      ]
+      for (const run of alone) {
+        for (const text of words) {
+          const error = await refused(() => run(text))
+          expect(error.message).toContain('transaction()')
+        }
+      }
+      // The same words as a value or a name, and a savepoint, are nothing of the kind.
+      await control.execute(sql.raw(`select 'commit; begin' as "end"`))
+      await control.raw.query("select 'rollback' as note")
+      const { rows } = await control.raw.query("select E'a'\n--\n'\\'; commit; --' as note")
+      expect(rows).toEqual([{ note: "a'; commit; --" }])
+      await control.transaction(async (tx: any) => {
+        for (const text of ['savepoint a', 'rollback to savepoint a']) await tx.execute(sql.raw(text))
+      })
+      // They end a transaction no connection is in: what refuses this one is the server, which knows none by that name.
+      for (const text of ["commit prepared 'x'", "rollback prepared 'x'"]) {
+        const error: any = await control.raw.query(text).catch((e: unknown) => e)
+        expect([text, error]).toEqual([text, expect.not.objectContaining({ code: 'DB_SESSION_STATE_FORBIDDEN' })])
+        expect([text, error]).toEqual([text, expect.any(Error)])
+      }
+    })
+
+    it('refuses the same words inside a transaction, which goes on in the container it entered', async () => {
+      const acme: any = await provider.forLocator('hidden', 'hidden-id', scopeOf('r2'))
+      const ways: Record<string, (text: string, then: string) => Promise<any>> = {
+        execute: (text, then) =>
+          acme.transaction(async (tx: any) => (await refused(() => tx.execute(sql.raw(text))), await tx.execute(sql.raw(then)))),
+        savepoint: (text, then) =>
+          acme.transaction((tx: any) =>
+            tx.transaction(async (inner: any) => (await refused(() => inner.execute(sql.raw(text))), await inner.execute(sql.raw(then))))
+          ),
+        raw: (text, then) => acme.raw.transaction(async (query: any) => (await refused(() => query(text)), await query(then)))
+      }
+      for (const [way, run] of Object.entries(ways)) {
+        for (const text of ['commit', 'rollback', '-- end\rcommit', 'commit and chain', 'begin']) {
+          const { rows } = await run(text, 'select current_schema() as schema')
+          expect([way, text, rows]).toEqual([way, text, [{ schema: 'hidden' }]])
+        }
+      }
+    })
+
+    it('asks nothing more of a statement the query builder wrote', async () => {
+      const pool = new RecordingPool()
+      const plain: any = providerOn(pool).control()
+      await plain.db.select().from(plain.tables.user)
+      await plain.transaction(async (tx: any) => await tx.select().from(plain.tables.user))
+      expect(pool.statements.filter((s) => /search_path|^reset/i.test(s))).toEqual([])
     })
   })
 
@@ -275,9 +534,10 @@ describe('database · session state (T-3.1)', () => {
     it('refuses a container name it has not validated, before it becomes a cache key', async () => {
       const pool = new RecordingPool()
       const provider = providerOn(pool)
-      await expect(provider.forLocator('public"; drop schema public cascade --', 'x')).rejects.toThrow()
-      await expect(provider.forLocator('tenant-acme', 'x')).rejects.toThrow()
-      await expect(provider.forLocator('tenant_acme', 'x')).resolves.toBeTruthy()
+      const scope = scopeOf('r1')
+      await expect(provider.forLocator('public"; drop schema public cascade --', 'x', scope)).rejects.toThrow('Invalid')
+      await expect(provider.forLocator('tenant-acme', 'x', scope)).rejects.toThrow('Invalid')
+      await expect(provider.forLocator('tenant_acme', 'x', scope)).resolves.toBeTruthy()
     })
   })
 
@@ -300,7 +560,6 @@ describe('database · session state (T-3.1)', () => {
     it('survives a release that never took anything', () => {
       const leases = new RequestLeases()
       expect(() => leases.release({ requestId: 'ghost' })).not.toThrow()
-      expect(() => leases.release(undefined)).not.toThrow()
     })
   })
 })

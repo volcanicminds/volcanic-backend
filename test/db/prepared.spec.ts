@@ -16,6 +16,7 @@ import { migrationSets } from '../../db.js'
 import { executeFind, executeCount } from '../../lib/database/query/index.js'
 import { table } from '../../lib/database/managers/runtime.js'
 import { preparedCount } from '../../lib/database/prepared.js'
+import { handleOn } from './fixtures/handleOn.js'
 
 process.env.MFA_DB_SECRET = process.env.MFA_DB_SECRET || 'unit-test-secret-please-change-32xyz'
 
@@ -25,7 +26,7 @@ const users = createUserManager()
 
 async function twoContainers(provider: PostgresProvider) {
   const runner = createMigrationRunner(
-    async (container) => ({ handle: (await provider.forLocator(container.locator, container.tenantId!)) as never, locator: container.locator }),
+    async (container) => ({ handle: (await handleOn(provider, container.locator, container.tenantId!)) as never, locator: container.locator }),
     migrationSets()
   )
   const handles: any[] = []
@@ -33,7 +34,7 @@ async function twoContainers(provider: PostgresProvider) {
     await provider.dropSchema(locator)
     await provider.createSchema(locator)
     await runner.apply({ locator, tenantId: `id-${locator}` })
-    handles.push(await provider.forLocator(locator, `id-${locator}`))
+    handles.push(await handleOn(provider, locator, `id-${locator}`))
   }
   return handles
 }

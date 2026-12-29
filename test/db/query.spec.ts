@@ -91,6 +91,19 @@ describe('database/query (T-2.4)', () => {
       const wideOpen = { 'email:contains[a]': 'acme', 'id:eq[b]': '1', _logic: 'a OR b' }
       expect((await find(wideOpen, only)).records.map((r: any) => r.id)).toEqual(['2'])
     })
+
+    it('takes a restriction written as `sql` whole, an `or` in it included', async () => {
+      const mineOrDeleted = { extraWhere: sql`${pg.user.id} = '1' or ${pg.user.id} = '2' or ${pg.user.id} = '4'` }
+      const ids = async (params: any, o: any = {}) => (await find({ _sort: 'id', ...params }, { ...mineOrDeleted, ...o })).records.map((r: any) => r.id)
+      // The deleted row stays out, and so does the one the filter does not ask for.
+      expect(await ids({})).toEqual(['1', '2'])
+      expect(await ids({ 'username:eq': 'anna' })).toEqual(['1'])
+      expect(await ids({ 'username:eq': 'carla' })).toEqual([])
+      expect(await ids({ _withDeleted: 'true' }, { allowWithDeleted: true })).toEqual(['1', '2', '4'])
+      expect(await executeCount(handle, pg.user, { 'username:eq': 'anna' }, { ...options, ...mineOrDeleted })).toBe(1)
+      const commented = { extraWhere: sql`${pg.user.id} = '2' -- the only one` }
+      expect((await find({}, commented)).records.map((r: any) => r.id)).toEqual(['2'])
+    })
   })
 
   describe('reserved parameters', () => {

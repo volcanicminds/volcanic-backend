@@ -14,6 +14,7 @@ import type {
   SessionScope,
   SubjectWindow
 } from '../../../types/global.js'
+import { executeOwn } from '../adapters/postgres/lend.js'
 import { encrypt, decrypt } from '../crypto.js'
 import { flowsOfSubject, RETIRED, retirement } from './flowAttempts.js'
 import { runtime, table, column, type UntypedDb, type RuntimeHandle, type TransactionalHandle } from './runtime.js'
@@ -211,7 +212,7 @@ export function createAuthFlowManager(options: { sendWindowSeconds?: number } = 
    */
   const alone = async <T>(handle: RuntimeHandle, scope: SessionScope, subject: string, work: (db: UntypedDb) => Promise<T>): Promise<T> =>
     await (handle as TransactionalHandle).transaction(async (tx) => {
-      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`auth_flow:${scope}:${subject}`}, 0))`)
+      await executeOwn(tx, sql`select pg_advisory_xact_lock(hashtextextended(${`auth_flow:${scope}:${subject}`}, 0))`)
       return await work(tx)
     })
 

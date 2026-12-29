@@ -1,11 +1,11 @@
 import pg from 'pg'
-import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres'
+import type { NodePgDatabase } from 'drizzle-orm/node-postgres'
 import type { PgliteDatabase } from 'drizzle-orm/pglite'
 import type { PGlite } from '@electric-sql/pglite'
 import { sql, type SQLWrapper } from 'drizzle-orm'
 import type { ControlHandle, TenantHandle, GeneralConfig, Tenant, DataRequestScope } from '../../../../types/global.js'
 import { appTables, registryTables, type AppTables, type RegistryTables } from '../../schema/pg.js'
-import { RequestLeases } from '../../leases.js'
+import { ContainersBusyError, RequestLeases } from '../../leases.js'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import {
@@ -20,14 +20,17 @@ import {
   RestoreIntegrityError,
   SCRATCH_PREFIX
 } from '../../containers/export.js'
-import { databaseOf, databaseUrl } from '../../containers/connection.js'
+import { connectionUrl, databaseOf, databaseUrl, parseConnection } from '../../containers/connection.js'
 import { functionsNaming } from '../../containers/functions.js'
 import { locatorRefusal } from '../../containers/names.js'
 import { countRows, countsDiffer, scrubCredentials } from '../../containers/scrub.js'
 import type { PackagedDump } from '../../ports.js'
-import { guardPglite, guardPool } from './guard.js'
+import { DatabaseUnavailableError } from './connectionLoss.js'
+import { assertNoTransactionControl, guardPglite, guardPool } from './guard.js'
+import { assertNotControl, drizzleOnPglite, drizzleOnPool, executeOwn, lend, RESET_SETTINGS } from './lend.js'
 import { firstBy } from '../../prepared.js'
-import { envInt } from '../../env.js'
+import { envInt, wholeNumber } from '../../env.js'
+import { sqlStateOf } from '../../sqlState.js'
 
 //
 // Postgres adapter.
@@ -101,8 +104,21 @@ export interface PostgresProviderOptions {
   schema?: string
   poolMax?: number
   idleTimeoutMs?: number
-  /** LRU bound on live containers. Only meaningful for the `container` strategy. */
+  /** How long a query waits for a connection, from a server that does not answer or a pool all lent out. */
+  connectionTimeoutMs?: number
+  /** What the server allows one statement, on every pool. 0 leaves the server's own limit. */
+  statementTimeoutMs?: number
+  /** What the server allows a transaction that has nothing to run. 0 leaves the server's own limit. */
+  idleInTransactionTimeoutMs?: number
+  /** Both limits above for the work of `maintain`, an export and a restore. */
+  maintenanceTimeoutMs?: number
+  /**
+   * How many containers may be open at once, one no request holds giving its place to the next. Under
+   * `container` it bounds the pools; under `schema` a container is table objects, and it bounds a cache.
+   */
   maxOpenContainers?: number
+  /** How long a request waits for a container to be given back when all of them are in use. */
+  containerWaitMs?: number
   /** `schema` (containers are schemas of one database) or `container` (one database each). */
   strategy?: 'schema' | 'container'
   /** Pool size of ONE container's database, under the `container` strategy. */
@@ -124,15 +140,40 @@ export interface PostgresProviderOptions {
 
 const DEFAULT_SCHEMA = 'public'
 
+/** A day: the longest limit the environment may ask for, far below what the server can hold. */
+const MAX_TIMEOUT_MS = 86_400_000
+
+/** The declared string, or the one the `DB_*` variables make. Each of them is taken as it is written, never decoded. */
 function connectionStringFrom(options: PostgresProviderOptions): string {
   if (options.url) return options.url
-  const host = process.env.DB_HOST || '127.0.0.1'
-  const port = process.env.DB_PORT || '5432'
-  const user = process.env.DB_USERNAME || 'vminds'
-  const password = process.env.DB_PASSWORD || 'vminds'
-  const database = process.env.DB_NAME || 'vminds'
-  return `postgres://${user}:${password}@${host}:${port}/${database}`
+  return connectionUrl({
+    host: process.env.DB_HOST || '127.0.0.1',
+    port: process.env.DB_PORT || '5432',
+    user: process.env.DB_USERNAME || 'vminds',
+    password: process.env.DB_PASSWORD || 'vminds',
+    database: process.env.DB_NAME || 'vminds',
+    parameters: {}
+  })
 }
+
+/** The database of one tenant while it is open: its pool, and when it was last taken or given back. */
+interface OpenContainer {
+  pool: pg.Pool
+  db: NodePgDatabase
+  tables: AppTables
+  usedAt: number
+}
+
+/** A request waiting for its container to be opened. */
+interface Waiter {
+  serve(entry: OpenContainer): void
+  refuse(error: Error): void
+}
+
+/** How long a pool that is ending keeps its place among the open ones. */
+const LEAVING_MS = 1000
+
+const closedLayer = () => new Error('The data layer is closed: no container can be opened')
 
 export class PostgresProvider {
   /** Absent on PGlite, which has one session and no pool. */
@@ -156,6 +197,13 @@ export class PostgresProvider {
   readonly strategy: 'schema' | 'container'
   private readonly containerPoolMax: number
   private readonly containerIdleMs: number
+  private readonly containerWaitMs: number
+  private readonly connectionTimeoutMs: number
+  private readonly statementTimeoutMs: number
+  private readonly idleInTransactionTimeoutMs: number
+  private readonly maintenanceTimeoutMs: number
+  /** False when the pool was handed in: there is no server to open a second one on. */
+  private readonly ownsPool: boolean
 
   //
   // Live container databases, most recently used last.
@@ -166,20 +214,43 @@ export class PostgresProvider {
   // measured constraint is the connection and not the ORM: at `max_connections = 100`, 150
   // containers each holding one fail with "too many clients".
   //
-  // So they are opened on demand, bounded by an LRU well below what the server allows, and
-  // closed when idle. Twenty live containers serving three hundred tenants is the shape; one
-  // pool per tenant is the shape that stops working on the day the sales team succeeds.
+  // So they are opened on demand, bounded well below what the server allows, and closed when
+  // idle. Twenty live containers serving three hundred tenants is the shape; one pool per tenant
+  // is the shape that stops working on the day the sales team succeeds.
   //
-  private readonly openContainers = new Map<string, { pool: pg.Pool; db: NodePgDatabase; tables: AppTables; usedAt: number }>()
+  // The bound holds whatever the load: a pool is opened only when there is a place for it, and a
+  // place is made by closing the oldest container nobody holds. When every one is held the next
+  // request waits its turn, and is refused when its time is over.
+  //
+  private readonly openContainers = new Map<string, OpenContainer>()
+  /** Pools on their way out, for the shutdown to wait for. */
+  private readonly closing = new Set<Promise<void>>()
+  /** How many of them still count against the bound. */
+  private leaving = 0
+  /** Who waits for a container that is not open, by container, first come first served. */
+  private readonly waitingForRoom = new Map<string, Set<Waiter>>()
+  private warnedBusyAt = 0
+  /** The leases behind the handles of `openContainer`, given back by `closeContainer`. */
+  private readonly handedOut = new WeakMap<object, DataRequestScope>()
   private sweeper: ReturnType<typeof setInterval> | null = null
   private closed: Promise<void> | null = null
 
   constructor(options: PostgresProviderOptions = {}) {
-    this.controlSchema = options.schema || DEFAULT_SCHEMA
-    this.maxOpenContainers = options.maxOpenContainers ?? 20
+    // It is written into the options of every connection, where a space would start another one.
+    this.controlSchema = assertLocator(options.schema || DEFAULT_SCHEMA)
+    // Each has a reason to be a number of things: with none open no tenant can be served, a pool of
+    // none never gives a connection, and `NaN` is under every bound and over it.
+    this.maxOpenContainers = wholeNumber('tenants.containers.maxOpen', options.maxOpenContainers ?? 20, 1)
     this.strategy = options.strategy || 'schema'
-    this.containerPoolMax = options.containerPoolMax ?? 2
+    this.containerPoolMax = wholeNumber('tenants.containers.poolMax', options.containerPoolMax ?? 2, 1)
     this.containerIdleMs = options.containerIdleMs ?? 300000
+    this.containerWaitMs = wholeNumber('tenants.containers.waitTimeoutMs', options.containerWaitMs ?? 5000, 0)
+    const poolMax = wholeNumber('control.pool.max', options.poolMax ?? 10, 1)
+    this.connectionTimeoutMs = options.connectionTimeoutMs ?? 5000
+    this.statementTimeoutMs = options.statementTimeoutMs ?? 60000
+    this.idleInTransactionTimeoutMs = options.idleInTransactionTimeoutMs ?? 60000
+    this.maintenanceTimeoutMs = options.maintenanceTimeoutMs ?? 1800000
+    this.ownsPool = !options.pglite && !options.pool
 
     if (options.pglite) {
       refuseContainersOnPglite(this.strategy)
@@ -188,7 +259,7 @@ export class PostgresProvider {
       this.pool = null
       // The pool's refusal below, on the one session PGlite has.
       this.pglite = guardPglite(options.pglite.$client)
-      this.db = options.pglite
+      this.db = drizzleOnPglite(options.pglite)
     } else {
       this.engine = 'postgres'
       this.url = connectionStringFrom(options)
@@ -199,13 +270,10 @@ export class PostgresProvider {
         options.pool ??
         reportIdleErrors(
           new pg.Pool({
-            connectionString: this.url,
-            max: options.poolMax ?? 10,
+            ...this.connectionConfig(this.url),
+            max: poolMax,
             idleTimeoutMillis: options.idleTimeoutMs ?? 30000,
-            // Pinned once, at connect time, identical on every connection: configuration, not
-            // session state. It matters only for the control plane in `public`, which Drizzle
-            // cannot qualify (docs/SCHEMA_V5.md §1).
-            options: `-c search_path=${this.controlSchema}`
+            options: this.pinnedToControl()
           }),
           'the control plane'
         )
@@ -214,14 +282,37 @@ export class PostgresProvider {
       // The check sits on the driver rather than on this class so it also covers raw SQL
       // written by a consumer through `handle.execute`.
       this.pool = guardPool(pool)
-      this.db = drizzle(this.pool)
+      this.db = drizzleOnPool(this.pool)
     }
 
     this.registry = registryTables(this.controlSchema)
     this.controlHandle = this.buildHandle('control', appTables(this.controlSchema), undefined, this.controlSchema)
   }
 
-  /** `on` is a database other than the control one: the copy an export works on. */
+  /**
+   * How every connection of this provider is made, whichever database it reaches. The string is read
+   * here first: the error of the driver would carry it, and with it the password, into the logs.
+   */
+  private connectionConfig(connectionString: string, statementMs = this.statementTimeoutMs, idleMs = this.idleInTransactionTimeoutMs) {
+    parseConnection(connectionString)
+    return {
+      connectionString,
+      connectionTimeoutMillis: this.connectionTimeoutMs,
+      statement_timeout: statementMs,
+      idle_in_transaction_session_timeout: idleMs
+    }
+  }
+
+  /**
+   * Pinned once, at connect time, identical on every connection of the control database:
+   * configuration, not session state. It matters only for the control plane in `public`, which
+   * Drizzle cannot qualify (docs/SCHEMA_V5.md §1).
+   */
+  private pinnedToControl(): string {
+    return `-c search_path=${this.controlSchema}`
+  }
+
+  /** `on` is a pool other than the control one: the copy an export works on, or the pool of `maintain`. */
   private buildHandle(
     kind: 'control' | 'tenant',
     tables: AppTables,
@@ -247,16 +338,18 @@ export class PostgresProvider {
     // unaffected, because they already name their schema.
     //
     const enter = async (tx: { execute(query: SQLWrapper): Promise<unknown> }) => {
-      if (locator) await tx.execute(sql.raw(`set local search_path to ${escapeIdentifier(locator)}`))
+      if (locator) await executeOwn(tx, sql.raw(enterSchema(locator)))
     }
 
     const execute: PostgresHandle['execute'] =
       kind === 'tenant' && locator
-        ? (query) =>
-            db.transaction(async (tx) => {
+        ? async (query) => {
+            assertNotControl(query)
+            return (await db.transaction(async (tx) => {
               await enter(tx)
-              return (await tx.execute(query as never)) as never
-            }) as never
+              return await tx.execute(query as never)
+            })) as never
+          }
         : (query) => db.execute(query as never) as never
 
     const transaction: PostgresHandle['transaction'] =
@@ -289,13 +382,14 @@ export class PostgresProvider {
    * Refuses to start when the configured pools cannot fit in the server.
    *
    * The arithmetic is the measured constraint: what runs out first is connections, not memory
-   * and not ORM objects. `maxOpen` live containers times the pool of each, plus the control
-   * pool, has to fit under `max_connections` with room for everything else that talks to this
-   * server. Discovering that at the two-hundredth tenant means
+   * and not ORM objects. `maxOpen` live containers, which is as many as are ever open, times the
+   * pool of each, plus the control pool, has to fit under `max_connections` with room for
+   * everything else that talks to this server. Discovering that at the two-hundredth tenant means
    * discovering it in production, so it is checked once, at boot, and it is fatal.
    *
    * The reserve is not a safety blanket: `max_connections` includes superuser slots,
-   * replication, the monitoring agent and the operator's own psql. A framework that plans to
+   * replication, the monitoring agent, the operator's own psql and the connections this provider
+   * opens for a lock, an export or `maintain`. A framework that plans to
    * use all of it plans to be the reason nobody can log in to fix it.
    */
   async assertConnectionBudget(onFatal?: (message: string) => void): Promise<void> {
@@ -345,10 +439,10 @@ export class PostgresProvider {
    * A tenant's container. The registry row says where it is, and the caller has just read it:
    * reading it again here would be a second registry query on every request. The tables
    * are built once per locator and cached, because they are objects and cost nothing to keep;
-   * the LRU bound exists for the `container` strategy, where a live container also means a
+   * the bound exists for the `container` strategy, where a live container also means a
    * live pool.
    */
-  async tenant(row: Tenant, scope?: DataRequestScope): Promise<TenantHandle> {
+  async tenant(row: Tenant, scope: DataRequestScope): Promise<TenantHandle> {
     if (row.status !== 'active') throw new Error(`Tenant '${row.slug}' is ${row.status}`)
     return (await this.forLocator(row.locator, row.id, scope)) as unknown as TenantHandle
   }
@@ -359,8 +453,10 @@ export class PostgresProvider {
    * Async because under the `container` strategy it may have to open a pool, and one entry
    * point that sometimes opens a connection is better than two that differ by strategy: the
    * caller asks for a container, and where that container lives is the adapter's business.
+   *
+   * `scope` holds the container until `releaseRequestScope(scope)`. `withContainer` does both.
    */
-  async forLocator(locator: string, tenantId: string, scope?: DataRequestScope): Promise<PostgresHandle> {
+  async forLocator(locator: string, tenantId: string, scope: DataRequestScope): Promise<PostgresHandle> {
     // Validated BEFORE it is used as a cache key or a database name: it reaches `pgSchema()`,
     // which prints it into every statement built from these tables, and `CREATE DATABASE`,
     // which cannot parameterise it. A locator that has not been through here has no business
@@ -384,6 +480,63 @@ export class PostgresProvider {
     return this.buildHandle('tenant', tables, tenantId, locator)
   }
 
+  /** Runs `fn` on a container, held from its first query to its last: for work no request scope covers. */
+  async withContainer<T>(locator: string, tenantId: string, fn: (handle: TenantHandle) => Promise<T>): Promise<T> {
+    return await this.holding(locator, 'container', async (scope) => {
+      return await fn((await this.forLocator(locator, tenantId, scope)) as unknown as TenantHandle)
+    })
+  }
+
+  /** Runs `fn` under a lease of its own on the container, whether or not `fn` opens it. */
+  private async holding<T>(locator: string, label: string, fn: (scope: DataRequestScope) => Promise<T>): Promise<T> {
+    const scope: DataRequestScope = { requestId: `${label}:${locator}:${crypto.randomUUID()}` }
+    this.leases.take(scope, assertLocator(locator))
+    try {
+      return await fn(scope)
+    } finally {
+      await this.releaseRequestScope(scope)
+    }
+  }
+
+  /**
+   * Runs `fn` on connections of its own, whose statements may take as long as a purge or a count of
+   * every row does: on the container of `tenant`, held meanwhile, or on the control plane when it is
+   * null. The limits of a request stay on the pools the requests use. PGlite has no server and no
+   * limits, and there the handle is the ordinary one.
+   */
+  async maintain<T>(tenant: Pick<Tenant, 'id' | 'locator'> | null, fn: (handle: ControlHandle | TenantHandle) => Promise<T>): Promise<T> {
+    if (!tenant) return await this.onMaintenancePool(null, this.controlHandle, fn)
+    const { id, locator } = tenant
+    return await this.holding(locator, 'maintenance', async (scope) =>
+      this.ownsPool ? await this.onMaintenancePool({ id, locator }, null, fn) : await fn((await this.forLocator(locator, id, scope)) as never)
+    )
+  }
+
+  private async onMaintenancePool<T>(
+    tenant: Pick<Tenant, 'id' | 'locator'> | null,
+    ordinary: PostgresHandle | null,
+    fn: (handle: ControlHandle | TenantHandle) => Promise<T>
+  ): Promise<T> {
+    if (!this.ownsPool) return await fn(ordinary as never)
+    const server = this.serverUrl('Maintenance')
+    const apart = tenant && this.strategy === 'container'
+    const pool = this.openMaintenancePool(
+      apart ? databaseUrl(server, tenant.locator) : server,
+      `the maintenance of ${tenant?.locator ?? 'the control plane'}`,
+      apart ? undefined : this.pinnedToControl()
+    )
+    try {
+      const db = drizzleOnPool(pool)
+      if (apart) return await fn(this.buildContainerHandle({ pool, db, tables: appTables('public') }, tenant.id) as never)
+      const handle = tenant
+        ? this.buildHandle('tenant', appTables(tenant.locator), tenant.id, tenant.locator, { pool, db })
+        : this.buildHandle('control', appTables(this.controlSchema), undefined, this.controlSchema, { pool, db })
+      return await fn(handle as never)
+    } finally {
+      await pool.end().catch(() => undefined)
+    }
+  }
+
   /**
    * One database per tenant: its own pool, opened on demand and closed when idle.
    *
@@ -394,26 +547,93 @@ export class PostgresProvider {
    * is already inside the right database.
    */
   private async openContainer_(locator: string, tenantId: string): Promise<PostgresHandle> {
+    if (this.closed) throw closedLayer()
     const live = this.openContainers.get(locator)
-    if (live) {
-      live.usedAt = Date.now()
-      this.openContainers.delete(locator)
-      this.openContainers.set(locator, live)
-      return this.buildContainerHandle(live, tenantId)
+    if (live) this.touch(locator, live)
+    return this.buildContainerHandle(live ?? (await this.placeFor(locator)), tenantId)
+  }
+
+  /** The container `locator`, opened as soon as there is a place for it and nobody came before. */
+  private async placeFor(locator: string): Promise<OpenContainer> {
+    return await new Promise<OpenContainer>((resolve, reject) => {
+      const waiters = this.waitingForRoom.get(locator) ?? new Set<Waiter>()
+      this.waitingForRoom.set(locator, waiters)
+      const timer = setTimeout(() => {
+        // A place is on its way for each container that is closing: the first in the queue are to have it.
+        if ([...this.waitingForRoom.keys()].indexOf(locator) < this.leaving) return
+        waiters.delete(waiter)
+        if (!waiters.size) this.waitingForRoom.delete(locator)
+        this.warnBusy()
+        reject(new ContainersBusyError(this.maxOpenContainers, this.containerWaitMs))
+      }, this.containerWaitMs)
+      const waiter: Waiter = {
+        serve: (entry) => (clearTimeout(timer), resolve(entry)),
+        refuse: (error) => (clearTimeout(timer), reject(error))
+      }
+      waiters.add(waiter)
+      this.serveWaiting()
+    })
+  }
+
+  /**
+   * Gives the free places to the queue, from its head, then closes the oldest containers nobody
+   * holds until one is leaving for each that still waits. A container in use is never closed: that
+   * would cost the request its query. One that leaves keeps its place until its pool has ended,
+   * because until then its connections are still open on the server.
+   */
+  private serveWaiting(): void {
+    for (const [locator, waiters] of this.waitingForRoom) {
+      if (this.openContainers.size + this.leaving >= this.maxOpenContainers) break
+      this.waitingForRoom.delete(locator)
+      try {
+        const entry = this.openNow(locator)
+        for (const waiter of waiters) waiter.serve(entry)
+      } catch (error) {
+        for (const waiter of waiters) waiter.refuse(error as Error)
+      }
     }
+    for (const locator of this.openContainers.keys()) {
+      if (this.leaving >= this.waitingForRoom.size) return
+      if (!this.leases.inUse(locator)) void this.closeContainer_(locator)
+    }
+  }
 
+  private openNow(locator: string): OpenContainer {
     const pool = this.openPool(databaseUrl(this.serverUrl('A database per tenant'), locator), `the container ${locator}`)
-    const entry = { pool, db: drizzle(pool), tables: appTables('public'), usedAt: Date.now() }
+    const entry = { pool, db: drizzleOnPool(pool), tables: appTables('public'), usedAt: Date.now() }
     this.openContainers.set(locator, entry)
-    await this.closeSurplusContainers()
     this.startSweeper()
+    return entry
+  }
 
-    return this.buildContainerHandle(entry, tenantId)
+  /** Once a minute: under a bound too low for its tenants this happens at every request. */
+  private warnBusy(): void {
+    const now = Date.now()
+    if (now - this.warnedBusyAt < 60_000 || !globalThis.log?.w) return
+    this.warnedBusyAt = now
+    globalThis.log.warn(
+      `Postgres: all the ${this.maxOpenContainers} tenant containers this process may keep open are in use, and a request for ` +
+        'another one is refused with TENANT_CONTAINERS_BUSY. If it goes on, raise tenants.containers.maxOpen (TENANT_CONTAINERS_MAX_OPEN).'
+    )
+  }
+
+  /** The most recently used is last, and the time of its last use is now. */
+  private touch(locator: string, entry: OpenContainer): void {
+    entry.usedAt = Date.now()
+    this.openContainers.delete(locator)
+    this.openContainers.set(locator, entry)
   }
 
   /** The connections of ONE database that is not the control one. */
   private openPool(connectionString: string, what: string): pg.Pool {
-    return guardPool(reportIdleErrors(new pg.Pool({ connectionString, max: this.containerPoolMax, idleTimeoutMillis: 10000 }), what))
+    const config = { ...this.connectionConfig(connectionString), max: this.containerPoolMax, idleTimeoutMillis: 10000 }
+    return guardPool(reportIdleErrors(new pg.Pool(config), what))
+  }
+
+  /** The same, for work whose statements take longer than a request may. */
+  private openMaintenancePool(connectionString: string, what: string, options?: string): pg.Pool {
+    const limits = this.connectionConfig(connectionString, this.maintenanceTimeoutMs, this.maintenanceTimeoutMs)
+    return guardPool(reportIdleErrors(new pg.Pool({ ...limits, max: this.containerPoolMax, idleTimeoutMillis: 10000, options }), what))
   }
 
   private buildContainerHandle(
@@ -440,30 +660,32 @@ export class PostgresProvider {
     return this.url
   }
 
-  /**
-   * Closes the containers past the bound, oldest first, never one a request is holding.
-   *
-   * Closing means giving connections back to the server, which is the resource the whole
-   * bound exists to protect. A container in use stays open even over the bound: exceeding a
-   * cache limit costs memory, closing a pool under a running query costs the request.
-   */
-  private async closeSurplusContainers(): Promise<void> {
-    for (const locator of [...this.openContainers.keys()]) {
-      if (this.openContainers.size <= this.maxOpenContainers) break
-      if (this.leases.inUse(locator)) continue
-      await this.closeContainer_(locator)
-    }
-  }
-
-  private async closeContainer_(locator: string): Promise<void> {
+  private closeContainer_(locator: string): Promise<void> {
     const entry = this.openContainers.get(locator)
-    if (!entry) return
+    if (!entry) return Promise.resolve()
     this.openContainers.delete(locator)
-    try {
-      await entry.pool.end()
-    } catch (e) {
-      if (globalThis.log?.w) globalThis.log.warn(`Postgres: could not close the container ${locator}: ${(e as Error)?.message}`)
+    this.leaving++
+    let gone = false
+    const free = () => {
+      clearTimeout(limit)
+      if (gone) return
+      gone = true
+      this.leaving--
+      this.serveWaiting()
     }
+    // A pool that does not end must not keep the place for ever.
+    const limit = setTimeout(free, LEAVING_MS)
+    const closing = entry.pool
+      .end()
+      .catch((e: Error) => {
+        if (globalThis.log?.w) globalThis.log.warn(`Postgres: could not close the container ${locator}: ${e?.message}`)
+      })
+      .finally(() => {
+        this.closing.delete(closing)
+        free()
+      })
+    this.closing.add(closing)
+    return closing
   }
 
   /** Closes what nobody has touched for a while: an idle pool is connections held for nothing. */
@@ -508,7 +730,8 @@ export class PostgresProvider {
    * On this adapter it gives back bookkeeping and nothing else, by design rather than by
    * omission: a container is a set of qualified table objects, so a request never holds a
    * connection between statements: each one is checked out and returned by the driver,
-   * unchanged. There is no session state to undo, so no ordering to get right.
+   * unchanged. There is no session state to undo, so no ordering to get right. A container nobody
+   * holds any more may give its place to a request that is waiting for one.
    *
    * `error` is accepted, and ignored here, for the day a container gets its own pool:
    * a connection handed back after the client went away must be destroyed, not reused, and
@@ -518,8 +741,14 @@ export class PostgresProvider {
    * make every release look like a second one. A second release finds no lease and changes nothing.
    */
   async releaseRequestScope(scope: DataRequestScope, _error?: Error): Promise<void> {
-    this.leases.release(scope)
-    this.evictContainers()
+    const free = this.leases.release(scope)
+    if (this.strategy !== 'container') return this.evictContainers()
+    // The idle time of a container counts from the end of its last work, however long that was.
+    for (const locator of free) {
+      const entry = this.openContainers.get(locator)
+      if (entry) this.touch(locator, entry)
+    }
+    if (free.length) this.serveWaiting()
   }
 
   /** Runs `fn` with no request of this process on the container, or answers null after `timeoutMs` (lib/database/leases.ts). */
@@ -547,9 +776,17 @@ export class PostgresProvider {
     tenant: Tenant,
     request: { target: string; schemaVersion: string | null; pack?: (handle: TenantHandle) => Promise<void> }
   ): Promise<PackagedDump> {
+    // Held while the tools read it, though they have connections of their own: a container that is
+    // being copied is in use, and a destruction waits for it.
+    return await this.holding(tenant.locator, 'export', () => this.exportHeld(assertLocator(tenant.locator), request))
+  }
+
+  private async exportHeld(
+    locator: string,
+    request: { target: string; schemaVersion: string | null; pack?: (handle: TenantHandle) => Promise<void> }
+  ): Promise<PackagedDump> {
     const server = this.serverUrl('Export (pg_dump)')
     await requireTools('pg_dump', 'psql')
-    const locator = assertLocator(tenant.locator)
     const schema = this.packageSchema()
     const inner = this.innerSchema(PACKAGE_SCHEMA)
     // Read where they run, before the copy is renamed. A database of its own has no name to follow:
@@ -603,16 +840,18 @@ export class PostgresProvider {
       const dump = fs.createReadStream(source.dump)
       if (schema) await loadFrom(server, dump, replaceSchema(schema, locator))
       else await loadFrom(databaseUrl(server, locator), dump)
-      const handle = await this.forLocator(locator, locator)
-      await scrubCredentials(handle, this.innerSchema(locator))
-      const differs = countsDiffer(source.rowCounts, await countRows(handle, this.innerSchema(locator)))
-      if (differs) throw new RestoreIntegrityError(differs)
+      return await this.maintain({ id: locator, locator }, async (opened) => {
+        const handle = opened as unknown as PostgresHandle
+        await scrubCredentials(handle, this.innerSchema(locator))
+        const differs = countsDiffer(source.rowCounts, await countRows(handle, this.innerSchema(locator)))
+        if (differs) throw new RestoreIntegrityError(differs)
 
-      const tokens = await handle.execute<{ id: string }>(sql.raw(`select id from "token" order by id`))
-      const founder = await handle.execute<{ id: string }>(
-        sql.raw(`select id from "user" where is_founder and deleted_at is null order by created_at limit 1`)
-      )
-      return { tokenIds: (tokens.rows ?? []).map((r) => r.id), founderId: founder.rows?.[0]?.id ?? null }
+        const tokens = await handle.execute<{ id: string }>(sql.raw(`select id from "token" order by id`))
+        const founder = await handle.execute<{ id: string }>(
+          sql.raw(`select id from "user" where is_founder and deleted_at is null order by created_at limit 1`)
+        )
+        return { tokenIds: (tokens.rows ?? []).map((r) => r.id), founderId: founder.rows?.[0]?.id ?? null }
+      })
     } catch (error) {
       await this.dropContainer(locator)
       throw error
@@ -646,9 +885,9 @@ export class PostgresProvider {
     const scratch = `${SCRATCH_PREFIX}${crypto.randomBytes(8).toString('hex')}`
     const url = databaseUrl(server, scratch)
     await this.db.execute(sql.raw(`create database ${escapeIdentifier(scratch)}`))
-    const pool = this.openPool(url, `the scratch database ${scratch}`)
+    const pool = this.openMaintenancePool(url, `the scratch database ${scratch}`)
     try {
-      const db = drizzle(pool)
+      const db = drizzleOnPool(pool)
       if (this.strategy === 'container') return await fn(url, this.buildContainerHandle({ pool, db, tables: appTables('public') }, scratch))
 
       const missing = await this.copyExtensions(pool)
@@ -701,8 +940,7 @@ export class PostgresProvider {
    */
   async inspectContainer(tenant: Tenant) {
     assertLocator(tenant.locator)
-    const handle = await this.forLocator(tenant.locator, tenant.id)
-    const rowCounts = await countRows(handle, this.innerSchema(tenant.locator))
+    const rowCounts = await this.maintain(tenant, (handle) => countRows(handle as unknown as PostgresHandle, this.innerSchema(tenant.locator)))
 
     const size = await this.controlHandle.execute<{ bytes: string | number }>(
       sql.raw(
@@ -721,11 +959,30 @@ export class PostgresProvider {
     }
   }
 
-  /** Opens a tenant's container by id, reading its registry row. The name the manager port uses. */
+  /**
+   * Opens a tenant's container by id, reading its registry row. The name the manager port uses. The
+   * container is held until `closeContainer(handle)`: a handle never closed keeps its place for good.
+   */
   async openContainer(tenantId: string): Promise<TenantHandle> {
     const row = await firstBy<Tenant>(this.db, this.registry.tenant, 'id', tenantId)
     if (!row) throw new Error(`Tenant '${tenantId}' is not in the registry`)
-    return await this.tenant(row)
+    const scope: DataRequestScope = { requestId: `open:${tenantId}:${crypto.randomUUID()}` }
+    try {
+      const handle = await this.tenant(row, scope)
+      this.handedOut.set(handle, scope)
+      return handle
+    } catch (error) {
+      await this.releaseRequestScope(scope)
+      throw error
+    }
+  }
+
+  /** Gives back a handle of `openContainer`. A second call, or a handle from elsewhere, changes nothing. */
+  async closeContainer(handle: TenantHandle): Promise<void> {
+    const scope = this.handedOut.get(handle)
+    if (!scope) return
+    this.handedOut.delete(handle)
+    await this.releaseRequestScope(scope)
   }
 
   /**
@@ -835,12 +1092,14 @@ export class PostgresProvider {
 
     // A lock may be held for hours by work that never uses this connection: without the keep-alive
     // a firewall that drops idle connections would take the lock away unseen.
-    const client = new pg.Client({ connectionString: this.url ?? undefined, keepAlive: true })
+    const client = new pg.Client({ ...this.connectionConfig(this.serverUrl('A lock')), keepAlive: true })
     // An `error` event nobody listens to ends the process; the lock is gone with the connection.
     client.on('error', (e) => {
       if (globalThis.log?.w) globalThis.log.warn(`Postgres: the connection holding the lock '${name}' was closed: ${e?.message}`)
     })
-    await client.connect()
+    await client.connect().catch((error: unknown) => {
+      throw new DatabaseUnavailableError(error)
+    })
     try {
       const key = advisoryKey(name)
       const taken = await client.query('select pg_try_advisory_lock($1) as ok', [key])
@@ -882,7 +1141,11 @@ export class PostgresProvider {
   private async closeAll(): Promise<void> {
     if (this.sweeper) clearInterval(this.sweeper)
     this.sweeper = null
-    for (const locator of [...this.openContainers.keys()]) await this.closeContainer_(locator)
+    // Refused first: a container that closes would otherwise make a place for one of them.
+    for (const waiters of this.waitingForRoom.values()) for (const waiter of waiters) waiter.refuse(closedLayer())
+    this.waitingForRoom.clear()
+    for (const locator of [...this.openContainers.keys()]) void this.closeContainer_(locator)
+    await Promise.all(this.closing)
     if (this.pglite) await this.pglite.close()
     else await this.pool?.end()
   }
@@ -890,15 +1153,6 @@ export class PostgresProvider {
 
 const DUPLICATE_DATABASE = '42P04'
 const DUPLICATE_SCHEMA = '42P06'
-
-/** The SQLSTATE of a failed statement: Drizzle wraps the driver's error, so it is looked for down the cause chain. */
-function sqlStateOf(error: unknown): string | undefined {
-  let link = error as { code?: unknown; cause?: unknown } | undefined
-  for (let depth = 0; link && depth < 5; depth++, link = link.cause as typeof link) {
-    if (typeof link.code === 'string') return link.code
-  }
-  return undefined
-}
 
 /**
  * Keeps the process alive when the server ends an idle connection: a restart, or
@@ -918,46 +1172,61 @@ const enterSchema = (locator: string) => `set local search_path to ${escapeIdent
 
 /**
  * `RawSql` on a `pg` pool. With a `locator` every statement runs in a transaction that entered
- * that schema; without one a single statement goes to the pool as it is.
+ * that schema; without one a single statement runs on its own.
  */
 function poolRawSql(pool: pg.Pool, locator?: string): RawSql {
-  const transaction: RawSql['transaction'] = async (run) => {
-    const client = await pool.connect()
-    try {
-      await client.query('begin')
-      if (locator) await client.query(enterSchema(locator))
-      const result = await run((text, params) => client.query(text, params) as never)
-      await client.query('commit')
-      client.release()
-      return result
-    } catch (error) {
-      // A connection that cannot even roll back is in an unknown state: it leaves the pool
-      // instead of carrying half a transaction to the next borrower.
-      const broken = await client.query('rollback').then(
-        () => undefined,
-        (rollback: Error) => rollback
-      )
-      client.release(broken)
-      throw error
-    }
-  }
-  return {
-    query: locator ? (text, params) => transaction((query) => query(text, params)) : (text, params) => pool.query(text, params) as never,
-    transaction
-  }
+  const transaction: RawSql['transaction'] = (run) =>
+    lend(pool, async (loan) => {
+      const { client } = loan
+      loan.handWritten = true
+      try {
+        await client.query('begin')
+        if (locator) await client.query(enterSchema(locator))
+        const result = await run(oneStatement((text, params) => client.query(text, params) as never))
+        await client.query('commit')
+        return result
+      } catch (error) {
+        // A connection that cannot even roll back is in an unknown state: it leaves the pool
+        // instead of carrying half a transaction to the next borrower.
+        await client.query('rollback').catch((rollback: Error) => {
+          loan.broken ??= rollback
+        })
+        throw error
+      }
+    })
+  const alone: RawQuery = (text, params) =>
+    lend(pool, async (loan) => {
+      loan.handWritten = true
+      return (await loan.client.query(text, params)) as never
+    })
+  return { query: oneStatement(locator ? (text, params) => transaction((query) => query(text, params)) : alone), transaction }
 }
+
+/** `send`, for a statement that opens and ends no transaction: `RawSql.transaction` does both. */
+const oneStatement =
+  (send: RawQuery): RawQuery =>
+  async (text, params) => {
+    assertNoTransactionControl(text)
+    return await send(text, params)
+  }
 
 /** `RawSql` on PGlite: the same rule, on the one session it has. */
 function pgliteRawSql(pglite: PGlite, locator?: string): RawSql {
-  const transaction: RawSql['transaction'] = (run) =>
-    pglite.transaction(async (tx) => {
-      if (locator) await tx.query(enterSchema(locator))
-      return await run((text, params) => tx.query(text, params) as never)
-    })
-  return {
-    query: locator ? (text, params) => transaction((query) => query(text, params)) : (text, params) => pglite.query(text, params) as never,
-    transaction
+  // Asked for in the same breath as the work before it: the session serves in order, so nothing
+  // else runs in between.
+  const thenReset = <T>(work: Promise<T>): Promise<T> => {
+    const reset = pglite.exec(RESET_SETTINGS).catch(() => undefined)
+    return work.finally(() => reset)
   }
+  const transaction: RawSql['transaction'] = (run) =>
+    thenReset(
+      pglite.transaction(async (tx) => {
+        if (locator) await tx.query(enterSchema(locator))
+        return await run(oneStatement((text, params) => tx.query(text, params) as never))
+      })
+    )
+  const alone: RawQuery = (text, params) => thenReset(pglite.query(text, params) as never)
+  return { query: oneStatement(locator ? (text, params) => transaction((query) => query(text, params)) : alone), transaction }
 }
 
 /**
@@ -1049,10 +1318,16 @@ export async function createPostgresProvider(options: GeneralConfig['options']):
     schema: control?.schema,
     poolMax: control?.pool?.max,
     idleTimeoutMs: control?.pool?.idleTimeoutMs,
+    connectionTimeoutMs: control?.pool?.connectionTimeoutMs ?? envInt('DB_CONNECTION_TIMEOUT_MS', 5000, { min: 100, max: 600_000 }),
+    statementTimeoutMs: control?.pool?.statementTimeoutMs ?? envInt('DB_STATEMENT_TIMEOUT_MS', 60_000, { min: 0, max: MAX_TIMEOUT_MS }),
+    idleInTransactionTimeoutMs:
+      control?.pool?.idleInTransactionTimeoutMs ?? envInt('DB_IDLE_IN_TRANSACTION_TIMEOUT_MS', 60_000, { min: 0, max: MAX_TIMEOUT_MS }),
+    maintenanceTimeoutMs: control?.pool?.maintenanceTimeoutMs ?? envInt('DB_MAINTENANCE_TIMEOUT_MS', 1_800_000, { min: 0, max: MAX_TIMEOUT_MS }),
     // The environment is the fallback, not the override: a deployment that declared the
     // number in its configuration meant that number. The variable exists for the deployments
     // that tune from outside the repository.
     maxOpenContainers: containers?.maxOpen ?? envInt('TENANT_CONTAINERS_MAX_OPEN', 20, { min: 1, max: 10_000 }),
+    containerWaitMs: containers?.waitTimeoutMs ?? envInt('TENANT_CONTAINERS_WAIT_MS', 5000, { min: 0, max: 60_000 }),
     strategy,
     containerPoolMax: containers?.poolMax,
     containerIdleMs: containers?.idleTimeoutMs

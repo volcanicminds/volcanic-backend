@@ -45,6 +45,7 @@ const drainSeconds = (): number => envInt('TENANT_DRAIN_TIMEOUT', 30, { min: 0, 
 /** What the data layer needs for this: a lock across processes, and the leases of this one. */
 export interface AloneProvider {
   withLock<T>(name: string, fn: () => Promise<T>): Promise<T | null>
+  /** No work on the container may outlive `fn`. */
   whenIdle<T>(locator: string, timeoutMs: number, fn: () => Promise<T>): Promise<T | null>
 }
 

@@ -43,8 +43,16 @@ describe('database/leases · a container with nobody on it', () => {
     leases.take(r1, 'tenant_acme')
     const late = () => leases.take(scopeOf('late'), 'tenant_acme')
 
+    let started!: () => void
+    let finish!: () => void
+    const running = new Promise<void>((resolve) => (started = resolve))
     const alone = leases.whenIdle('tenant_acme', LONG, async () => {
-      expect(late).toThrow('Tenant not found')
+      // The work itself holds the container it closed to the others.
+      const own = scopeOf('the work')
+      leases.take(own, 'tenant_acme')
+      leases.release(own)
+      started()
+      await new Promise<void>((resolve) => (finish = resolve))
     })
     // Answered as a tenant that is not in service is.
     expect(late).toThrow(expect.objectContaining({ statusCode: 404, code: 'TENANT_NOT_FOUND' }) as any)
@@ -52,6 +60,9 @@ describe('database/leases · a container with nobody on it', () => {
     leases.take(r1, 'tenant_acme')
     leases.take(scopeOf('elsewhere'), 'tenant_globex')
     leases.release(r1)
+    await running
+    expect(late).toThrow('Tenant not found')
+    finish()
     await alone
 
     late()

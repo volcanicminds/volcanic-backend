@@ -195,7 +195,7 @@ export async function openWorld(options: WorldOptions): Promise<HttpWorld> {
       })
       if (res.statusCode >= 300) throw new Error(`POST /tenants failed (${res.statusCode}): ${res.body}`)
       token = await login(server, '/auth/flow/start', { [HEADER]: TENANT.slug })
-      await seedUsers(await layer.provider.forLocator(schemas.tenant, JSON.parse(res.body).id), users)
+      await layer.provider.withContainer(schemas.tenant, JSON.parse(res.body).id, (handle: RuntimeHandle) => seedUsers(handle, users))
     }
 
     return {

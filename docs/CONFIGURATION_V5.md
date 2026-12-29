@@ -19,7 +19,14 @@ export default {
       url: process.env.DATABASE_URL,      // or the discrete DB_* variables
       schema: 'public',                   // Postgres only: explicit, never inferred
       dataDir: './data/pglite',           // 'pglite' only: absent, the database lives in memory
-      pool: { max: 10, idleTimeoutMs: 30_000 }
+      pool: {
+        max: 10,
+        idleTimeoutMs: 30_000,
+        connectionTimeoutMs: 5_000,       // these four hold for every pool, the tenants' included
+        statementTimeoutMs: 60_000,
+        idleInTransactionTimeoutMs: 60_000,
+        maintenanceTimeoutMs: 1_800_000   // exports, restores and purges
+      }
     },
 
     // Absent = single tenant. This is the configuration of most projects.
@@ -30,8 +37,9 @@ export default {
       headerKey: 'x-tenant-id',           // used when resolver = 'header'
       subdomainLevel: 1,                  // used when resolver = 'subdomain': which label to read
       containers: {
-        maxOpen: 20,                      // LRU limit of live containers
-        idleTimeoutMs: 300_000,           // close a container idle for this long
+        maxOpen: 20,                      // containers open at once, never more
+        waitTimeoutMs: 5_000,             // how long a request waits when all are in use, then 503
+        idleTimeoutMs: 300_000,           // close a container nobody has held for this long
         poolMax: 2                        // pool size per container
       },
       migrations: {
@@ -102,7 +110,8 @@ Checked at boot by the capability matrix. Anything else logs fatal and exits 1.
 | `pglite` | absent; outside production also `strategy: 'schema'`, `engine: 'postgres'` | development and tests: Postgres inside the process, in memory or in `control.dataDir`, tenants as schemas of the same instance |
 
 Every combination above applies the same two migration sets, `migrations/control/pg` and
-`migrations/tenant/pg`: PGlite is Postgres, and runs the same SQL.
+`migrations/tenant/pg`: PGlite is Postgres, and runs the same SQL. In each set the framework's files run
+first, then the project's, each folder by file name (`llms.txt` 2.6).
 
 | Combination | Refused because |
 |---|---|
@@ -139,8 +148,14 @@ where it is used without passing through the configuration at all.
 | `DB_SCHEMA` | `public` | Postgres schema of the control plane | `control.schema` |
 | `DB_POOL_MAX` | `10` | control plane pool size | `control.pool.max` |
 | `DB_POOL_IDLE_MS` | `30000` | how long an idle control plane connection is kept | `control.pool.idleTimeoutMs` |
+| `DB_CONNECTION_TIMEOUT_MS` | `5000` | how long a query waits for a connection, on every pool; past it 503 `DATABASE_UNAVAILABLE` with `Retry-After`. Milliseconds, 100 to 600000. The next three take milliseconds too, `0` for no limit and at most a day (86400000) | fallback of `control.pool.connectionTimeoutMs` |
+| `DB_STATEMENT_TIMEOUT_MS` | `60000` | how long one statement may take, on every pool; past it the same 503 | fallback of `control.pool.statementTimeoutMs` |
+| `DB_IDLE_IN_TRANSACTION_TIMEOUT_MS` | `60000` | how long a transaction may stay open with nothing running in it | fallback of `control.pool.idleInTransactionTimeoutMs` |
+| `DB_MAINTENANCE_TIMEOUT_MS` | `1800000` | the same two limits for exports, restores and purges, which run on connections of their own | fallback of `control.pool.maintenanceTimeoutMs` |
+| `MIGRATION_LOCK_TIMEOUT_MS` | `10000` | how long a migration waits for a table in use, 100 to 3600000; past it `MIGRATION_BLOCKED`, and the run can be repeated | no key |
 | `PGLITE_DATA_DIR` | in memory | where PGlite keeps the database; unset, it ends with the process | `control.dataDir` |
-| `TENANT_CONTAINERS_MAX_OPEN` | `20` | LRU limit of live containers | fallback of `tenants.containers.maxOpen` |
+| `TENANT_CONTAINERS_MAX_OPEN` | `20` | containers open at once, 1 to 10000. A tenant beyond as many that are never left alone gets the 503 of the next row at every request: raise it (llms.txt §2.11) | fallback of `tenants.containers.maxOpen` |
+| `TENANT_CONTAINERS_WAIT_MS` | `5000` | how long a request waits when all of them are in use, in order of arrival, 0 to 60000; past it 503 `TENANT_CONTAINERS_BUSY` with `Retry-After`, and a WARN at most once a minute | fallback of `tenants.containers.waitTimeoutMs` |
 | `EXPORT_DIRECTORY` | `./data/exports` | where tenant packages are written, one folder each, and where a restore reads them. Created with mode `0700`; when it exists and other accounts can enter it, a start with tenants logs a WARN and leaves its mode as it is | `export_directory` |
 | `TENANT_EXPORT_MAX` | `3` | exports a tenant's administrator may start (`POST /exports`) in one window, failed ones included; past it 429 `EXPORT_QUOTA_EXCEEDED` with `Retry-After`. At most 100. The control plane's exports do not count. The `rateLimit` plugin, where it is on, allows ten times this per minute and address on the six export, list and download routes | no key |
 | `TENANT_EXPORT_WINDOW` | `3600` | seconds of the window `TENANT_EXPORT_MAX` counts in | no key |
@@ -197,10 +212,14 @@ buys 14,400 attempts a day and 4.7% of one core, and 22 addresses would saturate
 figures and their provenance are in `docs/TUNING.md`. The 404 handler carries a separate limit of
 30 per 30s, written in `index.ts`, and it guards a `reply.code(404).send()` rather than a hash.
 
-**Fallback, not override.** For `TENANT_CONTAINERS_MAX_OPEN` the configuration wins and the
-environment is read only when the configuration is silent. That is why the loader does **not**
+**Fallback, not override.** For `TENANT_CONTAINERS_MAX_OPEN`, `TENANT_CONTAINERS_WAIT_MS` and the four
+`DB_*_TIMEOUT_MS` the configuration wins and the environment is read only when the configuration is silent. That is why the loader does **not**
 fill `containers.maxOpen` with a default: with one the configuration is never silent, and the
-variable is ignored on every boot that declares tenants.
+variable is ignored on every boot that declares tenants. In the environment a
+value out of its range is brought to the nearest end of it, and one that is no positive whole number
+gives the default (zero too, where the range starts above it), each with a WARN. In the
+configuration `maxOpen`, `poolMax` and `control.pool.max` must be whole numbers from 1 and
+`waitTimeoutMs` from 0: anything else stops the start with an error that names the key.
 
 **Override, and deliberately the other way round.** The three `SESSION_*` variables win over the
 `sessions` block, unlike `TENANT_CONTAINERS_MAX_OPEN` above. The lifetime of a session is the one

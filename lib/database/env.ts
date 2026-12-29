@@ -18,6 +18,17 @@
 //
 
 /**
+ * A number given in code: refused with the name of its option when it is not a whole number from
+ * `min`. There is a caller to tell, so nothing is guessed: `NaN` compares false with every bound.
+ */
+export function wholeNumber(option: string, value: unknown, min: number): number {
+  if (!Number.isInteger(value) || (value as number) < min) {
+    throw new Error(`${option} must be a whole number from ${min}, and it is ${typeof value === 'string' ? `'${value}'` : String(value)}`)
+  }
+  return value as number
+}
+
+/**
  * A positive integer from the environment, or the default. Zero is read only where the caller
  * declares `min: 0`, because there it means something (no limit, no tolerance): anywhere else it
  * is a mistake, and the default holds.

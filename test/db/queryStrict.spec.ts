@@ -392,6 +392,9 @@ describe('database/query · what a list promises', () => {
     it('keeps the filter and the restriction of the route around the cursor', async () => {
       const { records } = await probeFind({ 'code:le': '20', _after: '10' }, { extraWhere: sql`${probe.code} % 2 = 0` })
       expect(records.map((r) => r.code)).toEqual([12, 14, 16, 18, 20])
+      // The restriction alone, with an `or` of its own: the page starts after the cursor all the same.
+      const branches = await probeFind({ _after: '10' }, { extraWhere: sql`${probe.code} = 5 or ${probe.code} = 15` })
+      expect(branches.records.map((r) => r.code)).toEqual([15])
       const either = await probeFind({ 'code:eq[a]': '5', 'code:eq[b]': '15', _logic: '(a OR b)', _after: '10' })
       expect(either.records.map((r) => r.code)).toEqual([15])
     })

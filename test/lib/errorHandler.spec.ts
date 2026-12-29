@@ -53,7 +53,7 @@ describe('util/errorHandler · one place answers an error', () => {
     server.get('/status', async (_req, reply) => reply.status(403).send(new Error('not yours')))
     const res = await server.inject({ method: 'GET', url: error === undefined ? '/status' : '/boom?code=in-the-url' })
     await server.close()
-    return { status: res.statusCode, body: res.json(), lines: lines.filter(({ line }) => !/^(Hooks loaded|Looking|\*)/.test(String(line))) }
+    return { status: res.statusCode, headers: res.headers, body: res.json(), lines: lines.filter(({ line }) => !/^(Hooks loaded|Looking|\*)/.test(String(line))) }
   }
 
   it("runs a project's onError hook, and answers once", async () => {
@@ -79,6 +79,24 @@ describe('util/errorHandler · one place answers an error', () => {
     const { status, body } = await answer(thrown('down', { statusCode: 503, code: 'ETIMEDOUT' }), true)
     expect(status).toBe(503)
     expect(body).toEqual({ statusCode: 503, error: 'Service Unavailable', code: 'INTERNAL_ERROR' })
+  })
+
+  it('answers 503, a code and when to try again to a failure that passes by itself, hidden or not', async () => {
+    const inside = (cause: unknown) => thrown('Failed query: select 1', { cause })
+    const cases: [unknown, string][] = [
+      [thrown('all 20 in use', { statusCode: 503, code: 'TENANT_CONTAINERS_BUSY' }), 'TENANT_CONTAINERS_BUSY'],
+      [thrown('connect 10.0.0.7', { statusCode: 503, code: 'DATABASE_UNAVAILABLE' }), 'DATABASE_UNAVAILABLE'],
+      [inside(thrown('canceling statement due to statement timeout', { code: '57014' })), 'DATABASE_UNAVAILABLE'],
+      [inside(inside(thrown('sorry, too many clients already', { code: '53300' }))), 'DATABASE_UNAVAILABLE']
+    ]
+    for (const [error, code] of cases) {
+      for (const hide of [true, false]) {
+        const { status, headers, body, lines: logged } = await answer(error, hide)
+        expect([status, headers['retry-after'], body.code]).toEqual([503, '5', code])
+        expect(JSON.stringify(body)).not.toMatch(/10\.0\.0\.7|select 1|all 20/)
+        expect(logged.at(-1)).toEqual({ level: 'error', line: error })
+      }
+    }
   })
 
   it('shows what failed when details are allowed', async () => {

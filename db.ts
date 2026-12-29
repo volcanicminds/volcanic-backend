@@ -14,8 +14,10 @@ import { createPostgresProvider } from './lib/database/adapters/postgres/index.j
 import { buildManagers } from './lib/database/managers/index.js'
 import { createMigrationRunner, type MigrationSet, type MigrationTarget } from './lib/database/migrations/runner.js'
 import { migrateFleet, type FleetOptions, type FleetResult } from './lib/database/migrations/fleet.js'
-import type { ControlHandle } from './types/global.js'
+import { migrateControl, type ControlOptions, type ControlResult } from './lib/database/migrations/control.js'
+import type { ControlHandle, DataRequestScope } from './types/global.js'
 import type { ContainerRef, DataLayerOptions } from './lib/database/ports.js'
+import { randomUUID } from 'crypto'
 import path from 'path'
 import { fileURLToPath } from 'url'
 
@@ -30,6 +32,7 @@ export { encrypt, decrypt } from './lib/database/crypto.js'
 export { uuidv7 } from './lib/database/uuid.js'
 export * from './lib/database/migrations/runner.js'
 export * from './lib/database/migrations/fleet.js'
+export * from './lib/database/migrations/control.js'
 export { purgeContainers, type PurgeLayer, type PurgeTarget, type PurgeResult } from './lib/database/purge.js'
 export { readMigrations, statementsOf } from './lib/database/migrations/files.js'
 export { PostgresProvider, type RawSql, type RawQuery } from './lib/database/adapters/postgres/index.js'
@@ -60,6 +63,7 @@ export async function start(options?: DataLayerOptions) {
 
   const managers = buildManagers(provider as never, resolved)
   const migrations = buildMigrationRunner(provider, resolved)
+  const withContainerLock = <T>(locator: string, fn: () => Promise<T>) => provider.withContainerLock(locator, fn)
 
   return {
     ...managers,
@@ -67,6 +71,12 @@ export async function start(options?: DataLayerOptions) {
     provider,
     /** Applies the schema of a container and says which version it is at. */
     migrations,
+    /**
+     * Brings the control plane to the current version, under the lock of its schema: what
+     * `npx volcanic migrate --control` calls, and safe to run from two deploys at once.
+     */
+    migrateControl: (options?: ControlOptions): Promise<ControlResult> =>
+      migrateControl({ migrations, container: { locator: resolved?.control?.schema || 'public' }, withContainerLock }, options),
     /**
      * Brings every tenant container to the current version.
      *
@@ -82,11 +92,7 @@ export async function start(options?: DataLayerOptions) {
               await (provider as { control(): ControlHandle | Promise<ControlHandle> }).control()
             ),
           migrations,
-          withContainerLock: (locator, fn) =>
-            (provider as { withContainerLock<T>(l: string, f: () => Promise<T>): Promise<T | null> }).withContainerLock(
-              locator,
-              fn
-            )
+          withContainerLock
         },
         options
       ),
@@ -99,8 +105,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 /**
  * Where the migrations of each set are read from.
  *
- * The framework's folder first, then the consumer's: the framework owns the migrations of
- * its own tables and nothing else, and a consumer's entities are the consumer's to move. Two
+ * The framework's folder first, then the consumer's, and that is the order they run in: a project
+ * may point at a table of the framework, never the other way round. The framework owns the
+ * migrations of its own tables and nothing else, and a consumer's entities are the consumer's to move. Two
  * folders rather than one because merging them would make it impossible to say, looking at a
  * failure, whose change broke the container.
  *
@@ -125,14 +132,22 @@ function buildMigrationRunner(provider: unknown, options: DataLayerOptions) {
   const controlSchema = options?.control?.schema || 'public'
   const p = provider as {
     control(): unknown
-    forLocator(locator: string, tenantId: string): Promise<{ locator?: string }>
+    forLocator(locator: string, tenantId: string, scope: DataRequestScope): Promise<{ locator?: string }>
+    releaseRequestScope(scope: DataRequestScope): Promise<void>
   }
 
   const open = async (container: ContainerRef): Promise<MigrationTarget> => {
     if (!container.tenantId) return { handle: await p.control(), locator: container.locator || controlSchema }
-    const handle = await p.forLocator(container.locator, container.tenantId)
-    // A tenant handle without a locator is a database of its own: its tables sit in `public`.
-    return { handle, locator: handle.locator ?? 'public' }
+    const scope: DataRequestScope = { requestId: `migration:${container.locator}:${randomUUID()}` }
+    const release = () => p.releaseRequestScope(scope)
+    try {
+      const handle = await p.forLocator(container.locator, container.tenantId, scope)
+      // A tenant handle without a locator is a database of its own: its tables sit in `public`.
+      return { handle, locator: handle.locator ?? 'public', release }
+    } catch (error) {
+      await release()
+      throw error
+    }
   }
 
   return createMigrationRunner(open, migrationSets())

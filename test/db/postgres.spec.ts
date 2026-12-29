@@ -10,6 +10,7 @@
 import { expect } from 'expect'
 import { sql } from 'drizzle-orm'
 import { PostgresProvider, escapeIdentifier } from '../../lib/database/adapters/postgres/index.js'
+import { handleOn } from './fixtures/handleOn.js'
 
 const URL = process.env.DATABASE_URL
 const suite = URL ? describe : describe.skip
@@ -54,8 +55,8 @@ suite('database/adapters/postgres · against a real database', function () {
   })
 
   it('builds tables that carry their own schema into the SQL', async () => {
-    const acme: any = await provider.forLocator(ACME, 'acme-id')
-    const globex: any = await provider.forLocator(GLOBEX, 'globex-id')
+    const acme: any = await handleOn(provider, ACME, 'acme-id')
+    const globex: any = await handleOn(provider, GLOBEX, 'globex-id')
 
     const query = acme.db.select().from(acme.tables.user).toSQL()
     expect(query.sql).toContain(`"${ACME}"."user"`)
@@ -66,7 +67,7 @@ suite('database/adapters/postgres · against a real database', function () {
 
   it('does not leave the connection pointing at a container', async () => {
     // The pool has ONE connection, so a leak would be deterministic rather than occasional.
-    const acme: any = await provider.forLocator(ACME, 'acme-id')
+    const acme: any = await handleOn(provider, ACME, 'acme-id')
     const inside = await acme.execute(sql.raw(`select tag from ${ACME}.widget limit 1`))
     expect(inside.rows[0].tag).toBe('ACME')
 
@@ -92,13 +93,13 @@ suite('database/adapters/postgres · against a real database', function () {
 
   it('keeps the registry on the control handle only', async () => {
     const control: any = provider.control()
-    const tenant: any = await provider.forLocator(ACME, 'acme-id')
+    const tenant: any = await handleOn(provider, ACME, 'acme-id')
     expect(control.registry).toBeDefined()
     expect(tenant.registry).toBeUndefined()
   })
 
   it('runs text SQL with bound parameters inside the tenant, and leaves the connection as it found it (T-16.2)', async () => {
-    const acme: any = await provider.forLocator(ACME, 'acme-id')
+    const acme: any = await handleOn(provider, ACME, 'acme-id')
     // Unqualified, as a package that knows no locator writes it: the tenant's table, never the control plane's.
     expect((await acme.raw.query('select tag from widget where tag = $1', ['ACME'])).rows).toEqual([{ tag: 'ACME' }])
 
@@ -108,7 +109,7 @@ suite('database/adapters/postgres · against a real database', function () {
   })
 
   it('rolls a text SQL transaction back whole, and commits a whole one (T-16.2)', async () => {
-    const acme: any = await provider.forLocator(ACME, 'acme-id')
+    const acme: any = await handleOn(provider, ACME, 'acme-id')
     await expect(
       acme.raw.transaction(async (query: any) => {
         await query('insert into widget (tag) values ($1)', ['HALF'])

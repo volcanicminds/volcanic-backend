@@ -28,19 +28,30 @@ export interface Migration {
   readonly name: string
 }
 
+/** A migration a container has run, with the SHA-256 of the file it ran. */
+export interface AppliedMigration {
+  readonly name: string
+  readonly hash: string
+}
+
 export interface MigrationRunner {
-  pending(container: ContainerRef): Promise<Migration[]>
+  /**
+   * What the container still has to apply, up to `target` when one is named, in the order it runs:
+   * the framework's files, then the project's. A container is current when this is empty, and that
+   * is the only test of it: two names cannot be compared across the two folders. Refuses a
+   * container that ran a file whose content is another one (`MIGRATION_CHANGED`) or whose name is
+   * (`MIGRATION_RENAMED`), and a set with a file that opens or ends a transaction (`MIGRATION_TRANSACTION`).
+   */
+  pending(container: ContainerRef, target?: string): Promise<Migration[]>
   /** Applies the pending migrations and returns the version reached. Forward only. */
   apply(container: ContainerRef, target?: string): Promise<string>
-  /** What the container has applied. Reads the container, never a central table. */
+  /** Everything the container has applied, in the order of the set. Reads the container, never a central table. */
+  applied(container: ContainerRef): Promise<AppliedMigration[]>
+  /** The names in `migrations` this installation does not have, or has with another content. Touches no database. */
+  unknown(container: ContainerRef, migrations: readonly AppliedMigration[]): string[]
+  /** The last migration the container has applied: a name to show, not a test of being current. */
   version(container: ContainerRef): Promise<string | null>
-  /**
-   * What the CODE expects this container to be at: the newest migration of its set.
-   *
-   * Reads the folders and nothing else, so it answers without touching a database. That is
-   * what makes it usable at boot, before anything is serving, and on every tenant resolution
-   * without a query per request.
-   */
+  /** The last migration of the container's set: a name to show, like `version`. Touches no database. */
   expected(container: ContainerRef): string | null
 }
 

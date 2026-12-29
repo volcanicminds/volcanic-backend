@@ -11,15 +11,15 @@ import path from 'path'
 //
 // Two rules the format carries with it:
 //
-//   - **order is the file name**, and the names are timestamps, so the order is the order
-//     they were written in and no index file can disagree with the directory;
+//   - **the order of a folder is the file name**, which starts with a number, so no index file can
+//     disagree with the directory. The order between folders is the runner's;
 //   - **forward only**. There is no `down`, because `drizzle-kit` does not generate one and
 //     because a `down` on a destructive migration restores the shape and not the data, which
 //     is a promise that fails exactly when it is needed. Reversibility lives in the design
 //     (expand/contract, see llms.txt §2.6), not in a script that lies.
 //
 export interface MigrationFile {
-  /** The file name without its extension: it is the identity, and it is the order. */
+  /** The file name without its extension: it is the identity, and the order inside its folder. */
   readonly name: string
   readonly sql: string
   /** SHA-256 of the file, so an edited migration is caught rather than silently skipped. */

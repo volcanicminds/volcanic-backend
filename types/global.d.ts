@@ -243,6 +243,16 @@ export type TenantResolver = 'header' | 'subdomain'
 export interface PoolConfig {
   max?: number
   idleTimeoutMs?: number
+  // The limits below hold on every pool, the ones of the tenants included. Each has a variable of
+  // its own, read when the option is absent (docs/CONFIGURATION_V5.md §1).
+  /** How long a query waits for a connection. Default 5000. */
+  connectionTimeoutMs?: number
+  /** How long one statement may run. Default 60000; 0 leaves the server's own limit. */
+  statementTimeoutMs?: number
+  /** How long a transaction may stay open with nothing to run. Default 60000; 0 leaves the server's own limit. */
+  idleInTransactionTimeoutMs?: number
+  /** Both limits above for an export, a restore, a purge and whatever runs in `maintain`. Default 1800000. */
+  maintenanceTimeoutMs?: number
 }
 
 export interface ControlConfig {
@@ -258,10 +268,12 @@ export interface ControlConfig {
 }
 
 export interface ContainersConfig {
-  /** LRU limit of live tenant containers (docs/CONFIGURATION_V5.md §1). */
+  /** How many tenant containers are open at once, never more (docs/CONFIGURATION_V5.md §1). */
   maxOpen?: number
   idleTimeoutMs?: number
   poolMax?: number
+  /** How long a request waits for one when all of them are in use, before a 503. Default 5000. */
+  waitTimeoutMs?: number
 }
 
 export interface TenantsConfig {
@@ -330,10 +342,11 @@ export interface DataProvider {
   /**
    * Opens the container a registry row points at. The row is one the caller has just read
    * through the tenant manager, never one built from the request: the provider trusts its
-   * locator and status and does not read the registry again. `scope` says which request is
-   * holding the container, so the LRU knows not to close it.
+   * locator and status and does not read the registry again. `scope` says who is holding the
+   * container, which stays open until `releaseRequestScope(scope)`: a handle nobody holds could be
+   * closed under the query it is running.
    */
-  tenant(tenant: Tenant, scope?: DataRequestScope): Promise<TenantHandle>
+  tenant(tenant: Tenant, scope: DataRequestScope): Promise<TenantHandle>
   /**
    * Returns whatever the scope borrowed, every time it is called: a scope that holds nothing
    * changes nothing. A request calls it once its response and its handler are both over. `error` is
@@ -347,6 +360,12 @@ export interface DataProvider {
    * every job on every instance.
    */
   withLock?<T>(name: string, fn: () => Promise<T>): Promise<T | null>
+  /**
+   * Runs `fn` on connections of its own, whose statements may take longer than a request's: a purge,
+   * a count of every row. On the container of `tenant`, held meanwhile, or on the control plane when
+   * it is null. A provider without it runs such work on the ordinary handles.
+   */
+  maintain?<T>(tenant: Pick<Tenant, 'id' | 'locator'> | null, fn: (handle: DataHandle) => Promise<T>): Promise<T>
   /** Resolves when the control database answers a trivial query within `timeoutMs` (`GET /health/ready`). */
   ping?(timeoutMs: number): Promise<void>
   /** Closes the pools. Called by the server when it closes; a second call changes nothing. */

@@ -610,7 +610,7 @@ Both routes answer:
 | DELETE | `/tenants/:id` | `tenants` | soft-deletes **the registry row only**. The response says so explicitly |
 | GET | `/tenants/migrations` | `migrations` | which container is at which schema version |
 | POST | `/tenants/:id/migrate` | `migrations` | applies the pending migrations to one container |
-| POST | `/tenants/:id/exports` | role `system:admin`, `freshAuth` | body: `{ profile, move? }`, `profile` `client` or `operator`, **required** (400 `EXPORT_PROFILE_REQUIRED`). `move: true`, with `operator` only, takes the tenant out of service first and leaves it out (§6.5). Writes the tenant's package in that profile, in the control plane's slot (§6.3), and answers `{ tenant, package, manifestSha256, signed, bytes, schemaVersion, profile, artifacts: [{ name, bytes }] }`, never a path on the server; `signed: false` without `PACKAGE_SIGNING_KEY`, and no instance restores that package. A package of `tenantLifecycles` that fails removes the whole package, and the export fails. 409 `EXPORT_IN_PROGRESS` while another export of this slot runs |
+| POST | `/tenants/:id/exports` | role `system:admin`, `freshAuth` | body: `{ profile, move? }`, `profile` `client` or `operator`, **required** (400 `EXPORT_PROFILE_REQUIRED`). `move: true`, with `operator` only, takes the tenant out of service first and leaves it out (§6.5). Writes the tenant's package in that profile, in the control plane's slot (§6.3), and answers `{ tenant, package, manifestSha256, signed, bytes, schemaVersion, missingMigrations, profile, artifacts: [{ name, bytes }] }`, never a path on the server; `signed: false` without `PACKAGE_SIGNING_KEY`, and no instance restores that package. `missingMigrations` names the migrations of the container this installation has no file for: with one, this installation cannot restore the package. A package of `tenantLifecycles` that fails removes the whole package, and the export fails. 409 `EXPORT_IN_PROGRESS` while another export of this slot runs |
 | GET | `/tenants/:id/exports` | role `system:admin` | every package of this tenant on the server, in both profiles, a destroyed tenant's included (§6.3) |
 | GET | `/tenants/:id/exports/:package` | role `system:admin`, `freshAuth` | the package as one tar file, in the profile its export chose, checked against its manifest first (§6.3) |
 | POST | `/tenants/import` | role `system:admin` | a new tenant from a package (§6.4) |
@@ -870,11 +870,11 @@ In order, each refusal before anything is built:
 |---|---|---|
 | 503 | `RESTORE_NOT_AVAILABLE` | the data layer cannot restore (PGlite has no server for `psql`), cannot renew the integration tokens, or holds no key to verify with (neither `PACKAGE_SIGNING_KEY` nor `PACKAGE_VERIFY_KEYS`) |
 | 404 | `RESTORE_PACKAGE_INVALID` | no package with that name |
-| 422 | `RESTORE_PACKAGE_INVALID` | a manifest with no list of files, a file differs from the manifest, a file is not listed, a link, a package part that is not one of its files, or an envelope of another manifest |
+| 422 | `RESTORE_PACKAGE_INVALID` | a manifest with no list of files or of applied migrations, a file differs from the manifest, a file is not listed, a link, a package part that is not one of its files, or an envelope of another manifest |
 | 422 | `RESTORE_SIGNATURE_INVALID` | the envelope is unsigned, signed with a key this instance does not hold, or changed after the signature |
 | 409 | `RESTORE_PROFILE_MISMATCH` | the package was exported in the `client` profile |
 | 409 | `RESTORE_STRATEGY_MISMATCH` | the package was made under another strategy |
-| 409 | `RESTORE_SCHEMA_AHEAD` | the package is at a schema version this build does not have |
+| 409 | `RESTORE_SCHEMA_AHEAD` | the package was made with migrations this installation does not have, by name or by content; the message lists them. The ones the package lacks are applied after the load |
 | 409 | `RESTORE_PACKAGE_UNAVAILABLE` | a package of `tenantLifecycles` kept a part this build cannot restore, or asks for an `unpack` this build does not have |
 | 400, 503 | the codes of a creation | the tenant's configuration breaks a policy of this deployment (§6.1) |
 | 409 | `RESTORE_LOCATOR_BOUND` | functions of the package name the container it was made from, and the restore gives it another locator (below); the message lists them |
@@ -1076,6 +1076,7 @@ statement nor its values, with details allowed too: the message says that the lo
 | 409 | a row somebody else changed meanwhile (`VERSION_CONFLICT`), a value another account holds (`EMAIL_ALREADY_REGISTERED`, `USERNAME_ALREADY_REGISTERED`), the last administrator of a plane (`LAST_ADMIN`, `LAST_SUPERUSER`), or an operation already in progress (fleet migration lock, `EXPORT_IN_PROGRESS`, `TENANT_BUSY`) |
 | 429 | rate limit, or the export quota of a tenant (`EXPORT_QUOTA_EXCEEDED`, with `Retry-After`) |
 | 500 | unexpected. Message and code hidden when `HIDE_ERROR_DETAILS` is on (`INTERNAL_ERROR`) |
+| 503 | what passes by itself, on any route, with `Retry-After` and its code whatever `HIDE_ERROR_DETAILS` says: `DATABASE_UNAVAILABLE` (no connection in time, a connection cut, a statement or a lock past its limit), `TENANT_CONTAINERS_BUSY` (every container this instance may keep open is in use). While a credential is being checked too: a 401 always speaks of the credential. The other 503 codes are named by the routes that answer them |
 
 **The renewal has its own codes**, listed in §2.3: `REFRESH_REQUIRED` for everything a stranger
 could probe with, `SESSION_REUSE_DETECTED` when a spent credential comes back and the session is

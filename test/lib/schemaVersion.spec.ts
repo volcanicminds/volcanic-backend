@@ -29,9 +29,28 @@ describe('loader/schemaVersion · the control plane (T-5.4)', () => {
     ;(global as any).config = undefined
   })
 
-  const runner = (applied: string | null, expected: string | null = '0002_latest') => ({
-    expected: () => expected,
-    version: async () => applied
+  const runner = (applied: string | null, ...pending: string[]) => ({
+    pending: async () => pending.map((name) => ({ name })),
+    version: async () => applied,
+    applied: async () => (applied ? [{ name: applied, hash: 'h' }] : []),
+    unknown: (): string[] => []
+  })
+
+  it('warns once of an applied migration with no file, naming it, and boots', async () => {
+    withConfig({ control: { schema: 'public' } })
+    const saved = (global as any).log
+    const warnings: string[] = []
+    ;(global as any).log = { w: true, warn: (line: string) => warnings.push(line) }
+    let fatal: string | null = null
+    try {
+      const gone = { ...runner('0003_gone'), unknown: () => ['0003_gone'] }
+      await assertControlSchemaCurrent(serverWith(gone), { onFatal: (m) => (fatal = m) })
+    } finally {
+      ;(global as any).log = saved
+    }
+    expect(fatal).toBe(null)
+    expect(warnings.length).toBe(1)
+    expect(warnings[0]).toContain('0003_gone')
   })
 
   it('boots when the schema is the one the code expects', async () => {
@@ -44,18 +63,31 @@ describe('loader/schemaVersion · the control plane (T-5.4)', () => {
   it('refuses to start when the control plane is behind', async () => {
     withConfig({ control: { schema: 'public' } })
     let fatal: string | null = null
-    await assertControlSchemaCurrent(serverWith(runner('0001_old')), { onFatal: (m) => (fatal = m) })
+    // The project's file is the last one applied, and one of the framework's is not there.
+    await assertControlSchemaCurrent(serverWith(runner('0009_project', '0002_latest')), { onFatal: (m) => (fatal = m) })
 
     // Not a warning: a process that serves on a schema it does not match writes rows into
     // columns that mean something else, and nothing says so until the data does.
-    expect(fatal).toMatch(/is at 0001_old and this code expects 0002_latest/)
-    expect(fatal).toMatch(/db:migrate/)
+    expect(fatal).toMatch(/is at 0009_project and has 1 migration\(s\) to apply: 0002_latest/)
+    expect(fatal).toMatch(/volcanic migrate --control/)
+  })
+
+  it('refuses to start on a migration edited after it ran, even where a schema behind is allowed', async () => {
+    withConfig({ tenants: { strategy: 'schema', migrations: { refuseStartIfControlBehind: false } } })
+    for (const code of ['MIGRATION_CHANGED', 'MIGRATION_RENAMED']) {
+      const changed = async () => {
+        throw Object.assign(new Error("Migration '0001_old' changed after it was applied"), { code })
+      }
+      let fatal: string | null = null
+      await assertControlSchemaCurrent(serverWith({ ...runner('0001_old'), pending: changed }), { onFatal: (m) => (fatal = m) })
+      expect([code, fatal]).toEqual([code, expect.stringMatching(/does not match this code. Migration '0001_old' changed/)])
+    }
   })
 
   it('refuses to start on an empty database, and says what to run', async () => {
     withConfig({ control: { schema: 'public' } })
     let fatal: string | null = null
-    await assertControlSchemaCurrent(serverWith(runner(null)), { onFatal: (m) => (fatal = m) })
+    await assertControlSchemaCurrent(serverWith(runner(null, '0000_initial')), { onFatal: (m) => (fatal = m) })
     expect(fatal).toMatch(/is at no migration/)
   })
 
@@ -64,8 +96,8 @@ describe('loader/schemaVersion · the control plane (T-5.4)', () => {
     let fatal: string | null = null
     await assertControlSchemaCurrent(
       serverWith({
-        expected: () => '0002_latest',
-        version: async () => {
+        ...runner('0002_latest'),
+        pending: async () => {
           throw new Error('connect ECONNREFUSED')
         }
       }),
@@ -81,7 +113,7 @@ describe('loader/schemaVersion · the control plane (T-5.4)', () => {
       tenants: { strategy: 'schema', engine: 'postgres', migrations: { refuseStartIfControlBehind: false } }
     })
     let fatal: string | null = null
-    await assertControlSchemaCurrent(serverWith(runner('0001_old')), { onFatal: (m) => (fatal = m) })
+    await assertControlSchemaCurrent(serverWith(runner('0001_old', '0002_latest')), { onFatal: (m) => (fatal = m) })
     expect(fatal).toBe(null)
   })
 
@@ -146,16 +178,26 @@ describe('loader/tenant · a container behind its schema (T-5.4)', () => {
   it('refuses that tenant, and keeps serving the others', async () => {
     const good = tenant('current-a')
     const behind = tenant('behind-a')
-    const versions: Record<string, string> = { [good.id]: '0002_latest', [behind.id]: '0001_old' }
+    const edited = tenant('edited-a')
+    const left: Record<string, any[]> = { [good.id]: [], [behind.id]: [{ name: '0002_latest' }] }
 
     const server = await serverWithTenants(
-      { expected: () => '0002_latest', version: async (c: any) => versions[c.tenantId] },
+      {
+        // The same last name for all of them: what tells them apart is what is left to apply.
+        version: async () => '0009_project',
+        pending: async (c: any) => {
+          if (c.tenantId === edited.id) throw Object.assign(new Error('changed after it was applied'), { code: 'MIGRATION_CHANGED' })
+          return left[c.tenantId]
+        }
+      },
       {}
     )
 
-    const refused = await get(server, behind.slug)
-    expect(refused.statusCode).toBe(503)
-    expect(JSON.parse(refused.body).code).toBe('SCHEMA_BEHIND')
+    for (const slug of [behind.slug, edited.slug]) {
+      const refused = await get(server, slug)
+      expect(refused.statusCode).toBe(503)
+      expect(JSON.parse(refused.body).code).toBe('SCHEMA_BEHIND')
+    }
 
     // The other nine hundred keep serving: this is why it is checked here and not at boot.
     const served = await get(server, good.slug)
@@ -165,11 +207,11 @@ describe('loader/tenant · a container behind its schema (T-5.4)', () => {
 
   it('serves it again as soon as it is migrated, without a restart', async () => {
     const t = tenant('catching-up')
-    let at = '0001_old'
-    const server = await serverWithTenants({ expected: () => '0002_latest', version: async () => at }, {})
+    let left = [{ name: '0002_latest' }]
+    const server = await serverWithTenants({ pending: async () => left, version: async () => '0001_old' }, {})
 
     expect((await get(server, t.slug)).statusCode).toBe(503)
-    at = '0002_latest'
+    left = []
     // The failing answer is never cached: migrating a container takes effect on its next
     // request rather than after a deploy.
     expect((await get(server, t.slug)).statusCode).toBe(200)
@@ -181,11 +223,8 @@ describe('loader/tenant · a container behind its schema (T-5.4)', () => {
     let reads = 0
     const server = await serverWithTenants(
       {
-        expected: () => '0002_latest',
-        version: async () => {
-          reads++
-          return '0002_latest'
-        }
+        version: async () => (reads++, '0002_latest'),
+        pending: async () => (reads++, [])
       },
       {}
     )
@@ -202,11 +241,8 @@ describe('loader/tenant · a container behind its schema (T-5.4)', () => {
     let reads = 0
     const server = await serverWithTenants(
       {
-        expected: () => '0002_latest',
-        version: async () => {
-          reads++
-          return '0000_ancient'
-        }
+        version: async () => (reads++, '0000_ancient'),
+        pending: async () => (reads++, [{ name: '0002_latest' }])
       },
       { migrations: { checkOnResolve: false } }
     )

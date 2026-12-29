@@ -15,6 +15,7 @@ import { expect } from 'expect'
 import { PostgresProvider } from '../../lib/database/adapters/postgres/index.js'
 import { databaseUrl } from '../../lib/database/containers/connection.js'
 import { ExportToolMissingError } from '../../lib/database/containers/export.js'
+import { handleOn } from './fixtures/handleOn.js'
 
 ;(global as any).log = {}
 
@@ -127,11 +128,11 @@ suite('containers · one database per tenant (T-7.1)', function () {
   })
 
   it('gives each tenant its own database, with unqualified tables', async () => {
-    const a: any = await provider.forLocator('test_ctr_a', 'id-a')
+    const a: any = await handleOn(provider, 'test_ctr_a', 'id-a')
     await a.execute('create table widget (tag text)')
     await a.execute("insert into widget (tag) values ('A')")
 
-    const b: any = await provider.forLocator('test_ctr_b', 'id-b')
+    const b: any = await handleOn(provider, 'test_ctr_b', 'id-b')
     await b.execute('create table widget (tag text)')
     await b.execute("insert into widget (tag) values ('B')")
 
@@ -145,11 +146,11 @@ suite('containers · one database per tenant (T-7.1)', function () {
   it('closes the least recently used container when the bound is reached', async () => {
     const live = () => (provider as any).openContainers.size
 
-    await provider.forLocator('test_ctr_a', 'id-a')
-    await provider.forLocator('test_ctr_b', 'id-b')
+    await handleOn(provider, 'test_ctr_a', 'id-a')
+    await handleOn(provider, 'test_ctr_b', 'id-b')
     expect(live()).toBe(2)
 
-    await provider.forLocator('test_ctr_c', 'id-c')
+    await handleOn(provider, 'test_ctr_c', 'id-c')
     // Twenty live containers serving three hundred tenants is the shape. One pool per tenant
     // is the shape that stops working when there are enough tenants to matter.
     expect(live()).toBe(2)
@@ -166,8 +167,8 @@ suite('containers · one database per tenant (T-7.1)', function () {
       containerIdleMs: 60_000
     })
     try {
-      await idle.forLocator('test_ctr_a', 'id-a')
-      await idle.forLocator('test_ctr_b', 'id-b')
+      await handleOn(idle, 'test_ctr_a', 'id-a')
+      await handleOn(idle, 'test_ctr_b', 'id-b')
       expect((idle as any).openContainers.size).toBe(2)
 
       // An idle pool is connections held for nothing, and connections are the resource the
@@ -183,11 +184,10 @@ suite('containers · one database per tenant (T-7.1)', function () {
   it('never closes a container a request is holding', async () => {
     const held = { requestId: 'r1' }
     await provider.forLocator('test_ctr_a', 'id-a', held)
-    await provider.forLocator('test_ctr_b', 'id-b')
-    await provider.forLocator('test_ctr_c', 'id-c')
+    await handleOn(provider, 'test_ctr_b', 'id-b')
+    await handleOn(provider, 'test_ctr_c', 'id-c')
 
-    // Exceeding a cache bound costs memory; closing a pool under a running query costs the
-    // request.
+    // Closing a pool under a running query costs the request: the free one gives its place.
     expect([...(provider as any).openContainers.keys()]).toContain('test_ctr_a')
     await provider.releaseRequestScope(held as never)
   })
@@ -262,7 +262,7 @@ suite('containers · the lifecycle of a database per tenant (T-16.1)', function 
   })
 
   it('counts the rows of the tenant tables and sizes its database', async () => {
-    const handle: any = await provider.forLocator(TENANT.locator, TENANT.id)
+    const handle: any = await handleOn(provider, TENANT.locator, TENANT.id)
     await handle.execute('create table widget (id text primary key, tag text)')
     await handle.execute("insert into widget (id, tag) values ('w1', 'LIFE PRIVATE ROW'), ('w2', 'other')")
 
@@ -273,7 +273,7 @@ suite('containers · the lifecycle of a database per tenant (T-16.1)', function 
 
   let exported: any
   it('exports the whole database of the tenant, and nothing of the control one', async function () {
-    const handle: any = await provider.forLocator(TENANT.locator, TENANT.id)
+    const handle: any = await handleOn(provider, TENANT.locator, TENANT.id)
     await handle.execute('create table "user" (id text primary key, password text not null, is_founder boolean, deleted_at timestamptz, created_at timestamptz default now())')
     await handle.execute('create table token (id text primary key)')
     await handle.execute(`insert into "user" (id, password, is_founder) values ('u-life', '$2b$10$LIFEHASH', true)`)
@@ -298,7 +298,7 @@ suite('containers · the lifecycle of a database per tenant (T-16.1)', function 
     try {
       const renew = await provider.restoreContainer(back, { dump: exported.path, schema: null, rowCounts: exported.rowCounts })
       expect(renew).toEqual({ tokenIds: [], founderId: 'u-life' })
-      const handle: any = await provider.forLocator(back, back)
+      const handle: any = await handleOn(provider, back, back)
       expect((await handle.execute('select tag from widget order by id')).rows).toEqual([{ tag: 'LIFE PRIVATE ROW' }, { tag: 'other' }])
       expect(await provider.restoreContainer(TENANT.locator, { dump: exported.path, schema: null, rowCounts: exported.rowCounts })).toBeNull()
       expect(await databaseExists()).toBe(true)
@@ -310,7 +310,7 @@ suite('containers · the lifecycle of a database per tenant (T-16.1)', function 
   it('survives the server ending an idle connection, and opens a new one', async () => {
     // What another instance's `DROP DATABASE ... WITH (FORCE)`, or a server restart, does to the
     // pools here. Unheard, the pool's `error` event ends the process, and mocha reports it.
-    const handle: any = await provider.forLocator(TENANT.locator, TENANT.id)
+    const handle: any = await handleOn(provider, TENANT.locator, TENANT.id)
     await handle.execute('select 1')
     const ended = await outside.query(
       'select pg_terminate_backend(pid) as ok from pg_stat_activity where datname = $1 and pid <> pg_backend_pid()',
@@ -322,7 +322,7 @@ suite('containers · the lifecycle of a database per tenant (T-16.1)', function 
   })
 
   it('runs text SQL with bound parameters inside the database (T-16.2)', async () => {
-    const handle: any = await provider.forLocator(TENANT.locator, TENANT.id)
+    const handle: any = await handleOn(provider, TENANT.locator, TENANT.id)
     expect((await handle.raw.query('select tag from widget where id = $1', ['w1'])).rows).toEqual([{ tag: 'LIFE PRIVATE ROW' }])
     const counted = await handle.raw.transaction(async (query: any) => {
       await query('insert into widget (id, tag) values ($1, $2)', ['w3', 'third'])

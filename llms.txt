@@ -715,11 +715,17 @@ it, and either case logs a warning.
 | `DB_SCHEMA` | `public` | Postgres schema of the control plane. Explicit, never inferred. Feeds `control.schema`. |
 | `DB_POOL_MAX` | `10` | Control-plane pool size. Feeds `control.pool.max`. |
 | `DB_POOL_IDLE_MS` | `30000` | Milliseconds an idle control-plane connection is kept. Feeds `control.pool.idleTimeoutMs`. |
+| `DB_CONNECTION_TIMEOUT_MS` | `5000` | Milliseconds a query waits for a connection, on every pool, range 100 to 600000; past them 503 `DATABASE_UNAVAILABLE` (4.4). Feeds `control.pool.connectionTimeoutMs`. For this and the next three a value in `config/general.ts` wins. For the next three `0` means no limit and a day (86400000) is the most. |
+| `DB_STATEMENT_TIMEOUT_MS` | `60000` | Milliseconds one statement may take, on every pool; past them the server cancels it and the answer is the same 503. Feeds `control.pool.statementTimeoutMs`. |
+| `DB_IDLE_IN_TRANSACTION_TIMEOUT_MS` | `60000` | Milliseconds a transaction may stay open with nothing running in it, before the server ends its connection. Feeds `control.pool.idleInTransactionTimeoutMs`. |
+| `DB_MAINTENANCE_TIMEOUT_MS` | `1800000` | The same two limits for the work that is not a request: exports, restores and purges, on connections of their own. Feeds `control.pool.maintenanceTimeoutMs`. |
+| `MIGRATION_LOCK_TIMEOUT_MS` | `10000` | Milliseconds a migration waits for a table in use, range 100 to 3600000; past them `MIGRATION_BLOCKED` (2.6). A migration has no limit on how long it runs. |
 | `PGLITE_DATA_DIR` | unset (in memory) | Directory of the database when `CONTROL_ENGINE=pglite`; unset, it lives in memory and ends with the process. Feeds `control.dataDir`. |
 | `BCRYPT_COST` | `12` | Password work factor, range 12 to 20: **never below 12**, whatever is written. Choose it for the machine that runs it: docs/TUNING.md has the framework's measurement. |
 | `VOLCANIC_MAX_PAGE_SIZE` | `100` | Upper clamp on `_pageSize`, range 1 to 10000. |
 | `VOLCANIC_MAX_OFFSET` | `100000` | Rows a page may skip, range 1000 to 1000000000. Past it the query answers 400 `QUERY_OFFSET_TOO_LARGE` (§3.5). The `maxOffset` of a route wins. |
-| `TENANT_CONTAINERS_MAX_OPEN` | `20` | LRU bound on live tenant containers, range 1 to 10000. A `tenants.containers.maxOpen` in `config/general.ts` wins. |
+| `TENANT_CONTAINERS_MAX_OPEN` | `20` | Tenant containers open at once, range 1 to 10000 (2.11). A `tenants.containers.maxOpen` in `config/general.ts` wins. |
+| `TENANT_CONTAINERS_WAIT_MS` | `5000` | Milliseconds a request waits for a container to be given back when all of them are in use, range 0 to 60000; past them 503 `TENANT_CONTAINERS_BUSY` (2.11). A `tenants.containers.waitTimeoutMs` wins. |
 | `DESTRUCTION_TOKEN_TTL` | `600` | Seconds a container-destruction request stays valid, range 30 to 3600. |
 | `TENANT_DRAIN_TIMEOUT` | `30` | Seconds the requests already on a container are waited for before the export of a destruction or of a move, range 0 to 3600; past them 409 `TENANT_BUSY` (2.12, 2.13). |
 | `EXPORT_DIRECTORY` | `./data/exports` | Where tenant packages are written, one folder each, and where a restore reads them. Configuration, never a request field. Created with mode `0700`; when it exists and other accounts can enter it, a start with tenants logs a WARN and leaves its mode as it is. Feeds `export_directory`. |
@@ -1258,8 +1264,11 @@ Two sets, because the two have different lives:
 | `tenant` | the application tables and the container's own audit trail; nothing about the platform | once per container: at provisioning, then by the fleet migrator (2.9) |
 
 The framework reads its own files from `lib/database/migrations/<set>/pg/` inside the package and
-then the project's from `migrations/<set>/pg/` under the working directory, its own folder first.
-A table both sets need is declared in both and duplicated: the two sets never share a file. The
+then the project's from `migrations/<set>/pg/` under the working directory. That is also the order they
+run in: every file of the framework first, then every file of the project, each folder by file name. A
+project's migration may point at a table of the framework, and a release of the package that adds a
+file never depends on how the project named its own. A container is **current** when nothing is
+pending, whatever the name of the last file applied. A table both sets need is declared in both and duplicated: the two sets never share a file. The
 framework's repository checks its own sets in CI (`check:migration-sets`): a platform table in the
 tenant set, a shared table missing from one set, or a file name used by both fails the build.
 
@@ -1271,15 +1280,35 @@ npx volcanic migrate --control --dry-run   # list what would be applied, touch n
 npx volcanic migrate --control             # apply, and print the version reached
 ```
 
-or in code, on the layer `start()` returned: `await layer.migrations.apply({ locator: 'public' })`,
-where the locator is `control.schema`. `layer.migrations` also answers `pending(container)` and
-`version(container)`.
+or in code, on the layer `start()` returned: `await layer.migrateControl({ dryRun? })`, which answers
+`{ dryRun, migrations, version }`. Both hold the lock of the control schema, so two deploys may run them
+at once: the second waits for the first, reads the list again and finds nothing to do. After ten
+minutes of waiting it stops with `MIGRATION_LOCKED`.
+
+`layer.migrations` is the runner underneath, without the lock: `pending(container)`,
+`apply(container)`, `applied(container)` (names and hashes), `version(container)` (the last file
+applied, for a person to read) and `unknown(container, migrations)` (those of a list that this
+installation does not have). A project's tests use `apply({ locator: 'public' })`, where the locator is
+`control.schema`. The files are read and hashed once per process: a new file needs a new process.
 
 **An applied migration is immutable.** The SHA-256 of each file is stored next to its name, and a
 container whose applied migration no longer matches the file is refused with `MIGRATION_CHANGED`
 ("Migration '<name>' was applied to '<container>' with a different content"): the schema and the
 repository disagree about what happened, and the answer to that is to stop. Add a new migration
-instead.
+instead. Its name counts as much: a file with the content of an applied migration whose own file is
+gone is that migration under another name, and is refused with `MIGRATION_RENAMED`, which names both,
+because it would run a second time.
+
+**A migration never begins or ends a transaction.** Each file runs in one, with the row that records
+it, so that it is applied whole or not at all. A file with a `begin`, `commit`, `rollback` or
+`prepare transaction` of its own is refused with `MIGRATION_TRANSACTION` while the files are read,
+before anything runs. Savepoints pass, and so do the words inside a string, a comment or the body of
+a function.
+
+**A migration whose file left the repository** changes nothing in the container it was applied to, and
+a boot logs a WARN with its name when it is the control plane's. A fleet run and an export name the
+ones of the tenants in `missingMigrations`: a package that carries one cannot be restored by this
+installation.
 
 Forward only: `drizzle-kit` generates no `down`, and a `down` on a destructive migration restores
 the form and not the data: a promise that fails exactly when it is called on. Reversibility lives
@@ -1414,17 +1443,21 @@ npx volcanic migrate --tenants --snapshot rds:prod-2026-09-08T10:00Z --target 00
 
 | Flag | Meaning |
 |---|---|
-| `--tenants` | a fleet run. Without it, and without `--control`, the command prints its usage and exits 1 |
+| `--tenants` | a fleet run. One of this and `--control` is needed, and never both |
 | `--snapshot <ref>` | **required**: the backup you would restore from. Without it the run refuses to start (`SNAPSHOT_REQUIRED`); with it, the reference is written into the run log |
 | `--dry-run` | reports what each container would apply, and touches nothing. Run it first: it is the only step that costs nothing |
-| `--concurrency <n>` | containers worked at a time: default 2, minimum 1, maximum 16 |
-| `--only a,b` | only these tenants, by slug or id: a retry of the failures, or a staged rollout |
-| `--target <name>` | applies each container's pending migrations up to this one instead of the newest |
-| `--control` | migrates the control plane instead of the fleet (2.6) |
+| `--concurrency <n>` | containers worked at a time: a whole number from 1, default 2; more than 16 counts as 16 |
+| `--only a,b` | only these tenants, by slug or id: a retry of the failures, or a staged rollout. A name that is no `active` tenant is refused before anything runs (`MIGRATION_TENANT_UNKNOWN`) |
+| `--target <name>` | applies each container's pending migrations up to this one, in the order of 2.6, instead of the newest. A name no folder holds is refused (`MIGRATION_UNKNOWN`) |
+| `--control` | migrates the control plane instead of the fleet (2.6). Takes `--dry-run` and nothing else |
+
+A flag the command does not know, one of the other mode, one given twice, without its value or with a wrong one is
+refused before the database is opened, with a message, its line of usage and exit code 1. So it is for
+`sessions`, `auth-flows` and `access-log`, which take `--purge` and `--tenants`.
 
 The fleet is every `active` tenant of the registry, walked in slug order so that two runs of a
 staged rollout meet the containers in the same order. Each container ends with one status:
-`migrated`, `up-to-date`, `would-migrate` (dry run), `locked`, `failed` or `not-attempted`.
+`migrated`, `up-to-date`, `would-migrate` (dry run), `locked`, `blocked`, `failed` or `not-attempted`.
 
 - One container's failure does not stop the others. The failed ones are listed by name with what
   the database said, and the exit code is 1 when any container failed or the run was interrupted.
@@ -1433,6 +1466,12 @@ staged rollout meet the containers in the same order. Each container ends with o
   where the first stopped.
 - A container that another run is migrating is skipped as `locked`, not waited on: the lock is per
   container and taken around that container's work only.
+- A migration that waits more than `MIGRATION_LOCK_TIMEOUT_MS` for a table in use gives up, because
+  every query on that table waits behind it. The container is `blocked` (`MIGRATION_BLOCKED` from
+  `migrations.apply`): nothing of that migration was applied, the file is not at fault, and the same
+  command run again takes it from there. It counts as a failure in the exit code.
+- Under the `container` strategy a run holds one container for each unit of `--concurrency`, within
+  the bound of 2.11: a process that also serves requests shares its `maxOpen` with them.
 
 The command is a thin wrapper over the layer, so a script or a job gets the same refusals:
 
@@ -1454,13 +1493,14 @@ same every hour, on both planes, and nobody has to run them: `RETENTION_PURGE=fa
 
 ## 2.10 The schema version gate
 
-At boot the framework compares the control plane's applied version with the one the code expects.
-If they differ it **does not start** (a fatal log, exit 1), and the message says what to run: a
-process that boots against an older schema does not crash, it writes rows into columns that mean
-something else.
+At boot the framework asks whether the control plane has any migration left to apply (2.6). If it
+does the process **does not start** (a fatal log, exit 1), and the message names the migrations and says
+what to run: a process that boots against an older schema does not crash, it writes rows into columns
+that mean something else. An applied migration whose file has changed stops the start as well, and no
+option lets it through.
 
-A tenant container is checked when the tenant is resolved instead, and a container behind its
-version answers **503 `SCHEMA_BEHIND`** for that tenant alone. A container found current is
+A tenant container is checked when the tenant is resolved instead, and a container with something to
+apply, or with an applied migration that changed, answers **503 `SCHEMA_BEHIND`** for that tenant alone. A container found current is
 remembered and not asked again; one found behind is asked on every request, so migrating it takes
 effect on the next request rather than after a deploy.
 
@@ -1492,18 +1532,51 @@ Under `container` the pools are opened on demand and bounded by `tenants.contain
 
 | Key | Default | Meaning |
 |---|---|---|
-| `maxOpen` | 20 | live containers, kept in an LRU. When the key is absent, `TENANT_CONTAINERS_MAX_OPEN` is read (1 to 10000) |
+| `maxOpen` | 20 | containers open at once, never more. When the key is absent, `TENANT_CONTAINERS_MAX_OPEN` is read (1 to 10000) |
+| `waitTimeoutMs` | 5000 | how long a request waits when all of them are in use. When the key is absent, `TENANT_CONTAINERS_WAIT_MS` is read (0 to 60000) |
 | `poolMax` | 2 | connections in each container's pool |
-| `idleTimeoutMs` | 300000 | a container nobody touched for this long is closed. The sweep runs every quarter of it, never more often than every 30 s; `0` turns it off |
+| `idleTimeoutMs` | 300000 | a container nobody has held for this long is closed. The sweep runs every quarter of it, never more often than every 30 s; `0` turns it off |
+
+**A container is held by whoever works on it, and closed only when nobody holds it.** A request
+holds its own to the end of the response, a job to the end of its run; provisioning, exports,
+restores, purges and migrations do the same. A new container takes the place of the one unused for
+longest, once that one's connections are closed (after a second it is not waited for any more). When
+every one is held the request waits, in order of arrival, and past `waitTimeoutMs` answers 503
+`TENANT_CONTAINERS_BUSY` with `Retry-After`. A request for a container already open never waits.
+
+**A container that is never left alone never gives its place.** With `maxOpen` tenants whose requests
+overlap without a pause, one tenant more gets the 503 at every request, for as long as that lasts.
+The process logs a WARN when it refuses, at most once a minute. What to do is raise `maxOpen`, up to
+what the server's `max_connections` holds: `maxOpen` × `poolMax` connections, plus the control pool
+(the boot checks it).
+
+`maxOpen`, `poolMax` and `control.pool.max` are whole numbers from 1, `waitTimeoutMs` from 0. Anything
+else ends the start with an error that names the key.
+
+On the provider (`server.provider`) a tenant's handle is therefore asked for with somebody to hold it:
+
+| Call | Held until |
+|---|---|
+| `tenant(row, scope)`, `forLocator(locator, id, scope)` | `releaseRequestScope(scope)`. Without a scope they throw |
+| `withContainer(locator, id, fn)` | `fn` settles |
+| `maintain(row, fn)`, or `maintain(null, fn)` for the control plane | `fn` settles. On connections opened for it and closed after it, with the limits of `DB_MAINTENANCE_TIMEOUT_MS`: for work longer than a request may be |
+
+`tenantManager.openContainer(id)` holds the container until `closeContainer(handle)`: call it in a
+`finally`, a handle never closed takes one of the `maxOpen` places until the process ends. In
+application code `withTenant` (Part 6) does all of it.
 
 **The framework refuses to start when that arithmetic does not fit.** Under `container` it reads
 the server's `max_connections` at boot, and `maxOpen` times `poolMax`, plus the control pool, plus
 a reserve of 20 must fit under it. The reserve is for everything else that talks to the server:
-superuser slots, replication, the monitoring agent, the operator's own `psql`. The fatal message
+superuser slots, replication, the monitoring agent, the operator's own `psql`, and the connections
+this process opens beside its pools, for a lock, an export or a purge. The fatal message
 names the numbers and says to lower `maxOpen` or `poolMax`, or to raise `max_connections`. Above
 100 live containers the framework logs a warning recommending PgBouncer in transaction mode; it
-holds no session state on a connection, so it already works under that mode. `docs/TUNING.md` has
-the measurements.
+holds no session state on a connection, so it already works under that mode. Two of the limits of 1.8
+are parameters of the connection, which PgBouncer refuses unless told to let them pass: put
+`statement_timeout` and `idle_in_transaction_session_timeout` in its `ignore_startup_parameters` and
+set them on the role in Postgres, or set the two variables to `0`. `docs/TUNING.md` has the
+measurements.
 
 ## 2.12 Exporting, restoring and moving a tenant
 
@@ -1530,14 +1603,16 @@ restore accepts. The profile reaches each package's `pack` (2.8), so the dump ma
 the two, and it is written in the manifest. The package is a folder in `options.export_directory`
 (`EXPORT_DIRECTORY`, default `./data/exports`) named `<slug>-<schema version>-<instant>-<random>`,
 holding `tenant.sql` (the dump), `tenant.<name>` for each package of 2.8 that keeps something,
-`manifest.json` (the profile, every file with its bytes and SHA-256, the schema version, strategy,
-engine, rows per table, the functions tied to the container's name (`dump.boundFunctions`), and for
+`manifest.json` (the profile, every file with its bytes and SHA-256, the schema version, every migration
+applied with its hash (`migrations`), strategy, engine, rows per table, the functions tied to the container's name (`dump.boundFunctions`), and for
 each package its `describe` and whether it asks for `unpack`) and
 `envelope.json` (the registry row and the identity
 providers, bound to the manifest by its hash and signed, HMAC-SHA256, with `PACKAGE_SIGNING_KEY`).
 The response is `{ tenant: { id, slug }, package, manifestSha256, signed, bytes, schemaVersion,
-artifacts }`, never a path on the server; without a signing key the export still runs and answers
-`signed: false`, and no instance restores that package. The export is
+missingMigrations, artifacts }`, never a path on the server; without a signing key the export still
+runs and answers `signed: false`, and no instance restores that package. `missingMigrations` names
+those of the container this installation has no file for (2.6): with one, this installation cannot
+restore the package. The export is
 recorded in the governance log (`tenant.exported`) before the dump starts, and its outcome after,
 with the path, the manifest hash, the slot and what it replaced.
 
@@ -1609,7 +1684,8 @@ built: a key to verify with must exist (503 `RESTORE_NOT_AVAILABLE`), the hashes
 `RESTORE_PACKAGE_INVALID`; 404 for an unknown name), the signature too (422
 `RESTORE_SIGNATURE_INVALID`: unsigned, a key this instance does not hold, or changed), and so are
 the profile (409 `RESTORE_PROFILE_MISMATCH` for a `client` package), the strategy (409
-`RESTORE_STRATEGY_MISMATCH`), a schema version newer than this build (409 `RESTORE_SCHEMA_AHEAD`),
+`RESTORE_STRATEGY_MISMATCH`), migrations of the package that this installation does not have, by name or by
+content (409 `RESTORE_SCHEMA_AHEAD`; the ones the package lacks are applied after the load),
 a part no package here can restore or an `unpack` none here runs (409 `RESTORE_PACKAGE_UNAVAILABLE`),
 functions that name the original container under another locator (409 `RESTORE_LOCATOR_BOUND`), the
 policies of this deployment, the slug and the container, as on a creation. Then the dump is loaded
@@ -2430,14 +2506,27 @@ With `HIDE_ERROR_DETAILS` a **5xx** says nothing about its cause, a database dri
 { "statusCode": 500, "error": "Internal Server Error", "code": "INTERNAL_ERROR" }
 ```
 
+A failure that passes by itself is told apart, hidden or not: **503 with `Retry-After`** and one of two
+codes, so that a client tries again instead of giving up.
+
+| Code | When |
+|---|---|
+| `DATABASE_UNAVAILABLE` | no connection in time, a connection cut, a statement or a wait for a lock past its limit |
+| `TENANT_CONTAINERS_BUSY` | every container this process may keep open is in use (2.11). Seen often, `maxOpen` is too low |
+
+The same failure while a credential is being checked is a 503 too, never a 401: the credential may be good.
+
+A `DATABASE_UNAVAILABLE` does not say that nothing was written: a connection cut while a transaction commits
+leaves it unknown whether the commit arrived. A client that repeats a write needs one that can be repeated.
+
 The error handler logs each error once: a 5xx at `error`, with its stack; a 400, 404 or 422 at `info`; any
 other status below 500 at `warn`. The framework's own errors use the same shape, with a machine-readable
 `code` (`UNAUTHORIZED`, `FORBIDDEN`, `STEP_UP_REQUIRED`, and so on).
 
 The authentication hook answers 401 only for a fault of the credential: a JWT or a DPoP proof that does not
-verify, or one of its own refusals (an error with a string `authCode`). Any other error it meets, a database that
-does not answer first of all, reaches the error handler and is a 500, on a public route too: a client keeps its
-session through an outage instead of dropping it.
+verify, or one of its own refusals (an error with a string `authCode`). Any other error it meets reaches the error
+handler and is a 503 when the database does not answer, a 500 otherwise, on a public route too: a client keeps
+its session through an outage instead of dropping it.
 
 ---
 
@@ -2907,6 +2996,32 @@ async createFull(ctx: UserContext, data: any) {
 rolls back when it throws, and gives the connection back itself. Inside a tenant's schema it
 enters that schema with `SET LOCAL`, which the commit or the rollback undoes, so no session state
 outlives the transaction.
+
+**SQL written by hand may not move `search_path`.** `set search_path`, `set schema` and
+`set_config('search_path', ...)` are refused with `SessionStateError`, comments between the words or
+not, and so is a `set_config` whose first argument is not a literal; inside a transaction their local
+forms pass (`set local`, or `true` as the third argument). What the text cannot show is undone: a
+connection that ran `execute` or `raw` goes back to the pool with its settings, its user and its role as
+it started with them, and without the advisory locks, the `listen`, the cursors and the temporary tables
+of that work. The caller does not wait for it, and a connection that does not answer within five seconds
+is closed. A lock, a `listen` or a temporary table therefore lasts as long as one `transaction()`: what
+has to outlive it needs a connection of its own. PGlite has one session, and only its settings and its
+role go back: do not run `set session authorization` on it, which it cannot undo.
+
+Two things are not undone, and are the application's to avoid:
+
+- **A function that moves `search_path` must declare its own `set search_path` clause and move it with
+  the local form**, `set_config('search_path', ..., true)`: the server then puts the setting back when
+  the function returns. With `false`, or a plain `set` in its body, the new value stays in spite of the
+  clause. A statement of the query builder that calls such a function is followed by no reset, and the
+  next request on that connection reads another schema.
+- **`discard all` and `deallocate all` drop the statements the layer keeps prepared.** The next one of
+  them that runs on that connection fails once, with SQLSTATE `26000`.
+
+**`begin`, `commit` and `rollback` by hand are refused**, in `execute` and in `raw`, with their synonyms
+(`start transaction`, `end`, `abort`, `prepare transaction`). On their own the next statement may run on
+another connection; inside a `transaction()` the rest would run outside it, on a tenant against the
+tables of the control plane. Savepoints pass. To give up, throw: `transaction()` rolls back.
 
 **A rollback that fails does not replace the error that caused it.** The first says what went
 wrong; the second only says the connection is worse off.

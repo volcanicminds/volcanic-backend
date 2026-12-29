@@ -23,6 +23,7 @@ import {
   requireTools
 } from '../../lib/database/containers/export.js'
 import { countsDiffer, RESTORED_PASSWORD } from '../../lib/database/containers/scrub.js'
+import { handleOn } from '../db/fixtures/handleOn.js'
 
 ;(global as any).log = {}
 
@@ -271,7 +272,7 @@ suite('export · a Postgres container, out and back (T-17.1, T-17.4)', function 
     for (const locator of ALL) await provider.dropSchema(locator)
     await provider.createSchema(SOURCE)
 
-    const handle: any = await provider.forLocator(SOURCE, SOURCE)
+    const handle: any = await handleOn(provider, SOURCE, SOURCE)
     await handle.execute(`create table "user" (
       id text primary key, email text not null, password text not null, external_id text not null,
       mfa_enabled boolean not null default false, mfa_secret text, reset_password_token text,
@@ -320,7 +321,7 @@ suite('export · a Postgres container, out and back (T-17.1, T-17.4)', function 
   })
 
   it('names the functions whose text holds the name of the container, which the package cannot rename', async () => {
-    const handle: any = await provider.forLocator(SOURCE, SOURCE)
+    const handle: any = await handleOn(provider, SOURCE, SOURCE)
     await handle.execute(`create function ${SOURCE}.widgets() returns bigint language sql as $$ select count(*) from ${SOURCE}.widget $$`)
     try {
       const made = await provider.exportContainer({ id: 'id-acme', slug: 'acme', locator: SOURCE }, { target: path.join(dir, 'bound.sql'), schemaVersion: null })
@@ -333,7 +334,7 @@ suite('export · a Postgres container, out and back (T-17.1, T-17.4)', function 
 
   it('takes a container called like its own columns and values out and back, with every name and value as it was', async () => {
     await provider.createSchema(NAMESAKE)
-    const source: any = await provider.forLocator(NAMESAKE, NAMESAKE)
+    const source: any = await handleOn(provider, NAMESAKE, NAMESAKE)
     await source.execute("create table widget (id text primary key, tag text default 'tag', constraint kind check (tag <> 'not tag'))")
     await source.execute('create view tags as select tag from widget')
     await source.execute("insert into widget (id, tag) values ('w1', 'the tag of a customer')")
@@ -344,7 +345,7 @@ suite('export · a Postgres container, out and back (T-17.1, T-17.4)', function 
     const made = await provider.exportContainer({ id: 'id-tag', slug: 'tag', locator: NAMESAKE }, { target: path.join(dir, 'tag.sql'), schemaVersion: null })
     const renew = await provider.restoreContainer(NAMESAKE_BACK, { dump: made.path, schema: made.schema, rowCounts: made.rowCounts })
     expect(renew).toEqual({ tokenIds: [], founderId: null })
-    const back: any = await provider.forLocator(NAMESAKE_BACK, NAMESAKE_BACK)
+    const back: any = await handleOn(provider, NAMESAKE_BACK, NAMESAKE_BACK)
     expect((await back.execute('select tag from tags')).rows).toEqual([{ tag: 'the tag of a customer' }])
 
     const text = fs.readFileSync(made.path, 'utf8')
@@ -364,7 +365,7 @@ suite('export · a Postgres container, out and back (T-17.1, T-17.4)', function 
     const renew = await provider.restoreContainer(RESTORED, { dump: dump.path, schema: dump.schema, rowCounts: dump.rowCounts })
     expect(renew).toEqual({ tokenIds: ['tok-1'], founderId: 'u-founder' })
 
-    const handle: any = await provider.forLocator(RESTORED, RESTORED)
+    const handle: any = await handleOn(provider, RESTORED, RESTORED)
     const users = await handle.execute('select id, password, external_id, mfa_enabled, mfa_secret from "user" order by id')
     expect(users.rows).toEqual([
       { id: 'u-founder', password: RESTORED_PASSWORD, external_id: 'ext-founder', mfa_enabled: false, mfa_secret: null },
@@ -375,7 +376,7 @@ suite('export · a Postgres container, out and back (T-17.1, T-17.4)', function 
 
   it('answers null, having touched nothing, when the container is already there', async () => {
     expect(await provider.restoreContainer(RESTORED, { dump: dump.path, schema: dump.schema, rowCounts: dump.rowCounts })).toBeNull()
-    const handle: any = await provider.forLocator(RESTORED, RESTORED)
+    const handle: any = await handleOn(provider, RESTORED, RESTORED)
     expect((await handle.execute('select count(*)::int as n from widget')).rows).toEqual([{ n: 1 }])
   })
 
@@ -398,7 +399,7 @@ suite('export · a Postgres container, out and back (T-17.1, T-17.4)', function 
     ])
     expect(packed.rowCounts).toMatchObject({ user: 2, widget: 0 })
     expect(fs.readFileSync(packed.path, 'utf8')).not.toContain('ACME PRIVATE ROW')
-    const live: any = await provider.forLocator(SOURCE, SOURCE)
+    const live: any = await handleOn(provider, SOURCE, SOURCE)
     expect((await live.execute('select tag from widget')).rows).toEqual([{ tag: 'ACME PRIVATE ROW' }])
 
     // A pack that throws fails the export, and no scratch database outlives it.

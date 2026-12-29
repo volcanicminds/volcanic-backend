@@ -12,6 +12,7 @@ import path from 'path'
 import { expect } from 'expect'
 import { sql } from 'drizzle-orm'
 import { start } from '../../db.js'
+import { handleOn } from './fixtures/handleOn.js'
 import {
   PostgresProvider,
   createPostgresProvider,
@@ -65,7 +66,7 @@ describe('database/adapters/postgres · PGlite (T-14.1)', function () {
       expect(await layer.migrations.apply(acme)).toBe(layer.migrations.expected(acme))
 
       const { userManager: users } = layer
-      const tenant = await layer.provider.forLocator('acme', 'id-acme')
+      const tenant = await handleOn(layer.provider, 'acme', 'id-acme')
       await users.createUser(tenant, { email: 'anna@acme.test', password: PASSWORD })
       expect(await users.retrieveUserByPassword(tenant, 'anna@acme.test', PASSWORD)).toBeTruthy()
       expect(await users.retrieveUserByPassword(layer.provider.control(), 'anna@acme.test', PASSWORD)).toBeNull()
@@ -130,7 +131,7 @@ describe('database/adapters/postgres · PGlite (T-14.1)', function () {
     })
 
     it("keeps a tenant's raw SQL inside its schema, and leaves the session as it was", async () => {
-      const acme: any = await provider.forLocator('acme', 'id-acme')
+      const acme: any = await handleOn(provider, 'acme', 'id-acme')
       expect(await rowsOf(acme, 'select tag from widget')).toEqual([{ tag: 'ACME' }])
 
       const control: any = provider.control()

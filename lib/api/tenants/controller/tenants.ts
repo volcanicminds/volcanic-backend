@@ -288,28 +288,29 @@ export async function create(req: FastifyRequest, reply: FastifyReply) {
     // migrated later. A truthy `tenantId` is what selects the tenant set.
     const schemaVersion = await migrations.apply({ tenantId: draft.id, locator })
 
-    const container = await provider.forLocator(locator, draft.id)
-    const users = req.server['userManager'] as UserManagement
-    await createUserWith(
-      req.server.onUserCreated,
-      users,
-      container as never,
-      {
-        email: admin.email,
-        password: admin.password,
-        roles: [global.roles?.admin?.code || 'admin'],
-        // TRUE by default on this route: login refuses unconfirmed users, and a tenant whose
-        // administrator cannot log in is not provisioned, it is broken.
-        confirmed: admin.adminConfirmed !== false,
-        // The sovereign of ITS container, written into the row. Each tenant has its
-        // own founder and inherits nobody else's.
-        isFounder: true
-      },
-      'tenant'
-    )
+    await provider.withContainer(locator, draft.id, async (container) => {
+      const users = req.server['userManager'] as UserManagement
+      await createUserWith(
+        req.server.onUserCreated,
+        users,
+        container as never,
+        {
+          email: admin.email,
+          password: admin.password,
+          roles: [global.roles?.admin?.code || 'admin'],
+          // TRUE by default on this route: login refuses unconfirmed users, and a tenant whose
+          // administrator cannot log in is not provisioned, it is broken.
+          confirmed: admin.adminConfirmed !== false,
+          // The sovereign of ITS container, written into the row. Each tenant has its
+          // own founder and inherits nobody else's.
+          isFounder: true
+        },
+        'tenant'
+      )
 
-    // The packages build their part last before the row, on a container that is already whole.
-    await createInPackages(lifecyclesOf(req), place, container, started)
+      // The packages build their part last before the row, on a container that is already whole.
+      await createInPackages(lifecyclesOf(req), place, container, started)
+    })
 
     const created = await governed(
       req,
@@ -501,7 +502,7 @@ export async function importTenant(req: FastifyRequest, reply: FastifyReply) {
 
   const provider = providerOf(req)
   const migrations = migrationsOf(req)
-  if (!provider?.restoreContainer || !migrations?.apply) {
+  if (!provider?.restoreContainer || !migrations?.apply || !migrations.unknown) {
     return reply.status(503).send(httpError(503, 'This data layer cannot restore a container', 'RESTORE_NOT_AVAILABLE'))
   }
   if (!packageKeys().verifying.length) {
@@ -533,12 +534,12 @@ export async function importTenant(req: FastifyRequest, reply: FastifyReply) {
       .send(httpError(409, `The package was made under '${manifest.strategy}', this deployment keeps '${strategy}'`, 'RESTORE_STRATEGY_MISMATCH'))
   }
   // The runner does not refuse a container that applied a migration it does not have: the check
-  // is here, before the dump is loaded.
-  const expected = migrations.expected?.({ tenantId: 'restore', locator: 'restore' }) ?? null
-  if (manifest.schemaVersion && (!expected || manifest.schemaVersion > expected)) {
-    return reply
-      .status(409)
-      .send(httpError(409, `The package is at ${manifest.schemaVersion}, newer than this build (${expected ?? 'none'})`, 'RESTORE_SCHEMA_AHEAD'))
+  // is here, before the dump is loaded. The ones this build has and the package lacks are applied
+  // after it.
+  const ahead = migrations.unknown({ tenantId: 'restore', locator: 'restore' }, manifest.migrations)
+  if (ahead.length) {
+    const message = `The package has migrations this build does not have, or has with another content: ${ahead.join(', ')}`
+    return reply.status(409).send(httpError(409, message, 'RESTORE_SCHEMA_AHEAD'))
   }
   const lifecycles = lifecyclesOf(req)
   const parts = manifest.packages.filter((p) => p.file)
@@ -588,7 +589,8 @@ export async function importTenant(req: FastifyRequest, reply: FastifyReply) {
       return reply.status(409).send(httpError(409, 'The container for this tenant already exists', 'TENANT_LOCATOR_TAKEN'))
     }
     built = true
-    if (!restored.founderId) {
+    const { tokenIds, founderId } = restored
+    if (!founderId) {
       throw Object.assign(new Error('The package has no founder whose password the restore could set'), {
         statusCode: 422,
         error: 'Unprocessable Entity',
@@ -597,33 +599,34 @@ export async function importTenant(req: FastifyRequest, reply: FastifyReply) {
     }
 
     const schemaVersion = await migrations.apply({ tenantId: locator, locator })
-    const container = await provider.forLocator(locator, locator)
-    // Before anything else reads the container: what `pack` left in clear is encrypted again here,
-    // with this machine's key. It lives in the container only, so dropping it undoes it.
-    await unpackInPackages(lifecycles, place, container, unpack)
-    const tokens =req.server['tokenManager'] as { resetExternalId?(ctx: unknown, id: string): Promise<string> } | undefined
-    if (restored.tokenIds.length && !tokens?.resetExternalId) {
-      throw Object.assign(new Error('This build cannot renew the integration tokens of the package'), {
-        statusCode: 503,
-        error: 'Service Unavailable',
-        code: 'RESTORE_NOT_AVAILABLE'
-      })
-    }
-    // Each renewal is an act on a token of the tenant, written in the tenant's own log. By nobody:
-    // the operator who restores is named on the control plane (`tenant.imported`), never inside the
-    // customer's container.
-    const renewer: Unattended = { governance: req.server.governanceLogManager, ctx: container }
-    for (const id of restored.tokenIds) {
-      await governed<string, DataHandle>(
-        renewer,
-        (tx) => tokens!.resetExternalId!(tx, id),
-        () => ({ action: 'token.reissued', targetId: id, detail: { cause: 'tenant.imported' } })
-      )
-    }
-    const users = req.server['userManager'] as UserManagement
-    await users.resetPassword(container as never, { id: restored.founderId }, String(data.founderPassword))
+    await provider.withContainer(locator, locator, async (container) => {
+      // Before anything else reads the container: what `pack` left in clear is encrypted again here,
+      // with this machine's key. It lives in the container only, so dropping it undoes it.
+      await unpackInPackages(lifecycles, place, container, unpack)
+      const tokens = req.server['tokenManager'] as { resetExternalId?(ctx: unknown, id: string): Promise<string> } | undefined
+      if (tokenIds.length && !tokens?.resetExternalId) {
+        throw Object.assign(new Error('This build cannot renew the integration tokens of the package'), {
+          statusCode: 503,
+          error: 'Service Unavailable',
+          code: 'RESTORE_NOT_AVAILABLE'
+        })
+      }
+      // Each renewal is an act on a token of the tenant, written in the tenant's own log. By nobody:
+      // the operator who restores is named on the control plane (`tenant.imported`), never inside the
+      // customer's container.
+      const renewer: Unattended = { governance: req.server.governanceLogManager, ctx: container }
+      for (const id of tokenIds) {
+        await governed<string, DataHandle>(
+          renewer,
+          (tx) => tokens!.resetExternalId!(tx, id),
+          () => ({ action: 'token.reissued', targetId: id, detail: { cause: 'tenant.imported' } })
+        )
+      }
+      const users = req.server['userManager'] as UserManagement
+      await users.resetPassword(container as never, { id: founderId }, String(data.founderPassword))
 
-    await restoreInPackages(lifecycles, place, container, new Map(parts.map((p) => [p.name, path.join(dir, p.file!)])), started)
+      await restoreInPackages(lifecycles, place, container, new Map(parts.map((p) => [p.name, path.join(dir, p.file!)])), started)
+    })
 
     const idps: IdentityProviderManagement | undefined = req.server['identityProviderManager']
     const providers = isImplemented(idps) ? envelope.identityProviders ?? [] : []
@@ -644,7 +647,7 @@ export async function importTenant(req: FastifyRequest, reply: FastifyReply) {
           package: String(data.package),
           manifestSha256: opened.sha256,
           schemaVersion,
-          tokens: restored.tokenIds.length,
+          tokens: tokenIds.length,
           identityProviders: providers.length
         }
       })
@@ -1244,7 +1247,7 @@ export async function impersonate(req: FastifyRequest, reply: FastifyReply) {
     return reply.status(503).send(httpError(503, 'The data layer is not loaded', 'TENANCY_NOT_AVAILABLE'))
   }
 
-  const container = await provider.tenant(tenant, req.dataScope)
+  const container = await provider.tenant(tenant, req.dataScope!)
   const users = req.server['userManager'] as UserManagement
   const target =
     (await users.retrieveUserById(container, String(userId))) ??

@@ -405,9 +405,12 @@ function whereOf(plan: QueryPlan, placeholders: boolean): SQL | undefined {
   }
 
   // Last, and deliberately: a restriction the route imposes is not a condition the URL can
-  // argue with.
+  // argue with. In parentheses: a restriction written as `sql` may hold an `or`, which would take
+  // the rows of its last branch past everything above, the deleted ones included. On a line of its
+  // own: it may end in a `--` comment.
   if (plan.extraWhere) {
-    where = where ? (and(where, plan.extraWhere) as SQL) : plan.extraWhere
+    const restriction = sql`(${plan.extraWhere}\n)`
+    where = where ? (and(where, restriction) as SQL) : restriction
   }
   return where
 }
@@ -521,10 +524,13 @@ export async function executeCount(
 
 async function countPlan(handle: Pick<RuntimeHandle, 'db'>, table: Table, plan: QueryPlan): Promise<number> {
   if (plan.whereKey === null) {
-    // Built for this request only, so a plain statement: the same SQL, less work to build it.
-    const where = whereOf(plan, false)
-    const result = await handle.db.execute(sql`select count(*) as count from ${table}${where ? sql` where ${where}` : sql``}`)
-    return Number(result.rows?.[0]?.count ?? 0)
+    // Built for this request only, so not kept. The builder's, not `execute`: SQL written by hand
+    // costs its connection a reset (adapters/postgres/lend.ts).
+    const [row] = await handle.db
+      .select({ count: sql<number>`count(*)` })
+      .from(table)
+      .where(whereOf(plan, false))
+    return Number(row?.count ?? 0)
   }
   const statement = prepared(handle.db, table, `count:${plan.whereKey}`, () => {
     let query = handle.db.select({ count: sql<number>`count(*)` }).from(table)

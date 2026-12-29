@@ -31,7 +31,7 @@ import { createUserManager } from '../lib/database/managers/user.js'
 import { createTokenManager } from '../lib/database/managers/token.js'
 import { createTenantManager } from '../lib/database/managers/tenant.js'
 import { createSystemUserManager } from '../lib/database/managers/systemUser.js'
-import { table, type RuntimeHandle } from '../lib/database/managers/runtime.js'
+import { table, type RuntimeHandle, type TransactionalHandle } from '../lib/database/managers/runtime.js'
 import { migrationSets } from '../db.js'
 import { BENCH_LOCK, machineIsFit, provenance } from './machine.js'
 
@@ -108,9 +108,11 @@ async function insertAll(handle: RuntimeHandle, name: string, rows: Record<strin
 async function populate(provider: PostgresProvider, locators: string[], close: () => Promise<void>): Promise<World> {
   const hash = await bcrypt.hash(PASSWORD, 12)
   const control = provider.control() as unknown as RuntimeHandle
+  // The handles are kept for the whole run, and so are the containers.
+  const held = { requestId: 'bench' }
   const runner = createMigrationRunner(
     async (container) => ({
-      handle: (container.tenantId ? await provider.forLocator(container.locator, container.tenantId) : control) as never,
+      handle: (container.tenantId ? await provider.forLocator(container.locator, container.tenantId, held) : control) as never,
       locator: container.locator
     }),
     migrationSets()
@@ -147,7 +149,7 @@ async function populate(provider: PostgresProvider, locators: string[], close: (
   const tenants: BenchTenant[] = []
   for (const row of registered.slice(0, TENANTS)) {
     await runner.apply({ locator: row.locator, tenantId: row.id })
-    const handle = (await provider.tenant(row)) as unknown as RuntimeHandle
+    const handle = (await provider.tenant(row, held)) as unknown as RuntimeHandle
     const emails = Array.from({ length: USERS_PER_TENANT }, (_, i) => `u${i + 1}@${row.slug}.bench.test`)
     const users = await insertAll(
       handle,
@@ -175,12 +177,12 @@ async function pgliteWorld(): Promise<World> {
 
 async function postgresWorld(url: string, poolMax: number): Promise<World> {
   const admin = new PostgresProvider({ url, schema: 'public', poolMax: 1 })
-  const { rows } = await admin.control().execute(
+  const { rows } = (await (admin.control() as unknown as TransactionalHandle).execute(
     sql`select schema_name as name from information_schema.schemata where schema_name in (${sql.join(
       POSTGRES_SCHEMAS.map((s) => sql`${s}`),
       sql`, `
     )})`
-  )
+  )) as { rows: { name: string }[] }
   if (rows.length) {
     await admin.shutdown()
     const found = rows.map((r: any) => r.name).join(', ')
@@ -226,13 +228,18 @@ interface BenchPath {
 const PATHS: BenchPath[] = [
   {
     // What a request with a token pays to enter its container: the registry row the token
-    // names (lib/loader/tenant.ts), then the handle the provider builds from that row.
+    // names (lib/loader/tenant.ts), then the handle the provider builds from that row, given back
+    // when the response is over.
     name: 'tenant.byId',
     ops: OPS,
     run: async (world, pick) => {
       const t = pick(world.tenants)
       const tenant = await world.tenantManager.getTenant(world.control, t.id)
-      return tenant && (await world.provider.tenant(tenant))
+      if (!tenant) return null
+      const scope = { requestId: 'bench' }
+      const handle = await world.provider.tenant(tenant, scope)
+      await world.provider.releaseRequestScope(scope)
+      return handle
     }
   },
   {

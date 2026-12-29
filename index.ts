@@ -268,6 +268,7 @@ export interface StartOptions {
   provider?: DataProvider
   migrations?: object
   migrateTenants?: (...args: never[]) => Promise<unknown>
+  migrateControl?: (...args: never[]) => Promise<unknown>
   /** The data layer's: closing the server calls it, last. */
   shutdown?: () => Promise<void>
 }
@@ -304,6 +305,7 @@ const OTHER_OPTIONS: Record<Exclude<keyof StartOptions, keyof typeof defaultMana
   provider: true,
   migrations: true,
   migrateTenants: true,
+  migrateControl: true,
   shutdown: true
 }
 

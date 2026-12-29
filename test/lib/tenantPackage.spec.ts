@@ -113,6 +113,7 @@ async function sealed(files: Record<string, string> = { 'tenant.sql': 'create ta
     tenant: { name: ACME.name, slug: ACME.slug },
     profile,
     schemaVersion: '0001_init',
+    migrations: [{ name: '0001_init', hash: 'h1' }],
     strategy: 'schema',
     engine: 'postgres',
     dump: { file: 'tenant.sql', schema: 'vm_package', rowCounts: { user: 1 }, boundFunctions: [] },
@@ -134,6 +135,17 @@ describe('the package of a tenant (T-17.1, T-17.5)', () => {
     expect(manifest).not.toContain(ACME.id)
     expect(manifest).not.toContain(ACME.locator)
     expect(manifest).not.toContain(dir)
+  })
+
+  it('refuses a manifest that does not list the migrations of the container', async () => {
+    for (const migrations of [undefined, '0001_init', [{ name: '0001_init' }], [null]]) {
+      const { dir } = await sealed()
+      const { format: _f, version: _v, files: _files, ...body } = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'))
+      for (const file of ['manifest.json', 'envelope.json']) fs.rmSync(path.join(dir, file))
+      const seal = await sealPackage(dir, { ...body, migrations })
+      writeEnvelope(dir, { manifestSha256: seal.sha256, tenant: ACME, identityProviders: [] })
+      await expect(openPackage(dir)).rejects.toMatchObject({ code: 'RESTORE_PACKAGE_INVALID', message: /which migrations/ })
+    }
   })
 
   it('refuses a file changed after the seal, with RESTORE_PACKAGE_INVALID', async () => {
@@ -325,7 +337,7 @@ function build(over: any = {}) {
             return { tokenIds: ['tok-1'], founderId: over.noFounder ? null : 'u-founder' }
           }
         }),
-    forLocator: async (locator: string) => ({ kind: 'tenant', locator }),
+    withContainer: async (locator: string, _id: string, fn: (handle: any) => Promise<unknown>) => await fn({ kind: 'tenant', locator }),
     dropContainer: async (locator: string) => void steps.push(`drop ${locator}`),
     // `beforeLock` is what another call did between this one's checks and its turn.
     withLock: async (name: string, fn: () => Promise<any>) => {
@@ -340,7 +352,9 @@ function build(over: any = {}) {
   server.decorate('migrations', {
     apply: async () => (steps.push('migrate'), '0002_more'),
     version: async () => '0001_init',
-    expected: () => over.expected ?? '0002_more'
+    applied: async () => over.applied ?? [{ name: '0001_init', hash: 'h1' }],
+    unknown: (_c: any, applied: any[]) =>
+      applied.filter((m) => !(over.known ?? ['0001_init/h1', '0002_more/h2']).includes(`${m.name}/${m.hash}`)).map((m) => m.name)
   })
   server.decorate('userManager', {
     isImplemented: () => true,
@@ -474,6 +488,27 @@ describe('tenants · the export in a profile (T-17.10)', () => {
     ])
     expect(governance.rows.at(-1)).toMatchObject({ action: 'tenant.exported', outcome: 'success', detail: { profile: 'client' } })
     await server.close()
+  })
+
+  it('names the migrations of the container this installation has no file for, in the answer and once in the log', async () => {
+    const before = (global as any).log
+    const warned: string[] = []
+    ;(global as any).log = { w: true, warn: (message: string) => warned.push(message) }
+    try {
+      const known = [{ name: '0001_init', hash: 'h1' }]
+      for (const [applied, missing] of [
+        [known, []],
+        [[...known, { name: '0002_left', hash: 'h9' }], ['0002_left']]
+      ]) {
+        const { server } = build({ applied })
+        const res = await server.inject({ method: 'POST', url: `/tenants/${ACME.id}/exports`, payload: { profile: 'operator' } })
+        expect([res.statusCode, res.json().missingMigrations]).toEqual([200, missing])
+        await server.close()
+      }
+      expect(warned.filter((line) => line.includes('0002_left')).length).toBe(1)
+    } finally {
+      ;(global as any).log = before
+    }
   })
 
   it('fails the export, and leaves no folder, on a data layer that never runs pack', async () => {
@@ -1073,9 +1108,18 @@ describe('tenants · the restore of a package (T-17.4)', () => {
       'RESTORE_STRATEGY_MISMATCH'
     )
 
-    const ahead = build({ expected: '0000_initial' })
+    // Its last name is one this build knows, and the file before it is not: the names alone say nothing.
+    const ahead = build({ applied: [{ name: '0000_project', hash: 'p' }, { name: '0001_init', hash: 'h1' }] })
     const two = await exported(ahead.server)
-    expect(JSON.parse((await restore(ahead.server, { package: two, slug: 'b', founderPassword: PASSWORD })).body).code).toBe(
+    expect(JSON.parse((await restore(ahead.server, { package: two, slug: 'b', founderPassword: PASSWORD })).body)).toMatchObject({
+      code: 'RESTORE_SCHEMA_AHEAD',
+      message: /another content: 0000_project$/
+    })
+
+    // The same name with another content is another migration.
+    const edited = build({ applied: [{ name: '0001_init', hash: 'edited' }] })
+    const other = await exported(edited.server)
+    expect(JSON.parse((await restore(edited.server, { package: other, slug: 'b', founderPassword: PASSWORD })).body).code).toBe(
       'RESTORE_SCHEMA_AHEAD'
     )
 
@@ -1086,7 +1130,7 @@ describe('tenants · the restore of a package (T-17.4)', () => {
     expect(refused.statusCode).toBe(409)
     expect(JSON.parse(refused.body)).toMatchObject({ code: 'RESTORE_PACKAGE_UNAVAILABLE', message: /rag/ })
 
-    for (const { steps, server } of [strategy, ahead, parts]) {
+    for (const { steps, server } of [strategy, ahead, edited, parts]) {
       expect(steps).toEqual([])
       await server.close()
     }

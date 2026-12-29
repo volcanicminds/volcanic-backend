@@ -35,7 +35,14 @@ export interface PackageManifest {
   tenant: { name: string; slug: string }
   /** One per package, chosen at the export: the dump is what `pack` wrote for it, and the download sends it as it is. */
   profile: PackageProfile
+  /** The last migration of the container, for whoever reads the manifest; a restore decides on `migrations`. */
   schemaVersion: string | null
+  /**
+   * What the container had applied, in order, each with the SHA-256 of its file. A restore refuses
+   * the ones it does not have, or has with another content, and applies the ones missing here: two
+   * sets compare as sets, never by their last name.
+   */
+  migrations: { name: string; hash: string }[]
   strategy: TenantStrategy
   engine: string
   /** `schema` is the one the dump creates its tables in; null when it names none and loads into `public`. */
@@ -336,6 +343,10 @@ export async function openPackage(dir: string): Promise<{ manifest: PackageManif
   // The download sends the envelope by this field: a value it does not know is not read as either.
   if (manifest.profile !== 'client' && manifest.profile !== 'operator') {
     throw new PackageInvalidError(`${MANIFEST} names no profile, client or operator`)
+  }
+  // Read as an empty list, a missing one would let in a container ahead of this build.
+  if (!Array.isArray(manifest.migrations) || !manifest.migrations.every((m) => typeof m?.name === 'string' && typeof m.hash === 'string')) {
+    throw new PackageInvalidError(`${MANIFEST} does not say which migrations the container has applied`)
   }
   const envelope = readJson(path.join(dir, ENVELOPE)) as unknown as PackageEnvelope
   const digest = await sha256(path.join(dir, MANIFEST))
