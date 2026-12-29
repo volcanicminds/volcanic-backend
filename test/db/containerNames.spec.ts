@@ -79,13 +79,41 @@ describe('containers · the environment of pg_dump and psql (§6.4)', () => {
   })
 
   it('takes the encryption from the connection string, and from the operator when it says nothing', () => {
+    expect(toolEnvironment('postgres://u@h/d')).toMatchObject({ PGSSLMODE: 'verify-full', PGSSLROOTCERT: 'system' })
+    expect(toolEnvironment('postgres://u@h/d?sslmode=require&sslrootcert=/etc/ca.pem')).toMatchObject({ PGSSLMODE: 'verify-full', PGSSLROOTCERT: '/etc/ca.pem' })
+    expect(toolEnvironment('postgres://u@h/d?sslmode=no-verify')).not.toHaveProperty('PGSSLROOTCERT')
+    expect(toolEnvironment('postgres://u@h/d?require_auth=scram-sha-256&ssl_min_protocol_version=TLSv1.3&hostaddr=10.0.0.9')).toMatchObject({
+      PGREQUIREAUTH: 'scram-sha-256',
+      PGSSLMINPROTOCOLVERSION: 'TLSv1.3'
+    })
+    expect(toolEnvironment('postgres://u@h/d?hostaddr=10.0.0.9')).not.toHaveProperty('PGHOSTADDR')
+
+    process.env.PGSSLMODE = 'no-verify'
+    expect(toolEnvironment('postgres://u@h/d').PGSSLMODE).toBe('require')
+    process.env.PGSSLMODE = 'require'
     expect(toolEnvironment('postgres://u@h/d').PGSSLMODE).toBe('verify-full')
-    expect(toolEnvironment('postgres://u@h/d?sslmode=require&sslrootcert=/etc/ca.pem')).toMatchObject({ PGSSLMODE: 'require', PGSSLROOTCERT: '/etc/ca.pem' })
-    expect(toolEnvironment('postgres://u@h/d?ssl=true').PGSSLMODE).toBe('require')
-    expect(toolEnvironment('postgres://u@h/d?ssl=0').PGSSLMODE).toBe('disable')
-    // A word of `pg` alone, which `libpq` refuses to start with.
-    expect(toolEnvironment('postgres://u@h/d?sslmode=no-verify').PGSSLMODE).toBe('require')
+    delete process.env.PGSSLMODE
+    expect(toolEnvironment('postgres://u@h/d')).not.toHaveProperty('PGSSLMODE')
   })
+
+  // `pg` is asked, not described: what its client holds says whether the server is verified.
+  const spellings = ['ssl=true', 'ssl=1', 'ssl=0', 'ssl=false', 'ssl=no-verify', 'ssl=', 'sslnegotiation=direct', 'sslmode=&ssl=1']
+  for (const mode of ['disable', 'allow', 'prefer', 'require', 'verify-full', 'no-verify']) spellings.push(`sslmode=${mode}`, `uselibpqcompat=true&sslmode=${mode}`)
+  for (const spelling of spellings) {
+    it(`never encrypts a dump less than the pool: ${spelling}`, () => {
+      delete process.env.PGSSLMODE
+      const encryption = (url: string) => {
+        const { ssl } = new pg.Client({ connectionString: url }) as any
+        return !ssl ? 'none' : ssl.rejectUnauthorized === false ? 'unverified' : 'verified'
+      }
+      const url = `postgres://u@h/platform?${spelling}`
+      const modes: Record<string, string[]> = { none: ['disable'], unverified: ['prefer', 'require'], verified: ['verify-full'] }
+      expect(modes[encryption(url)]).toContain(toolEnvironment(url).PGSSLMODE)
+      // The database of a tenant is reached as the registry is.
+      expect(encryption(databaseUrl(url, 'tenant_acme'))).toBe(encryption(url))
+      expect(toolEnvironment(databaseUrl(url, 'tenant_acme')).PGSSLMODE).toBe(toolEnvironment(url).PGSSLMODE)
+    })
+  }
 
   // The tenant's database is reached with the same string, whatever form it has.
   const forms: [string, Record<string, string>][] = [

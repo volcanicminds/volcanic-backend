@@ -189,11 +189,13 @@ che possiede la tabella.
   - [x] DATA-19: l'esportazione non tocca colonne e valori che contengono il nome dello schema.
   - [ ] Esportazione, ripristino, svuotamento delle credenziali e distruzione provati su Postgres 18 in
     Docker, con i test che chiedono `DATABASE_URL`.
-  - 29 dicembre 2026: `test:lib` 975 prove verdi, `test:db` 346 (24 saltate, chiedono
+  - 29 dicembre 2026: `test:lib` 975 prove verdi, `test:db` 366 (24 saltate, chiedono
     `DATABASE_URL`), `test:migrations` 27 (22 saltate), `check-all` verde. Una distruzione interrotta in
     ogni punto si completa con la successiva, 460 pacchetti danneggiati non lasciano mai un tenant a
-    metà, e i 46 difetti piantati nel codice sono tutti colti dalle prove. Le due immagini non sono
+    metà, e i 50 difetti piantati nel codice sono tutti colti dalle prove. Le due immagini non sono
     state costruite.
+  - `pg_dump` e `psql` verificano il certificato del server quando lo fa il pool, quindi anche con
+    `sslmode=require`: con un'autorità privata serve `sslrootcert` o `PGSSLROOTCERT`.
   - Un `userManager` o `systemUserManager` proprio implementa `recordMfaCounter` con esito booleano, un
     `tenantManager` proprio `changeTenantStatus`, un provider dei dati proprio `withLock`, `whenIdle` e
     `containerExists`. `TenantLifecycle.destroy` gira dopo la cancellazione del contenitore e può

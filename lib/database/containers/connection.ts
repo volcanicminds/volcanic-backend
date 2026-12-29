@@ -14,8 +14,8 @@ const FROM_THE_MACHINE = ['PATH', 'HOME', 'TMPDIR', 'TZ', 'LANG', 'LANGUAGE', 'L
 
 /**
  * The `PG*` variables an operator may have set for this process, where the connection string says
- * nothing. `PGSERVICE` and `PGOPTIONS` stay out: a service file wins over the variables below, so
- * it would send the tools to another server than the one asked for.
+ * nothing. `PGSERVICE`, `PGHOSTADDR` and `PGOPTIONS` stay out: the first two win over the variables
+ * below, so they would send the tools to another server than the one asked for.
  */
 const FROM_THE_OPERATOR = [
   'PGHOST',
@@ -28,11 +28,22 @@ const FROM_THE_OPERATOR = [
   'PGSSLROOTCERT',
   'PGSSLCERT',
   'PGSSLKEY',
+  'PGSSLCRL',
+  'PGSSLCRLDIR',
+  'PGSSLMINPROTOCOLVERSION',
+  'PGSSLMAXPROTOCOLVERSION',
+  'PGGSSENCMODE',
+  'PGREQUIREAUTH',
+  'PGREQUIREPEER',
   'PGCHANNELBINDING',
   'PGCONNECT_TIMEOUT'
 ]
 
-/** The parameters of a connection string that `libpq` also reads from its environment. */
+/**
+ * The parameters of a connection string that `libpq` also reads from its environment. `sslmode` has
+ * a rule of its own (`encryptionOf`), and `hostaddr` stays out: `pg` ignores it, and the tools
+ * would reach another server than the pool.
+ */
 const PARAMETERS: Record<string, string> = {
   passfile: 'PGPASSFILE',
   options: 'PGOPTIONS',
@@ -42,12 +53,16 @@ const PARAMETERS: Record<string, string> = {
   target_session_attrs: 'PGTARGETSESSIONATTRS',
   channel_binding: 'PGCHANNELBINDING',
   gssencmode: 'PGGSSENCMODE',
-  sslmode: 'PGSSLMODE',
+  require_auth: 'PGREQUIREAUTH',
+  requirepeer: 'PGREQUIREPEER',
   sslnegotiation: 'PGSSLNEGOTIATION',
   sslrootcert: 'PGSSLROOTCERT',
   sslcert: 'PGSSLCERT',
   sslkey: 'PGSSLKEY',
-  sslcrl: 'PGSSLCRL'
+  sslcrl: 'PGSSLCRL',
+  sslcrldir: 'PGSSLCRLDIR',
+  ssl_min_protocol_version: 'PGSSLMINPROTOCOLVERSION',
+  ssl_max_protocol_version: 'PGSSLMAXPROTOCOLVERSION'
 }
 
 /** A connection string in its parts, decoded. An empty one is not in the string: the drivers and `libpq` have their own default. */
@@ -97,8 +112,8 @@ export function parseConnection(url: string): Connection {
   const parameters: Record<string, string> = {}
   for (const [name, value] of Object.entries(parsed)) {
     if (PARTS.includes(name) || value === null || value === undefined) continue
-    // `ssl` comes back as a boolean where the string says one.
-    if (typeof value === 'string' || typeof value === 'boolean') parameters[name] = String(value)
+    // `ssl` comes back as a boolean where the string says one, and `pg` reads `ssl=false` as a yes: `0` is its no.
+    if (typeof value === 'string' || typeof value === 'boolean') parameters[name] = typeof value === 'string' ? value : value ? '1' : '0'
   }
   for (const [given] of url.matchAll(ENCRYPTION)) for (const [name, value] of new URLSearchParams(given)) parameters[name] = value
 
@@ -129,10 +144,24 @@ export function databaseUrl(controlUrl: string, database: string): string {
   return `postgres://${account ? `${account}@` : ''}${address}${port ? `:${port}` : ''}/${encodeURIComponent(database)}${query ? `?${query}` : ''}`
 }
 
-/** `ssl` and `sslmode` as `libpq` spells them: `no-verify` is a word of `pg` alone, for what `libpq` calls `require`. */
-function encryptionOf({ ssl, sslmode }: Record<string, string>): string {
-  if (sslmode) return sslmode === 'no-verify' ? 'require' : sslmode
-  return ssl === 'true' ? 'require' : ssl === 'false' ? 'disable' : ''
+/** The modes `libpq` and `pg` both know, which `pg` takes as `libpq` does under `uselibpqcompat=true` alone. */
+const MODES = ['prefer', 'require', 'verify-ca', 'verify-full']
+
+/**
+ * The `sslmode` that gives the tools the encryption the pool has, never a weaker one: a dump is every
+ * row of a tenant. The words do not mean the same to the two. `pg` checks the certificate and the
+ * name of the server under every mode but `disable` and `no-verify`, while `libpq` checks neither
+ * under `require`. Empty when the string says nothing.
+ */
+function encryptionOf({ ssl, sslmode, sslnegotiation, sslrootcert, sslcert, sslkey, uselibpqcompat }: Record<string, string>): string {
+  const compatible = uselibpqcompat === 'true'
+  if (sslmode === 'disable') return 'disable'
+  if (sslmode === 'no-verify' && !compatible) return 'require'
+  if (sslmode) return compatible && MODES.includes(sslmode) ? sslmode : 'verify-full'
+  if (sslrootcert || sslcert || sslkey) return 'verify-full'
+  if (ssl === undefined) return sslnegotiation === 'direct' ? 'verify-full' : ''
+  if (ssl === '' || ssl === '0') return 'disable'
+  return ssl === 'no-verify' ? 'require' : 'verify-full'
 }
 
 /** The whole environment of `pg_dump` and `psql`: the machine's, and the server of `url` when there is one to reach. */
@@ -155,6 +184,10 @@ export function toolEnvironment(url?: string): NodeJS.ProcessEnv {
   set('PGPASSWORD', password)
   set('PGDATABASE', databaseOf(url))
   for (const [name, value] of Object.entries(parameters)) if (Object.hasOwn(PARAMETERS, name)) set(PARAMETERS[name], value)
-  set('PGSSLMODE', encryptionOf(parameters))
+  // `pg` reads the variable with the words of the string, and knows no other.
+  const fromTheOperator = [...MODES, 'no-verify'].includes(env.PGSSLMODE ?? '') ? encryptionOf({ sslmode: env.PGSSLMODE! }) : ''
+  set('PGSSLMODE', encryptionOf(parameters) || fromTheOperator)
+  // `libpq` looks for the authorities in a file of the user, `pg` trusts the public ones: `system` are those.
+  if (env.PGSSLMODE === 'verify-full') env.PGSSLROOTCERT ??= 'system'
   return env
 }

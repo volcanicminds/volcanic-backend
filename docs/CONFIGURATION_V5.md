@@ -134,7 +134,7 @@ where it is used without passing through the configuration at all.
 | Variable | Default | Meaning | Lands in |
 |---|---|---|---|
 | `CONTROL_ENGINE` | `postgres` | engine of the control plane | `control.engine` |
-| `DATABASE_URL` | unset | control plane connection, in any form `node-postgres` accepts: `postgres://`, or a socket (`postgres://user:pw@/db?host=/var/run/postgresql`, `socket:/path?db=name`). `pg_dump` and `psql` get the same one, with `sslmode=no-verify`, which they do not know, as `require`. Wins over the discrete variables | `control.url` |
+| `DATABASE_URL` | unset | control plane connection, in any form `node-postgres` accepts: `postgres://`, or a socket (`postgres://user:pw@/db?host=/var/run/postgresql`, `socket:/path?db=name`). `pg_dump` and `psql` get the same one, with the `sslmode` that gives them the encryption of the pool: `node-postgres` verifies the server under every mode but `disable` and `no-verify`, so `ssl=true` and `sslmode=require` reach them as `verify-full` and `no-verify` as `require`. They trust the public authorities (`PGSSLROOTCERT=system`, PostgreSQL 16 or later) unless `sslrootcert` or `PGSSLROOTCERT` names a file: `NODE_EXTRA_CA_CERTS` does not reach them. Wins over the discrete variables | `control.url` |
 | `DB_HOST` `DB_PORT` `DB_USERNAME` `DB_PASSWORD` `DB_NAME` | `127.0.0.1` `5432` `vminds` `vminds` `vminds` | discrete form, Postgres only | no key: read by the Postgres adapter, and only when `control.url` is empty |
 | `DB_SCHEMA` | `public` | Postgres schema of the control plane | `control.schema` |
 | `DB_POOL_MAX` | `10` | control plane pool size | `control.pool.max` |
