@@ -6,7 +6,8 @@ import type { ExportedArtifact, PackageProfile, Tenant, TenantHandle, TenantLife
 //
 // Each runs inside the route that drives the moment, in the order given to `start()`, and its
 // failure is the route's failure, named with the package: an export that left a package's data
-// out, or a destruction that left it behind, would report a success that is not one.
+// out, or a destruction that left it behind, would report a success that is not one. `destroy` is
+// the one whose failure does not stop the others: they all run, and the route reports what is left.
 //
 
 const NAME = /^[A-Za-z0-9_-]+$/
@@ -50,24 +51,6 @@ export async function createInPackages(
     started.push(lifecycle)
     await named(lifecycle, 'create', () => lifecycle.create!(place, handle))
   }
-}
-
-/**
- * Undoes a creation that failed: every package that started, last first. Never throws, because it
- * runs on the way out of a failure that is the one to report; returns the messages of what could
- * not be undone, for the caller to say out loud.
- */
-export async function undoPackages(started: readonly TenantLifecycle[], place: TenantPlace): Promise<string[]> {
-  const failures: string[] = []
-  for (const lifecycle of [...started].reverse()) {
-    if (!lifecycle.destroy) continue
-    try {
-      await named(lifecycle, 'destroy', () => lifecycle.destroy!(place))
-    } catch (error) {
-      failures.push((error as Error).message)
-    }
-  }
-  return failures
 }
 
 /**
@@ -172,9 +155,25 @@ export async function restoreInPackages(
   }
 }
 
-/** Runs every `destroy`, in order, and stops at the first failure: the tenant is then still there to destroy again. */
-export async function destroyInPackages(lifecycles: readonly TenantLifecycle[], place: TenantPlace): Promise<void> {
+/**
+ * Runs every `destroy`, in order, whatever the others did. Never throws: the container is gone by
+ * then, or a failure that is the one to report is on its way out. Returns the messages of what
+ * could not be removed, for the caller to say out loud; `destroy` is idempotent, so running all of
+ * them again completes it.
+ */
+export async function destroyInPackages(lifecycles: readonly TenantLifecycle[], place: TenantPlace): Promise<string[]> {
+  const failures: string[] = []
   for (const lifecycle of lifecycles) {
-    if (lifecycle.destroy) await named(lifecycle, 'destroy', () => lifecycle.destroy!(place))
+    if (!lifecycle.destroy) continue
+    try {
+      await named(lifecycle, 'destroy', () => lifecycle.destroy!(place))
+    } catch (error) {
+      failures.push((error as Error).message)
+    }
   }
+  return failures
 }
+
+/** Undoes a creation or a restore that failed: every package that started, last first. */
+export const undoPackages = (started: readonly TenantLifecycle[], place: TenantPlace): Promise<string[]> =>
+  destroyInPackages([...started].reverse(), place)

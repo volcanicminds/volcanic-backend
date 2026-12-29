@@ -386,10 +386,13 @@ build with tenants; without them the data is the platform's, and its backup the 
 | Method | Path | Auth | Notes |
 |---|---|---|---|
 | POST | `/exports` | role `admin`, `freshAuth` | writes a `client` package of this tenant in the tenant plane's slot (§6.3) and answers as `POST /tenants/:id/exports`. 409 `EXPORT_IN_PROGRESS` while another export of this slot runs; 429 `EXPORT_QUOTA_EXCEEDED` with `Retry-After` past `TENANT_EXPORT_MAX` exports in `TENANT_EXPORT_WINDOW` seconds |
+| GET | `/exports` | role `admin` | the `client` packages of this tenant on the server, the newest first, in the shape of `GET /tenants/:id/exports` (§6.3) |
 | GET | `/exports/:package` | role `admin`, `freshAuth` | the package as one tar file (§6.3). A package of another tenant, an `operator` package and an unknown name all answer 404 |
 
-A session older than `STEP_UP_MAX_AGE` gets 403 `STEP_UP_REQUIRED` (§2.6); an impersonation and an
-integration token get `STEP_UP_NOT_AVAILABLE`, so they do not export.
+On the two routes with `freshAuth`, a session older than `STEP_UP_MAX_AGE` gets 403
+`STEP_UP_REQUIRED` (§2.6); an impersonation and an integration token get `STEP_UP_NOT_AVAILABLE`, so
+they neither export nor download. The list asks for no fresh proof: it holds names, dates and sizes,
+and no data.
 
 ---
 
@@ -530,13 +533,14 @@ Both routes answer:
 | GET | `/tenants` | `tenants:read` | Magic Query over the registry |
 | GET | `/tenants/:id` | `tenants:read` | |
 | POST | `/tenants` | `tenants` | creates the container, applies the tenant migration set, seeds the admin |
-| PUT | `/tenants/:id` | `tenants` | |
+| PUT | `/tenants/:id` | `tenants` | body: `name` and `config`, one of them at least (an empty body is a 400). Any other field is a 400: the slug, the locator, the strategy and the engine are fixed at creation, and the status has its own routes |
 | POST | `/tenants/:id/suspend` | `tenants` | **new**: explicit, instead of a `status` field edited by hand |
-| POST | `/tenants/:id/restore` | `tenants` | |
+| POST | `/tenants/:id/restore` | `tenants` | back to `active` from every status but `destroyed`, `destroying` and `moving` included when the operation that wrote them is gone (§6.6). 409 `TENANT_BUSY` while it runs, 409 `TENANT_CONTAINER_GONE` when the container is not there: request the destruction instead, which completes it |
 | DELETE | `/tenants/:id` | `tenants` | soft-deletes **the registry row only**. The response says so explicitly |
 | GET | `/tenants/migrations` | `migrations` | which container is at which schema version |
 | POST | `/tenants/:id/migrate` | `migrations` | applies the pending migrations to one container |
-| POST | `/tenants/:id/exports` | role `system:admin`, `freshAuth` | body: `{ profile }`, `client` or `operator`, **required** (400 `EXPORT_PROFILE_REQUIRED`). Writes the tenant's package in that profile, in the control plane's slot (§6.3), and answers `{ tenant, package, manifestSha256, signed, bytes, schemaVersion, profile, artifacts: [{ name, bytes }] }`, never a path on the server; `signed: false` without `PACKAGE_SIGNING_KEY`, and no instance restores that package. A package of `tenantLifecycles` that fails removes the whole package, and the export fails. 409 `EXPORT_IN_PROGRESS` while another export of this slot runs |
+| POST | `/tenants/:id/exports` | role `system:admin`, `freshAuth` | body: `{ profile, move? }`, `profile` `client` or `operator`, **required** (400 `EXPORT_PROFILE_REQUIRED`). `move: true`, with `operator` only, takes the tenant out of service first and leaves it out (§6.5). Writes the tenant's package in that profile, in the control plane's slot (§6.3), and answers `{ tenant, package, manifestSha256, signed, bytes, schemaVersion, profile, artifacts: [{ name, bytes }] }`, never a path on the server; `signed: false` without `PACKAGE_SIGNING_KEY`, and no instance restores that package. A package of `tenantLifecycles` that fails removes the whole package, and the export fails. 409 `EXPORT_IN_PROGRESS` while another export of this slot runs |
+| GET | `/tenants/:id/exports` | role `system:admin` | every package of this tenant on the server, in both profiles, a destroyed tenant's included (§6.3) |
 | GET | `/tenants/:id/exports/:package` | role `system:admin`, `freshAuth` | the package as one tar file, in the profile its export chose, checked against its manifest first (§6.3) |
 | POST | `/tenants/import` | role `system:admin` | a new tenant from a package (§6.4) |
 | POST | `/tenants/:id/move` | role `system:admin` | records that the tenant moved (§6.5) |
@@ -549,6 +553,10 @@ Both routes answer:
 | GET | `/tenants/:id/identity-providers/:key` | `tenants` | with `hasClientSecret`, never the secret |
 | PUT | `/tenants/:id/identity-providers/:key` | `tenants` | `config` replaced whole; `clientSecret` absent keeps the stored one, `null` removes it |
 | DELETE | `/tenants/:id/identity-providers/:key` | `tenants` | removes the row and its secret |
+
+Every route here that writes reads its fields from the body alone. A query string lands in proxy and
+access logs, and a link somebody follows must ask for nothing: fields given there are ignored, and
+the answer is the one of a body without them.
 
 A tenant whose data was destroyed (§6.2) keeps its row with `status: 'destroyed'`, as the record of
 the destruction. Update, suspend, restore, delete, export, move and a new destruction request answer
@@ -563,8 +571,15 @@ Body: `{ name, slug, strategy, engine, locator?, config?, admin: { email, passwo
 - `config.account_creation` is `{ allowed: [...] }` and nothing else: the modes this tenant alone
   may choose from (§2.5), stored in their order; anything else is 400 `ACCOUNT_CREATION_INVALID`,
   on creation and on `PUT /tenants/:id` alike.
+- `slug` is at most 56 characters: the locator derived from it is `tenant_` and the slug, and a
+  Postgres name holds 63. A longer one is a 400, on creation and on import.
 - `locator` absent is derived from the slug, then sanitised. If the sanitised value differs from
-  a value the caller **did** send, the response is 400.
+  a value the caller **did** send, the response is 400 `TENANT_LOCATOR_INVALID`. So is a locator
+  that is not lowercase (`^[a-z_][a-z0-9_]{0,62}$`), a name the platform keeps for itself (the
+  control schema, the control database, `public`, `postgres`, `vm_package`, whatever starts with
+  `vm_scratch_` or `pg_`), a reserved word of SQL, or the name of a table or of a column of the
+  tenant's container.
+- `admin.password` follows the password rule (§2.1), like every password the platform sets.
 - `admin.adminConfirmed` defaults to **`true`** on this route: a tenant whose administrator
   cannot log in is not provisioned, it is broken. `POST /auth/register` keeps
   creating unconfirmed users: they are different paths with different meanings.
@@ -586,10 +601,14 @@ Body: `{ name, slug, strategy, engine, locator?, config?, admin: { email, passwo
 
 **Phase 1** — `POST /tenants/:id/destruction-request`
 
-Response: `{ requestId, expiresAt, factor, preview: { locator, sizeBytes, rowCounts, lastExportAt } }`
-plus a one-time `token`, returned **once** and never stored (only its SHA-256 is kept). `factor`
-names the second factor phase 2 will ask for: `{ method: 'totp' }`, or
+Response: `{ requestId, expiresAt, factor, preview: { locator, sizeBytes, rowCounts, lastExportAt,
+containerGone } }` plus a one-time `token`, returned **once** and never stored (only its SHA-256 is
+kept). `factor` names the second factor phase 2 will ask for: `{ method: 'totp' }`, or
 `{ method: 'email-otp', destination }` with the masked address the code was sent to.
+
+`containerGone: true` says that the container is not there: an earlier destruction dropped it, or
+somebody removed it by hand. The size is 0 and `rowCounts` is empty, and phase 2 completes what is
+left (below).
 
 **Phase 2** — `DELETE /tenants/:id/data`
 
@@ -600,36 +619,58 @@ the path lands in proxy access logs, browser history and tracing systems.
 - `otp` is the operator's **TOTP MFA code** when they have MFA enabled; when they do not, phase 1
   sends a six-digit code to their address on file through `challengeDeliveryManager`, with
   `purpose: 'destruction'` and `tenantId` naming the tenant, and that code is what goes here. The
-  code lives as long as the request, is stored only as an HMAC keyed by the token, and allows
-  `AUTH_OTP_MAX_ATTEMPTS` tries (5 by default); a wrong one answers `DESTRUCTION_OTP_INVALID` with
-  `remaining` in the body, as a login does, and past the last only a new phase 1 helps. The factor
-  is fixed at phase 1: a request opened for an emailed code does not take a TOTP, nor the reverse.
-  Without MFA and without a delivery, or when the delivery fails, phase 1 answers 503
-  `DESTRUCTION_FACTOR_NOT_AVAILABLE` and hands out no token. MFA is the preferred path.
-- The framework **exports first**, an `operator` package outside the slots (§6.3, §6 of
+  code lives as long as the request and is stored only as an HMAC keyed by the token. Either factor
+  allows `AUTH_OTP_MAX_ATTEMPTS` tries (5 by default), counted on the request; a wrong one answers
+  `DESTRUCTION_OTP_INVALID` with `remaining` in the body, as a login does, and past the last the
+  request is spent and only a new phase 1 helps. The factor is fixed at phase 1: a request opened
+  for an emailed code does not take a TOTP, nor the reverse. Without MFA and without a delivery, or
+  when the delivery fails, phase 1 answers 503 `DESTRUCTION_FACTOR_NOT_AVAILABLE` and hands out no
+  token. MFA is the preferred path.
+- The tenant **leaves service first** (§6.6): its row turns `destroying` in the transaction that
+  records the intent, and the requests already on the container are waited for. What a user was told
+  is saved is in the export.
+- The framework **exports before it removes anything**, an `operator` package outside the slots (§6.3, §6 of
   `docs/SCHEMA_V5.md`). If the export fails, or produces an empty file, the destruction does not
   happen.
-- The event is written **before** execution, with the export reference.
-- What the packages keep outside the container is exported with it, then removed before the
-  container is dropped, each package in order; one that cannot remove its part stops the
-  destruction with the container still there, so it can be run again.
-- The tenant's own identity providers (`identity_provider`, with their client secrets) are removed
-  before the container is dropped; the registry row, the impersonation log and the destruction
-  record stay, because they are the platform's audit.
-- The tenant's uploads, finished or not, are removed from the transfer manager's store, which every
-  tenant shares, before the container is dropped; the record counts them (`uploads`). A store that
-  cannot remove them stops the destruction with the container still there, as a package does.
-- The registry row is marked `status: 'destroyed'` once the container is gone, and stays.
+- The request is spent **before** execution, with the export reference.
+- **The container is dropped first**, and what the tenant has outside it is removed after: its own
+  identity providers (`identity_provider`, with their client secrets), its uploads, finished or not,
+  in the transfer manager's store, which every tenant shares (the record counts them, `uploads`),
+  and what each package of `tenantLifecycles` keeps, exported with the container. In the other order
+  a drop that fails would leave a tenant with its data and without the rest.
+- Each of these removals runs even when one before it failed. If one fails the answer is 500
+  `DESTRUCTION_INCOMPLETE`, the row stays `destroying`, and the failure in the governance log names
+  in `left` what remains: `identityProviders`, `uploads`, `packages`.
+- The registry row is marked `status: 'destroyed'` once nothing is left, and stays, with the
+  impersonation log and the destruction record: they are the platform's audit.
+- **A destruction that did not finish is completed by a new one**, both phases and the second factor
+  included. If the container is still there it runs whole, from the export; if it is gone it exports
+  nothing, removes what is left and marks the row, with `exportRef` and `manifestSha256` null: the
+  package is the one the governance log names on the first attempt. A `moved` tenant whose container
+  somebody removed by hand is destroyed the same way.
 - Idempotent: calling it again on a destroyed tenant, or on one whose row is gone, answers 200 with
   `alreadyDestroyed: true`.
 
+Before the drop a failure gives the tenant back the status it had; from the drop on it never does,
+and neither does a failure after which nobody can say whether the container is there (§6.6).
+
 Failure modes and their codes: `DESTRUCTION_TOKEN_INVALID`, `DESTRUCTION_SLUG_MISMATCH`,
-`DESTRUCTION_OTP_INVALID`, `DESTRUCTION_EXPORT_FAILED`, and on phase 1
-`DESTRUCTION_FACTOR_NOT_AVAILABLE`. An expired, spent or unknown token, and one opened by another
+`DESTRUCTION_OTP_INVALID`, `DESTRUCTION_EXPORT_FAILED`, `DESTRUCTION_INCOMPLETE` (the drop started
+and the destruction did not finish), `TENANT_BUSY` (another operation holds the tenant, or its
+requests did not end in time), and on phase 1 `DESTRUCTION_FACTOR_NOT_AVAILABLE`. A data layer that
+cannot say whether a container is there (`containerExists`) cannot destroy: both phases answer 503
+`DESTRUCTION_NOT_AVAILABLE`.
+Every refusal of phase 2 leaves a `tenant.destroyed` failure in the governance log, with its reason.
+Where the project keeps the `rateLimit` plugin on, each phase allows 10 requests per minute and
+address. An expired, spent or unknown token, and one opened by another
 operator, all answer `DESTRUCTION_TOKEN_INVALID`: the remedy is the same, a new phase 1.
 
 The `exportRef` of a destruction is the name of the package it wrote: after the destruction it is
-the only place where the tenant's identity providers remain (§6.3).
+the only place where the tenant's identity providers remain (§6.3). A destruction that stops after
+its export leaves that package in the export directory, named in the failure's `exportRef`, and the
+new destruction writes another when the container is still there. Neither has a slot, so no export
+and no cleanup removes them: the operator who completes the destruction deletes by hand the ones
+that are not needed.
 
 ### 6.3 The package of a tenant
 
@@ -654,14 +695,19 @@ short by a rotation is asked again. The tenant plane's exports are counted on th
 after the lock is taken: `TENANT_EXPORT_MAX` (3 by default) in `TENANT_EXPORT_WINDOW` seconds (an
 hour by default), every one that started, failed ones included; past the quota the answer is 429
 `EXPORT_QUOTA_EXCEEDED` with `Retry-After`. The control plane's exports neither count nor consume
-it. Where the project keeps the `rateLimit` plugin on, the four export and download routes allow
+it. Where the project keeps the `rateLimit` plugin on, the six export, list and download routes allow
 ten times the quota per minute and address, a flood guard with no variable of its own.
+
+An export needs `pg_dump` and `psql` on the server's machine, `pg_dump` no older than the database:
+without them it fails with `EXPORT_TOOL_MISSING`, any other failure is `EXPORT_FAILED`, and both
+leave no package. A destruction exports first, so a production image without the PostgreSQL client
+can destroy no tenant either: 409 `DESTRUCTION_EXPORT_FAILED`.
 
 | File | Holds |
 |---|---|
-| `tenant.sql` | the dump of the container, without credentials. Under `schema` it names `vm_package` instead of the locator |
+| `tenant.sql` | the dump of the container, without credentials. Under `schema` it names `vm_package` instead of the locator, except in the text of a function that spells the locator out (§6.4) |
 | `tenant.<name>` | what each package of `tenantLifecycles` keeps outside the container, a file or a folder |
-| `manifest.json` | the profile, every file above with its bytes and SHA-256, the schema version, the strategy and engine, the rows per table, and for each package what it says of itself (`describe`) and whether a restore has to `unpack` it |
+| `manifest.json` | the profile, every file above with its bytes and SHA-256, the schema version, the strategy and engine, the rows per table, the names of the functions tied to the container's name (`dump.boundFunctions`, §6.4), and for each package what it says of itself (`describe`) and whether a restore has to `unpack` it |
 | `envelope.json` | the operator's part: the registry row and the tenant's identity providers, bound to the manifest by its hash and signed with the platform key |
 
 The manifest is the customer's: it names no tenant id, no locator and no path of the server. The
@@ -690,10 +736,30 @@ whether a restore has to encrypt again what it wrote in clear (`unpack`, §6.4).
 value encrypted with the backend's `encrypt()` travels as it is, and opens neither for the customer
 nor on a machine with another key.
 
-The raw dump never reaches a disk: it is loaded into a scratch container, emptied of credentials
-there, handed to each `pack`, its rows counted, and dumped to the package. That file is then loaded
-into a second scratch container and its rows counted against the first; a dump that does not load
-back to the same rows fails the export. A `pack` that throws fails it too.
+The raw dump never reaches a disk: it is loaded into a scratch database, where Postgres itself
+renames the schema to `vm_package` (`ALTER SCHEMA ... RENAME TO`; the text of a dump is never
+rewritten), emptied of credentials there, handed to each `pack`, its rows counted, and dumped to the
+package. That file is then loaded into a second scratch database and its rows counted against the
+first; a dump that does not load back to the same rows fails the export. A `pack` that throws fails
+it too.
+
+What this costs, under both strategies: the role of the data layer needs `CREATEDB`; each export
+holds two temporary databases of the size of the container, one after the other; an extension the
+container uses is created there as well, so the role must be able to create it, or `template1` must
+hold it. A database called `vm_scratch_*` with no export running was left by a process that died, and
+can be dropped. `pg_dump` and `psql` receive the connection from their environment, never as an
+argument, and that environment holds nothing else of the server's: no signing key and no secret.
+The package folders have mode `0700` and their files `0600`. The export directory is created with
+mode `0700` too; when it exists already and other accounts of the machine can enter it, a start with
+tenants logs a WARN and leaves its mode as it is.
+
+`GET /tenants/:id/exports` and, for the tenant's administrator, `GET /exports` list what is on the
+server, read from the manifests: `[{ package, createdAt, bytes, profile, schemaVersion, slot, signed,
+state }]`, `createdAt` with its zone, `slot` `null` for the package of a destruction. `state` is
+`ready` when every file of the manifest is there with the size it records, `damaged` otherwise, a
+manifest that holds no list of files included (its `bytes` are 0); the hashes are checked by the
+download, which refuses a damaged package with 422 `RESTORE_PACKAGE_INVALID`. A package still being
+written is in no list. An export whose answer was lost to a closed page is found here.
 
 `GET /tenants/:id/exports/:package` answers the package as `application/x-tar` (POSIX ustar, one
 folder named after the package), in the profile its export chose and no other: a `client` package
@@ -733,19 +799,43 @@ In order, each refusal before anything is built:
 |---|---|---|
 | 503 | `RESTORE_NOT_AVAILABLE` | the data layer cannot restore (PGlite has no server for `psql`), cannot renew the integration tokens, or holds no key to verify with (neither `PACKAGE_SIGNING_KEY` nor `PACKAGE_VERIFY_KEYS`) |
 | 404 | `RESTORE_PACKAGE_INVALID` | no package with that name |
-| 422 | `RESTORE_PACKAGE_INVALID` | a file differs from the manifest, a file is not listed, a link, a package part that is not one of its files, or an envelope of another manifest |
+| 422 | `RESTORE_PACKAGE_INVALID` | a manifest with no list of files, a file differs from the manifest, a file is not listed, a link, a package part that is not one of its files, or an envelope of another manifest |
 | 422 | `RESTORE_SIGNATURE_INVALID` | the envelope is unsigned, signed with a key this instance does not hold, or changed after the signature |
 | 409 | `RESTORE_PROFILE_MISMATCH` | the package was exported in the `client` profile |
 | 409 | `RESTORE_STRATEGY_MISMATCH` | the package was made under another strategy |
 | 409 | `RESTORE_SCHEMA_AHEAD` | the package is at a schema version this build does not have |
 | 409 | `RESTORE_PACKAGE_UNAVAILABLE` | a package of `tenantLifecycles` kept a part this build cannot restore, or asks for an `unpack` this build does not have |
 | 400, 503 | the codes of a creation | the tenant's configuration breaks a policy of this deployment (§6.1) |
+| 409 | `RESTORE_LOCATOR_BOUND` | functions of the package name the container it was made from, and the restore gives it another locator (below); the message lists them |
 | 409 | `TENANT_EXISTS`, `TENANT_LOCATOR_TAKEN` | as on a creation |
+
+**A function that spells out its container's name does not survive a restore under another one.**
+The tables, the views, the defaults and the constraints follow the renamed schema, because the
+catalog holds them by reference. The body of a function is text: `insert into tenant_acme.audit`
+goes on writing in `tenant_acme`, which on the same server is another tenant's data. An export lists
+in `dump.boundFunctions` the functions whose body, or whose `SET` clauses, hold the locator as a
+name, quoted or not. An export and a destruction are never refused for this, and neither is a
+restore under the same `locator`, which is free where the tenant was destroyed or on another server.
+Under any other the answer is `RESTORE_LOCATOR_BOUND`. A name inside a comment or a string is
+reported as well; a name put together at run time is not found. Under `container` a tenant is a
+database whose tables sit in `public`, and nothing is tied to its name.
+
+Two ways to write a function that survives:
+
+- a body in standard SQL, which Postgres stores by reference:
+  `create function total() returns bigint language sql begin atomic select count(*) from audit; end`;
+- in `plpgsql`, the schema taken from where the function runs. In a trigger:
+  `execute format('insert into %I.audit values ($1)', tg_table_schema) using new.id`.
+
+`set search_path = tenant_acme` on the function is a name like any other, and is reported.
 
 Then the container is created from the dump, which goes through the same reader as an export: a
 line `psql` would run on the machine (a meta-command outside the data) is refused with
-`RESTORE_INTEGRITY_FAILED`, and so is a dump whose rows differ from the manifest's. The
-credentials are emptied again, in case the package was written by hand. The migrations bring the
+`RESTORE_INTEGRITY_FAILED`, which gives the number of the line, and so is a dump whose rows differ
+from the manifest's. The reader does not tell the text of a function from the rest of the dump: no
+line of it may start with a backslash.
+
+The credentials are emptied again, in case the package was written by hand. The migrations bring the
 container to this build's version; each package whose `pack` wrote values in clear runs its
 `unpack`, which encrypts them again with this machine's key; every integration token gets a new `external_id`, so no bearer
 issued before the restore authenticates (`POST /token/:id/reissue` shows a new one), and each
@@ -771,16 +861,57 @@ SQL, so it lives where `JWT_SECRET` lives, and it meets the same strength check 
 
 ### 6.5 Move
 
-`POST /tenants/:id/move`, body `{ destination, package }`. The tenant turns `status: 'moved'`
-with `movedTo: destination`, and no longer resolves requests; its container stays. `package` must
+Two calls. `POST /tenants/:id/exports` with `{ profile: 'operator', move: true }` takes the tenant
+out of service (§6.6), writes the package and leaves the row `moving`: nothing is written after the
+dump. Then `POST /tenants/:id/move`, body `{ destination, package }`, turns it `status: 'moved'`
+with `movedTo: destination`; the tenant resolves no request and its container stays. `package` must
 be a package exported from this tenant, or 409 `TENANT_PACKAGE_MISMATCH`, in the `operator`
-profile, the one the destination restores, or 409 `RESTORE_PROFILE_MISMATCH`. The event `tenant.moved`
+profile, the one the destination restores, or 409 `RESTORE_PROFILE_MISMATCH`. A tenant that is not
+`moving` answers 409 `TENANT_NOT_MOVING`, and a package made before the tenant left service 409
+`TENANT_PACKAGE_STALE`: it may miss what was written after. The state of the tenant is read again
+once the package is checked, under the lock of its operations: 409 `TENANT_BUSY` while another one
+runs. A second export with `move: true` starts from the `moving` row and writes nothing on it, so
+the package made before it stays good, and stays there if the second fails. The event `tenant.moved`
 records the destination, the package and the manifest hash. The move writes no export of its own:
 it names a package of the control plane's slot, which a later export may replace, because by then
 the tenant has arrived and its container stays until a destruction exports it again.
 `POST /tenants/:id/restore` makes the
 tenant active again and clears `movedTo`. The destination restores the package only if it holds
 the source's signing key, as its own `PACKAGE_SIGNING_KEY` or in `PACKAGE_VERIFY_KEYS`.
+
+### 6.6 A tenant out of service
+
+The export of a destruction and the export of a move are the last to read the container, so the
+tenant serves nobody while they run. The row turns `destroying` or `moving` in the transaction that
+records the intent: requests are answered as for a suspended tenant (404 `TENANT_NOT_FOUND`), and
+`withTenant`, the schedules and the uploads refuse it. The operator's list shows the state. The
+requests already on the container are waited for, up to `TENANT_DRAIN_TIMEOUT` seconds (30 by
+default); past it the work does not start, the row gets its status back and the answer is 409
+`TENANT_BUSY`. Meanwhile an update, a suspension, a deletion and a second operation on the same
+tenant answer 409 `TENANT_BUSY` too.
+
+A request holds its container until its answer is over and its handler has settled, whichever comes
+last: a client that closes the page does not stop the handler, and the wait counts it. A handler
+that never settles keeps the container busy until the process ends.
+
+A failure before the container is dropped gives the row the status it had, and the failure in the
+governance log says why. Three cases are left to an operator:
+
+- **the process died halfway.** The row stays `destroying` or `moving`, and the governance log holds
+  an intent with no outcome, whose `detail.from` is the status the tenant had.
+  `POST /tenants/:id/restore` makes it active again (409 `TENANT_BUSY` says the operation is still
+  running), or a new destruction, or a new export with `move: true`, starts from there;
+- **the drop started and the destruction did not finish.** The row stays `destroying`, and the
+  failure carries `exportRef` and `containerDropped`: `true` when the container is gone, `false` when
+  it is still there, `null` when the data layer could not say. Request the destruction again: it
+  completes this one (§6.2). With the container gone, `POST /tenants/:id/restore` answers 409
+  `TENANT_CONTAINER_GONE`; the data, if it is wanted, comes back as a new tenant from the package;
+- **the container is missing and no destruction dropped it**, removed by hand from a tenant in
+  service. The destruction answers 409 `DESTRUCTION_EXPORT_FAILED`, since there is nothing to export,
+  and the row stays `destroying`; a second request completes it, and leaves no package.
+
+The wait covers the requests of the process that answers. With several instances, suspend the tenant
+first, wait for the longest request to end, then destroy or move it.
 
 ---
 
@@ -866,11 +997,11 @@ may be a database driver's; the log has both.
 
 | Status | When |
 |---|---|
-| 400 | malformed request, invalid query, missing tenant, sanitisation mismatch |
+| 400 | malformed request, invalid query, missing tenant, sanitisation mismatch; `REQUEST_ABANDONED` for a client that left before its request was read, which only the log and the `onError` hooks see |
 | 401 | missing or invalid credentials, uniformly (§2.1) |
 | 403 | valid identity, insufficient scope, role or capability; expired password; a `freshAuth` route with a stale session (`STEP_UP_REQUIRED`, `STEP_UP_NOT_AVAILABLE`, §2.6) |
 | 404 | the addressed resource does not exist **in the caller's container** |
-| 409 | optimistic lock conflict, or an operation already in progress (fleet migration lock, `EXPORT_IN_PROGRESS`) |
+| 409 | optimistic lock conflict, or an operation already in progress (fleet migration lock, `EXPORT_IN_PROGRESS`, `TENANT_BUSY`) |
 | 429 | rate limit, or the export quota of a tenant (`EXPORT_QUOTA_EXCEEDED`, with `Retry-After`) |
 | 500 | unexpected. Message and code hidden when `HIDE_ERROR_DETAILS` is on (`INTERNAL_ERROR`) |
 

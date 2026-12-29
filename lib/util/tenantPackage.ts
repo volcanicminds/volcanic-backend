@@ -39,7 +39,13 @@ export interface PackageManifest {
   strategy: TenantStrategy
   engine: string
   /** `schema` is the one the dump creates its tables in; null when it names none and loads into `public`. */
-  dump: { file: string; schema: string | null; rowCounts: Record<string, number> }
+  dump: {
+    file: string
+    schema: string | null
+    rowCounts: Record<string, number>
+    /** Names of the functions whose text names the container; not one of them follows a restore under another locator. */
+    boundFunctions: string[]
+  }
   /**
    * Every package of `tenantLifecycles` at export time; `file` is null for one that keeps nothing
    * outside the container, `unpack` true for one whose `pack` left values to encrypt again.
@@ -139,22 +145,29 @@ export function verifyEnvelope(envelope: PackageEnvelope): void {
   }
 }
 
+const OWNER_DIR = 0o700
+const OWNER_FILE = 0o600
+
 export const exportRoot = (): string => path.resolve(global.config?.options?.export_directory || './data/exports')
 
 /**
  * Creates the folder of a new package and answers its name. Built from the slug, the version, the
  * instant and a random suffix, never from a request; `mkdir` without `recursive` on the last
  * segment, so two exports never share a folder, in the same millisecond either.
+ *
+ * Everything in it is a customer's data: the folder, and the root when it is created here, are the
+ * server's user's alone, and the seal takes the files with them. A root that exists keeps its mode,
+ * which is a volume's or an operator's choice.
  */
 export function createPackage(tenant: Tenant, schemaVersion: string | null): { name: string; dir: string } {
   const root = exportRoot()
-  fs.mkdirSync(root, { recursive: true })
+  fs.mkdirSync(root, { recursive: true, mode: OWNER_DIR })
   const stamp = new Date().toISOString().replace(/[:.]/g, '-')
   const slug = String(tenant.slug || tenant.id).replace(/[^a-z0-9_-]/gi, '')
   const version = (schemaVersion || 'no-migration').replace(/[^a-z0-9_-]/gi, '')
   const name = `${slug}-${version}-${stamp}-${crypto.randomBytes(3).toString('hex')}`
   const dir = path.join(root, name)
-  fs.mkdirSync(dir)
+  fs.mkdirSync(dir, { mode: OWNER_DIR })
   return { name, dir }
 }
 
@@ -175,12 +188,43 @@ export function packageNames(): string[] {
     .map((entry) => entry.name)
 }
 
+export interface PeekedPackage {
+  manifest: PackageManifest
+  envelope: PackageEnvelope
+}
+
+type FileEntry = PackageManifest['files'][number]
+
+const isFileEntry = (entry: unknown): entry is FileEntry => {
+  const { path: file, bytes, sha256 } = (entry ?? {}) as Partial<FileEntry>
+  return typeof file === 'string' && Number.isSafeInteger(bytes) && Number(bytes) >= 0 && typeof sha256 === 'string'
+}
+
+/**
+ * The files a manifest lists, or null when what it holds is not a list of them. A manifest is JSON
+ * from a folder on a disk: its type is a hope until this has read it.
+ */
+export const fileEntries = (manifest: PackageManifest): FileEntry[] | null =>
+  Array.isArray(manifest.files) && manifest.files.every(isFileEntry) ? manifest.files : null
+
+/** Whether every file a manifest lists is there with the size it records: a look, where `openPackage` hashes them all. */
+export function isWhole(dir: string, manifest: PackageManifest): boolean {
+  const files = fileEntries(manifest)
+  if (!files?.length) return false
+  return files.every((file) => {
+    const full = path.resolve(dir, file.path)
+    if (!full.startsWith(dir + path.sep)) return false
+    const found = fs.lstatSync(full, { throwIfNoEntry: false })
+    return !!found?.isFile() && found.size === file.bytes
+  })
+}
+
 /**
  * A package's manifest and envelope as written, unchecked, or null when either is missing or is
  * not JSON, as in a folder still being written. Enough to say whose a package is and how old;
  * a download or a restore goes through `openPackage`.
  */
-export function peekPackage(dir: string): { manifest: PackageManifest; envelope: PackageEnvelope } | null {
+export function peekPackage(dir: string): PeekedPackage | null {
   try {
     const manifest = JSON.parse(fs.readFileSync(path.join(dir, MANIFEST), 'utf8')) as PackageManifest
     const envelope = JSON.parse(fs.readFileSync(path.join(dir, ENVELOPE), 'utf8')) as PackageEnvelope
@@ -250,10 +294,11 @@ export async function sealPackage(
   const files: PackageManifest['files'] = []
   for (const rel of filesUnder(dir).filter((f) => f !== MANIFEST && f !== ENVELOPE)) {
     const full = path.join(dir, rel)
+    fs.chmodSync(full, OWNER_FILE)
     files.push({ path: rel, bytes: fs.statSync(full).size, sha256: await sha256(full) })
   }
   const manifest: PackageManifest = { format: PACKAGE_FORMAT, version: 1, ...body, files }
-  fs.writeFileSync(path.join(dir, MANIFEST), JSON.stringify(manifest, null, 2), { flag: 'wx' })
+  fs.writeFileSync(path.join(dir, MANIFEST), JSON.stringify(manifest, null, 2), { flag: 'wx', mode: OWNER_FILE })
   const bytes = files.reduce((sum, f) => sum + f.bytes, 0)
   return { manifest, sha256: await sha256(path.join(dir, MANIFEST)), bytes }
 }
@@ -264,7 +309,7 @@ export function writeEnvelope(dir: string, body: Omit<PackageEnvelope, 'format' 
   const envelope: PackageEnvelope = key
     ? { ...unsigned, signature: { alg: SIGNATURE_ALG, kid: keyId(key), value: mac(key, unsigned) } }
     : unsigned
-  fs.writeFileSync(path.join(dir, ENVELOPE), JSON.stringify(envelope, null, 2), { flag: 'wx' })
+  fs.writeFileSync(path.join(dir, ENVELOPE), JSON.stringify(envelope, null, 2), { flag: 'wx', mode: OWNER_FILE })
   return { signed: !!key }
 }
 
@@ -283,25 +328,27 @@ const readJson = (file: string): Record<string, unknown> => {
  */
 export async function openPackage(dir: string): Promise<{ manifest: PackageManifest; envelope: PackageEnvelope; sha256: string }> {
   const manifest = readJson(path.join(dir, MANIFEST)) as unknown as PackageManifest
-  if (manifest.format !== PACKAGE_FORMAT || manifest.version !== 1 || !Array.isArray(manifest.files)) {
+  if (manifest?.format !== PACKAGE_FORMAT || manifest.version !== 1) {
     throw new PackageInvalidError(`${MANIFEST} is not a version 1 ${PACKAGE_FORMAT}`)
   }
+  const files = fileEntries(manifest)
+  if (!files) throw new PackageInvalidError(`${MANIFEST} does not hold a list of files`)
   // The download sends the envelope by this field: a value it does not know is not read as either.
   if (manifest.profile !== 'client' && manifest.profile !== 'operator') {
     throw new PackageInvalidError(`${MANIFEST} names no profile, client or operator`)
   }
   const envelope = readJson(path.join(dir, ENVELOPE)) as unknown as PackageEnvelope
   const digest = await sha256(path.join(dir, MANIFEST))
-  if (envelope.format !== ENVELOPE_FORMAT || envelope.version !== 1 || envelope.manifestSha256 !== digest) {
+  if (envelope?.format !== ENVELOPE_FORMAT || envelope.version !== 1 || envelope.manifestSha256 !== digest) {
     throw new PackageInvalidError(`${ENVELOPE} does not belong to this manifest`)
   }
 
-  const listed = new Set(manifest.files.map((f) => f.path))
+  const listed = new Set(files.map((f) => f.path))
   for (const rel of filesUnder(dir)) {
     if (rel !== MANIFEST && rel !== ENVELOPE && !listed.has(rel)) throw new PackageInvalidError(`${rel} is not in the manifest`)
   }
-  for (const file of manifest.files) {
-    const full = path.resolve(dir, String(file.path))
+  for (const file of files) {
+    const full = path.resolve(dir, file.path)
     if (!full.startsWith(dir + path.sep) || !fs.existsSync(full)) throw new PackageInvalidError(`${file.path} is missing`)
     if (fs.statSync(full).size !== file.bytes || (await sha256(full)) !== file.sha256) {
       throw new PackageInvalidError(`${file.path} is not the file the manifest records`)

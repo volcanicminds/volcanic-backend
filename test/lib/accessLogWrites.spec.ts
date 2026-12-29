@@ -69,6 +69,7 @@ async function build(accessLog?: any) {
     retrieveUserById: async (_c: any, id: string) => users.find((u) => u.id === id) ?? null,
     retrieveUserByExternalId: async (_c: any, ext: string) => users.find((u) => u.externalId === ext) ?? null,
     updateUserById: async (_c: any, id: string, data: any) => Object.assign(users.find((u) => u.id === id), data),
+    recordMfaCounter: async () => true,
     saveMfaSecret: async () => true,
     enableMfa: async (_c: any, id: string) => ((users.find((u) => u.id === id).mfaEnabled = true), true),
     disableMfa: async (_c: any, id: string) => ((users.find((u) => u.id === id).mfaEnabled = false), true),

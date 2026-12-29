@@ -17,6 +17,20 @@ export default {
     version: false
   },
   routes: [
+    // No step-up: a list carries no data of the tenant, and the download asks for one.
+    {
+      method: 'GET',
+      path: '/',
+      roles: ['admin'],
+      handler: 'exports.list',
+      middlewares: ['global.isAuthenticated'],
+      rateLimit: exportRateLimit(),
+      config: {
+        title: 'List the exports of this tenant',
+        description: 'The client packages of this tenant that are on the server, the newest first, with their size and state',
+        response: { 200: { $ref: 'tenantPackageListSchema#' } }
+      }
+    },
     {
       method: 'POST',
       path: '/',

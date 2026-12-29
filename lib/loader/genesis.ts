@@ -49,8 +49,10 @@ async function apexExists(manager: any, ctx: DataHandle, code: string, where: Re
   }
 }
 
-const promotesNobody = (email: string, code: string) => {
-  if (log?.w) log.warn(`Startup: ${email} does not hold ${code} and others do, so ADMIN_EMAIL promotes nobody. Grant it through the API.`)
+// The lines of this file name an account by its id, or by the variable that holds its address: a log
+// is shipped and kept, and the address of a person has no business in it.
+const promotesNobody = (id: string, code: string) => {
+  if (log?.w) log.warn(`Startup: user ${id} does not hold ${code} and others do, so ADMIN_EMAIL promotes nobody. Grant it through the API.`)
 }
 
 export interface GenesisOptions {
@@ -106,7 +108,7 @@ export async function ensureGenesisAdmin(server: FastifyInstance, opts: GenesisO
   if (existing) {
     const patch: Record<string, unknown> = {}
     if (!includesRole(existing.roles, adminCode)) {
-      if (await apexExists(um, ctx, adminCode)) return promotesNobody(email, adminCode)
+      if (await apexExists(um, ctx, adminCode)) return promotesNobody(existing.id, adminCode)
       patch.roles = [...(existing.roles || []), adminCode]
     }
 
@@ -116,12 +118,12 @@ export async function ensureGenesisAdmin(server: FastifyInstance, opts: GenesisO
     if (!isFounder(existing) && !(await founderExists(um, ctx))) {
       patch.isFounder = true
     } else if (!isFounder(existing) && log?.w) {
-      log.warn(`Startup: ${email} is admin, but the sovereign founder is another row. ADMIN_EMAIL no longer moves it.`)
+      log.warn(`Startup: user ${existing.id} is admin, but the sovereign founder is another row, and ADMIN_EMAIL does not move it.`)
     }
 
     if (Object.keys(patch).length) {
       await um.updateUserById(ctx, existing.id, patch)
-      if (log?.i) log.info(`Startup: reconciled ${email} (${Object.keys(patch).join(', ')}).`)
+      if (log?.i) log.info(`Startup: reconciled user ${existing.id} (${Object.keys(patch).join(', ')}).`)
     }
     return
   }
@@ -153,9 +155,9 @@ export async function ensureGenesisAdmin(server: FastifyInstance, opts: GenesisO
     process.stdout.write(
       `\n[genesis] Created sovereign founder ${email} with a generated password: ${password}\n[genesis] Rotate it after first login.\n\n`
     )
-    if (log?.w) log.warn(`Startup: created sovereign founder ${email} with a generated password (printed to stdout).`)
+    if (log?.w) log.warn(`Startup: created the sovereign founder of ADMIN_EMAIL with a generated password (printed to stdout).`)
   } else if (log?.i) {
-    log.info(`Startup: created sovereign founder ${email}.`)
+    log.info(`Startup: created the sovereign founder of ADMIN_EMAIL.`)
   }
 }
 
@@ -200,9 +202,9 @@ async function ensureGenesisSystemAdmin(
   if (existing) {
     if (!includesRole(existing.roles, 'system:admin')) {
       // A blocked superuser does not count: it cannot sign in, and only a superuser unblocks one.
-      if (await apexExists(sm, ctx, 'system:admin', { blocked: 'false' })) return promotesNobody(email, 'system:admin')
+      if (await apexExists(sm, ctx, 'system:admin', { blocked: 'false' })) return promotesNobody(existing.id, 'system:admin')
       await sm.updateSystemUserById(ctx, existing.id, { roles: [...(existing.roles || []), 'system:admin'] })
-      if (log?.i) log.info(`Startup: promoted ${email} to system:admin.`)
+      if (log?.i) log.info(`Startup: promoted user ${existing.id} to system:admin.`)
     }
     return
   }
@@ -218,8 +220,8 @@ async function ensureGenesisSystemAdmin(
     process.stdout.write(
       `\n[genesis] Created platform administrator ${email} with a generated password: ${password}\n[genesis] Rotate it after first login.\n\n`
     )
-    if (log?.w) log.warn(`Startup: created platform administrator ${email} with a generated password (printed to stdout).`)
+    if (log?.w) log.warn(`Startup: created the platform administrator of ADMIN_EMAIL with a generated password (printed to stdout).`)
   } else if (log?.i) {
-    log.info(`Startup: created platform administrator ${email}.`)
+    log.info(`Startup: created the platform administrator of ADMIN_EMAIL.`)
   }
 }

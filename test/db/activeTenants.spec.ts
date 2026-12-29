@@ -52,7 +52,7 @@ describe('database · the active tenants of the registry', () => {
   })
 
   it('is what a purge walks', async () => {
-    const layer = { provider: { control: () => control, tenant: (row: any) => row }, tenantManager: manager }
+    const layer = { provider: { control: () => control, tenant: (row: any) => row, releaseRequestScope: async () => {} }, tenantManager: manager }
     const result = await purgeContainers(layer, { purgeExpired: async () => 1 }, { tenants: true })
     expect(result).toEqual({ removed: ACTIVE + 1, containers: ACTIVE + 1, failed: [] })
   })

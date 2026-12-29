@@ -8,6 +8,10 @@ const isEnabled = !!global.config?.options?.tenants?.strategy
 // administrator's alone, with no capability that could hand it to another role.
 const SYSTEM_ADMIN = ['system:admin']
 
+// Per address on both phases of a destruction, beyond the attempts each request counts: a new
+// request is a new set of attempts, and each one counts every row of the container.
+const DESTRUCTION_RATE = { max: 10, timeWindow: 60_000 }
+
 export default {
   config: {
     title: 'Tenant Management',
@@ -74,7 +78,7 @@ export default {
       middlewares: ['global.isAuthenticated'],
       config: {
         title: 'Update Tenant',
-        description: 'Update an existing tenant.',
+        description: 'Changes the name or the configuration of a tenant, and nothing else: the status has its own routes.',
         params: { $ref: 'globalParamsSchema#' },
         body: { $ref: 'tenantUpdateBodySchema#' },
         response: {
@@ -116,9 +120,11 @@ export default {
       requireCapability: 'tenants:destroy',
       handler: 'tenants.destructionRequest',
       middlewares: ['global.isAuthenticated'],
+      rateLimit: DESTRUCTION_RATE,
       config: {
         title: 'Ask to destroy a container (phase 1)',
-        description: 'Reports exactly what would be destroyed and returns a one-time token, shown once'
+        description:
+          'Reports exactly what would be destroyed, or that the container is already gone, and returns a one-time token, shown once'
       }
     },
     {
@@ -127,9 +133,11 @@ export default {
       requireCapability: 'tenants:destroy',
       handler: 'tenants.destroyData',
       middlewares: ['global.isAuthenticated'],
+      rateLimit: DESTRUCTION_RATE,
       config: {
         title: 'Destroy a container (phase 2)',
-        description: 'Body: token, slug typed again, and the operator second factor. Exports first, always',
+        description:
+          'Body: token, slug typed again, and the operator second factor. Exports first, then drops; with the container already gone it completes what an earlier destruction left',
         body: { $ref: 'tenantDestroyBodySchema#' },
         // Marked required here and not in the schema: the refusals belong to the
         // controller, which names what is wrong, while the console learns from this hint what to
@@ -153,6 +161,20 @@ export default {
           'Writes the package of one tenant in one profile: the dump without credentials, the parts of its packages, a manifest and the operator envelope. It replaces the previous export of the control plane',
         body: { $ref: 'tenantExportBodySchema#' },
         manifest: { input: { fields: { profile: { required: true } } } }
+      }
+    },
+    {
+      method: 'GET',
+      path: '/:id/exports',
+      roles: SYSTEM_ADMIN,
+      handler: 'tenants.listTenantPackages',
+      middlewares: ['global.isAuthenticated'],
+      rateLimit: exportRateLimit(),
+      config: {
+        title: 'List the packages of a tenant',
+        description: 'What the export directory holds of one tenant in both profiles, the newest first; the package a destruction left has no slot',
+        params: { $ref: 'globalParamsSchema#' },
+        response: { 200: { $ref: 'tenantPackageListSchema#' } }
       }
     },
     {
@@ -192,7 +214,8 @@ export default {
       middlewares: ['global.isAuthenticated'],
       config: {
         title: 'Record that a tenant moved',
-        description: 'The tenant turns moved, with its destination and the package it went with; restore makes it active again',
+        description:
+          'The tenant turns moved, with its destination and the package it went with, which an export with `move` made; restore makes it active again',
         body: { $ref: 'tenantMoveBodySchema#' }
       }
     },
@@ -242,7 +265,8 @@ export default {
       middlewares: ['global.isAuthenticated'],
       config: {
         title: 'Restore Tenant',
-        description: 'Restore a soft-deleted tenant.',
+        description:
+          'Makes a tenant active again, whether suspended, archived, moved, or left moving or destroying by a process that ended halfway; refused while that operation is running, and when the container is gone',
         params: { $ref: 'globalParamsSchema#' },
         response: {
           200: { $ref: 'defaultResponse#' }

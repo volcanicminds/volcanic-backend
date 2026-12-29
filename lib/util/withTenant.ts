@@ -6,6 +6,7 @@
 // consumer of a queue) takes it here, on the same lease: a connection of its own would sit outside
 // the provider's bound on open containers, and an export or a destruction would not know about it.
 //
+import { randomUUID } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import type { ControlHandle, DataHandle, DataProvider, Tenant, TenantManagement } from '../../types/global.js'
 import { isTenancyEnabled } from './tenancy.js'
@@ -29,7 +30,7 @@ export async function lendTenant<T>(
   label: string,
   fn: (handle: DataHandle) => T | Promise<T>
 ): Promise<T> {
-  const scope = { requestId: `${label}:${tenant.id}:${Date.now()}` }
+  const scope = { requestId: `${label}:${tenant.id}:${randomUUID()}` }
   try {
     const handle = await provider.tenant(tenant, scope)
     return await runInTenant(tenant.id, () => fn(handle as DataHandle))

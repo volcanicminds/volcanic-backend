@@ -136,6 +136,11 @@ export interface UserManagement {
   retrieveMfaSecret(ctx: DataHandle, userId: string): Promise<string | null>
   enableMfa(ctx: DataHandle, userId: string): Promise<boolean>
   disableMfa(ctx: DataHandle, userId: string): Promise<boolean>
+  /**
+   * Spends one TOTP step: writes `counter` only where the stored one is null or lower, in one
+   * statement, and answers whether it wrote. `false` is a replay, and the caller refuses the code.
+   */
+  recordMfaCounter(ctx: DataHandle, userId: string, counter: number): Promise<boolean>
   /** Emergency reset performed by an administrator, by id. */
   forceDisableMfa(ctx: DataHandle, userId: string): Promise<boolean>
 }
@@ -210,12 +215,17 @@ export interface TenantManagement {
   getTenant(ctx: ControlHandle, id: string): Promise<Tenant | null>
   getTenantBySlug(ctx: ControlHandle, slug: string): Promise<Tenant | null>
   createTenant(ctx: ControlHandle, data: NewTenant): Promise<Tenant>
-  updateTenant(ctx: ControlHandle, id: string, data: Partial<Tenant>): Promise<Tenant | null>
+  /** Writes `name` and `config` and nothing else. */
+  updateTenant(ctx: ControlHandle, id: string, data: { name?: string; config?: Record<string, unknown> }): Promise<Tenant | null>
+  /** Moves the row between two statuses, or answers null, having touched nothing, when it is not in `from`. */
+  changeTenantStatus(ctx: ControlHandle, id: string, change: { from: TenantStatus; to: TenantStatus }): Promise<Tenant | null>
+  /** Like `updateTenant` and `softDeleteTenant`, it leaves alone a row that is `moving`, `destroying` or `destroyed`. */
   suspendTenant(ctx: ControlHandle, id: string, reason?: string): Promise<boolean>
+  /** Makes the row `active` from every status but `destroyed`. */
   restoreTenant(ctx: ControlHandle, id: string): Promise<boolean>
   /** Soft-deletes the registry row only. It does NOT remove data: see destroyContainer. */
   softDeleteTenant(ctx: ControlHandle, id: string): Promise<boolean>
-  /** Marks the row `moved`, with its destination; `restoreTenant` makes it active again and clears it. */
+  /** Marks the row `moved`, only from `moving`, with its destination; `restoreTenant` makes it active again and clears it. */
   markTenantMoved(ctx: ControlHandle, id: string, destination: string): Promise<boolean>
   /** Marks the row `destroyed` once its container is gone; update, suspend, restore and soft delete then leave it alone. */
   markTenantDestroyed(ctx: ControlHandle, id: string): Promise<boolean>
@@ -407,13 +417,32 @@ export interface ConnectionProvider {
    * read the registry again, and never takes a row built from the request.
    */
   tenant(tenant: Tenant, scope?: RequestScope): Promise<TenantHandle>
-  /** Called once per request, after the response: releases what the request borrowed. */
+  /**
+   * Releases what was borrowed under this very object: two scopes with one `requestId` are two
+   * borrowers. Called once per request, when its response is over and its handler has settled; a
+   * second call changes nothing. `scope.released` is the core's: the provider neither reads nor
+   * writes it.
+   */
   releaseRequestScope(scope: RequestScope): Promise<void>
   /**
    * Runs `work` under a lock every instance shares, or answers `null` at once when it is taken.
    * Without it a scheduled job runs on every instance.
    */
   withLock?<T>(name: string, work: () => Promise<T>): Promise<T | null>
+  /**
+   * Runs `work` once no request of this process holds the container, and opens it to none
+   * meanwhile; `null` when they did not end within `timeoutMs`. With `withLock`, it is what the
+   * destruction and the move of a tenant need.
+   */
+  whenIdle?<T>(locator: string, timeoutMs: number, work: () => Promise<T>): Promise<T | null>
+  /**
+   * Whether the container of this locator is there, asked to the server and not to a pool. It
+   * rejects when it cannot tell: a caller never takes an error for a `false`. Without it no tenant
+   * can be destroyed (503 `DESTRUCTION_NOT_AVAILABLE`).
+   */
+  containerExists?(locator: string): Promise<boolean>
+  /** Why a declared locator cannot name a container here, or `null`. */
+  locatorRefusal?(locator: string): string | null
   /** Asks the control database a trivial query; rejects past `timeoutMs`. Readiness calls it. */
   ping?(timeoutMs: number): Promise<void>
   /** Closes the pools. The server and the application may both call it: the second call changes nothing. */

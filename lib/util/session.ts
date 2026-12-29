@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import crypto from 'crypto'
+import { envInt } from './env.js'
 
 //
 // The refresh credential.
@@ -94,9 +95,10 @@ const DEFAULTS: SessionLifetimes = {
   graceSeconds: 10
 }
 
-const positive = (value: unknown, fallback: number): number => {
+/** A number of the configuration block, or the default. Zero counts only where `min` is zero. */
+const configuredInt = (value: unknown, fallback: number, min = 1): number => {
   const parsed = typeof value === 'string' ? Number(value) : typeof value === 'number' ? value : NaN
-  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback
+  return Number.isFinite(parsed) && parsed >= min ? Math.floor(parsed) : fallback
 }
 
 function block(): Record<string, unknown> {
@@ -108,14 +110,10 @@ function block(): Record<string, unknown> {
 export function sessionLifetimes(): SessionLifetimes {
   const configured = block()
   return {
-    idleSeconds: positive(process.env.SESSION_IDLE_TTL ?? configured.idleTtl, DEFAULTS.idleSeconds),
-    absoluteSeconds: positive(process.env.SESSION_ABSOLUTE_TTL ?? configured.absoluteTtl, DEFAULTS.absoluteSeconds),
-    // Zero is a legitimate choice here (no tolerance at all), so it is read separately.
-    graceSeconds: (() => {
-      const raw = process.env.SESSION_GRACE_SECONDS ?? configured.graceSeconds
-      const parsed = typeof raw === 'string' ? Number(raw) : typeof raw === 'number' ? raw : NaN
-      return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : DEFAULTS.graceSeconds
-    })()
+    idleSeconds: envInt('SESSION_IDLE_TTL', configuredInt(configured.idleTtl, DEFAULTS.idleSeconds)),
+    absoluteSeconds: envInt('SESSION_ABSOLUTE_TTL', configuredInt(configured.absoluteTtl, DEFAULTS.absoluteSeconds)),
+    // Zero is a legitimate choice here: no tolerance at all.
+    graceSeconds: envInt('SESSION_GRACE_SECONDS', configuredInt(configured.graceSeconds, DEFAULTS.graceSeconds, 0), { min: 0 })
   }
 }
 

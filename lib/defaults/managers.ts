@@ -60,7 +60,7 @@ const USER_METHODS = [
   'retrieveUserByResetPasswordToken', 'retrieveUserByConfirmationToken', 'retrieveUserByPassword',
   'changePassword', 'forgotPassword', 'resetPassword', 'userConfirmation',
   'blockUserById', 'unblockUserById', 'approveUserById', 'keepingLastHolder', 'countQuery', 'findQuery',
-  'saveMfaSecret', 'retrieveMfaSecret', 'enableMfa', 'disableMfa', 'forceDisableMfa'
+  'saveMfaSecret', 'retrieveMfaSecret', 'enableMfa', 'disableMfa', 'recordMfaCounter', 'forceDisableMfa'
 ] as const
 
 const TOKEN_METHODS = [
@@ -73,7 +73,7 @@ const TRACKING_METHODS = ['retrieveBy', 'sensitiveFields', 'addChange'] as const
 
 const TENANT_METHODS = [
   'listTenants', 'listActiveTenants', 'getTenant', 'getTenantBySlug', 'createTenant', 'updateTenant',
-  'suspendTenant', 'restoreTenant', 'softDeleteTenant', 'markTenantMoved', 'markTenantDestroyed',
+  'changeTenantStatus', 'suspendTenant', 'restoreTenant', 'softDeleteTenant', 'markTenantMoved', 'markTenantDestroyed',
   'openContainer', 'closeContainer', 'migrateContainer', 'exportContainer',
   'destroyContainer', 'inspectContainer'
 ] as const
@@ -91,7 +91,7 @@ const SESSION_METHODS = [
   'openSession', 'findBySecret', 'rotate', 'markAuthenticated', 'revokeSession', 'revokeAllOfSubject', 'listOfSubject', 'purgeExpired'
 ] as const
 
-const DESTRUCTION_METHODS = ['openRequest', 'findLiveRequest', 'checkCode', 'consumeRequest'] as const
+const DESTRUCTION_METHODS = ['openRequest', 'findLiveRequest', 'spendAttempt', 'checkCode', 'consumeRequest'] as const
 
 const MFA_METHODS = ['generateSetup', 'verify'] as const
 

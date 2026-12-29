@@ -14,10 +14,15 @@ import {
   ExportFailedError,
   loadFrom,
   PACKAGE_SCHEMA,
-  rebase,
+  renameSchema,
+  replaceSchema,
   requireTools,
-  RestoreIntegrityError
+  RestoreIntegrityError,
+  SCRATCH_PREFIX
 } from '../../containers/export.js'
+import { databaseOf, databaseUrl } from '../../containers/connection.js'
+import { functionsNaming } from '../../containers/functions.js'
+import { locatorRefusal } from '../../containers/names.js'
 import { countRows, countsDiffer, scrubCredentials } from '../../containers/scrub.js'
 import type { PackagedDump } from '../../ports.js'
 import { guardPglite, guardPool } from './guard.js'
@@ -216,8 +221,16 @@ export class PostgresProvider {
     this.controlHandle = this.buildHandle('control', appTables(this.controlSchema), undefined, this.controlSchema)
   }
 
-  private buildHandle(kind: 'control' | 'tenant', tables: AppTables, tenantId?: string, locator?: string): PostgresHandle {
-    const db = this.db
+  /** `on` is a database other than the control one: the copy an export works on. */
+  private buildHandle(
+    kind: 'control' | 'tenant',
+    tables: AppTables,
+    tenantId?: string,
+    locator?: string,
+    on?: { pool: pg.Pool; db: PgDb }
+  ): PostgresHandle {
+    const db = on?.db ?? this.db
+    const pool = on?.pool ?? this.pool
 
     //
     // RAW SQL on a tenant handle runs inside the container.
@@ -257,7 +270,7 @@ export class PostgresProvider {
 
     // The control handle needs no `SET LOCAL`: its pool is pinned to the control schema already.
     const inside = kind === 'tenant' ? locator : undefined
-    const raw = this.pglite ? pgliteRawSql(this.pglite, inside) : poolRawSql(this.pool!, inside)
+    const raw = pool ? poolRawSql(pool, inside) : pgliteRawSql(this.pglite!, inside)
 
     return {
       kind,
@@ -389,23 +402,18 @@ export class PostgresProvider {
       return this.buildContainerHandle(live, tenantId)
     }
 
-    const pool = guardPool(
-      reportIdleErrors(
-        new pg.Pool({
-          connectionString: databaseUrl(this.serverUrl('A database per tenant'), locator),
-          max: this.containerPoolMax,
-          idleTimeoutMillis: 10000
-        }),
-        `the container ${locator}`
-      )
-    )
-
+    const pool = this.openPool(databaseUrl(this.serverUrl('A database per tenant'), locator), `the container ${locator}`)
     const entry = { pool, db: drizzle(pool), tables: appTables('public'), usedAt: Date.now() }
     this.openContainers.set(locator, entry)
     await this.closeSurplusContainers()
     this.startSweeper()
 
     return this.buildContainerHandle(entry, tenantId)
+  }
+
+  /** The connections of ONE database that is not the control one. */
+  private openPool(connectionString: string, what: string): pg.Pool {
+    return guardPool(reportIdleErrors(new pg.Pool({ connectionString, max: this.containerPoolMax, idleTimeoutMillis: 10000 }), what))
   }
 
   private buildContainerHandle(
@@ -505,24 +513,31 @@ export class PostgresProvider {
    * `error` is accepted, and ignored here, for the day a container gets its own pool:
    * a connection handed back after the client went away must be destroyed, not reused, and
    * this is the method that will do it. Nothing else may.
+   *
+   * `scope.released` belongs to the caller, which sets it before it calls: read here, it would
+   * make every release look like a second one. A second release finds no lease and changes nothing.
    */
   async releaseRequestScope(scope: DataRequestScope, _error?: Error): Promise<void> {
-    if (!scope || scope.released) return
-    scope.released = true
     this.leases.release(scope)
     this.evictContainers()
+  }
+
+  /** Runs `fn` with no request of this process on the container, or answers null after `timeoutMs` (lib/database/leases.ts). */
+  async whenIdle<T>(locator: string, timeoutMs: number, fn: () => Promise<T>): Promise<T | null> {
+    return await this.leases.whenIdle(locator, timeoutMs, fn)
   }
 
   /**
    * Writes the dump of a package at `request.target`: a customer's data, with no credential and no
    * name of this platform in it.
    *
-   * The raw dump never reaches a disk. It is loaded into a scratch container, the credentials are
-   * emptied there, `request.pack` treats the application's data on it, and the scratch container is
-   * dumped to the target; under `schema` the dump names `PACKAGE_SCHEMA` instead of the locator. The
-   * rows are counted after `pack`, which may remove some. The target is then loaded into a second
-   * scratch container and its rows counted against the first: a file that exists is not yet a file
-   * that restores. Both scratch containers are dropped, whatever happens.
+   * The raw dump never reaches a disk. It is loaded into a scratch database, the credentials are
+   * emptied there, `request.pack` treats the application's data on it, and the scratch database is
+   * dumped to the target; under `schema` the copy is renamed `PACKAGE_SCHEMA` by the server as it
+   * arrives, so the dump never names the locator. The rows are counted after `pack`, which may
+   * remove some. The target is then loaded into a second scratch database and its rows counted
+   * against the first: a file that exists is not yet a file that restores. Both scratch databases
+   * are dropped, whatever happens.
    *
    * The connection string is the provider's, not the caller's: an export route reachable over HTTP
    * must not decide which database it reads from. On PGlite there is no server for `pg_dump` to
@@ -534,27 +549,31 @@ export class PostgresProvider {
   ): Promise<PackagedDump> {
     const server = this.serverUrl('Export (pg_dump)')
     await requireTools('pg_dump', 'psql')
-    const schemaOf = (locator: string) => (this.strategy === 'schema' ? locator : null)
-    const urlOf = (locator: string) => (this.strategy === 'container' ? databaseUrl(server, locator) : server)
-    const schema = schemaOf(PACKAGE_SCHEMA)
+    const locator = assertLocator(tenant.locator)
+    const schema = this.packageSchema()
+    const inner = this.innerSchema(PACKAGE_SCHEMA)
+    // Read where they run, before the copy is renamed. A database of its own has no name to follow:
+    // its tables sit in `public` whatever the database is called.
+    const boundFunctions = schema ? await functionsNaming(this.controlHandle, locator) : []
 
-    const rowCounts = await this.withScratch(async (scratch) => {
-      await copyContainer(urlOf(tenant.locator), schemaOf(tenant.locator), urlOf(scratch), schemaOf(scratch))
-      const handle = await this.forLocator(scratch, scratch)
-      await scrubCredentials(handle, this.innerSchema(scratch))
+    const rowCounts = await this.withScratch(server, async (url, handle) => {
+      if (schema) await copyContainer(server, locator, url, renameSchema(locator, schema))
+      else await copyContainer(databaseUrl(server, locator), null, url)
+      await scrubCredentials(handle, inner)
       await request.pack?.(handle as unknown as TenantHandle)
-      const counts = await countRows(handle, this.innerSchema(scratch))
-      await dumpInto(urlOf(scratch), schemaOf(scratch), rebase(schemaOf(scratch), schema), fs.createWriteStream(request.target, { flags: 'wx' }))
+      const counts = await countRows(handle, inner)
+      await dumpInto(url, schema, fs.createWriteStream(request.target, { flags: 'wx', mode: 0o600 }))
       return counts
     })
 
-    await this.withScratch(async (scratch) => {
-      await loadFrom(urlOf(scratch), fs.createReadStream(request.target), rebase(schema, schemaOf(scratch)))
-      const differs = countsDiffer(rowCounts, await countRows(await this.forLocator(scratch, scratch), this.innerSchema(scratch)))
+    await this.withScratch(server, async (url, handle) => {
+      await loadFrom(url, fs.createReadStream(request.target))
+      const differs = countsDiffer(rowCounts, await countRows(handle, inner))
       if (differs) throw new ExportFailedError(`the dump does not load back to the rows it was made from (${differs})`)
     })
 
-    return { path: request.target, bytes: fs.statSync(request.target).size, schemaVersion: request.schemaVersion, schema, rowCounts }
+    const { size: bytes } = fs.statSync(request.target)
+    return { path: request.target, bytes, schemaVersion: request.schemaVersion, schema, rowCounts, boundFunctions }
   }
 
   /**
@@ -563,19 +582,27 @@ export class PostgresProvider {
    *
    * The dump goes through the same reader as an export, so a meta-command at the start of a line
    * is refused before `psql` runs; its SQL then runs with this provider's role, which is why the
-   * caller restores only a package whose signature it verified. The credentials are emptied again,
-   * the rows are counted against the manifest's, and on any failure the container is dropped. Answers what the caller
-   * renews next: the integration tokens, whose `external_id` changes, and the founder, whose
-   * password it sets, since after the scrub no password of the container matches anything.
+   * caller restores only a package whose signature it verified. Under `schema` the dump arrives as
+   * `PACKAGE_SCHEMA` and takes the locator's name in the same transaction. The credentials are
+   * emptied again, the rows are counted against the manifest's, and on any failure the container is
+   * dropped. Answers what the caller renews next: the integration tokens, whose `external_id`
+   * changes, and the founder, whose password it sets, since after the scrub no password of the
+   * container matches anything.
    */
   async restoreContainer(locator: string, source: { dump: string; schema: string | null; rowCounts: Record<string, number> }) {
     const server = this.serverUrl('Restore (psql)')
+    const schema = this.packageSchema()
+    // The dump of the other strategy would load beside the tenant instead of inside it.
+    if (source.schema !== schema) {
+      throw new RestoreIntegrityError(`the dump names the schema '${source.schema}', and this deployment restores '${schema}'`)
+    }
     await requireTools('psql')
     if (!(await this.createContainer({ locator } as Tenant))) return null
 
     try {
-      const url = this.strategy === 'container' ? databaseUrl(server, locator) : server
-      await loadFrom(url, fs.createReadStream(source.dump), rebase(source.schema, this.strategy === 'schema' ? locator : null))
+      const dump = fs.createReadStream(source.dump)
+      if (schema) await loadFrom(server, dump, replaceSchema(schema, locator))
+      else await loadFrom(databaseUrl(server, locator), dump)
       const handle = await this.forLocator(locator, locator)
       await scrubCredentials(handle, this.innerSchema(locator))
       const differs = countsDiffer(source.rowCounts, await countRows(handle, this.innerSchema(locator)))
@@ -597,15 +624,72 @@ export class PostgresProvider {
     return this.strategy === 'container' ? 'public' : locator
   }
 
-  /** Runs `fn` on a container nobody else knows the name of, and drops it after, whatever happened. */
-  private async withScratch<T>(fn: (locator: string) => Promise<T>): Promise<T> {
-    const scratch = `vm_scratch_${crypto.randomBytes(8).toString('hex')}`
-    if (!(await this.createContainer({ locator: scratch } as Tenant))) throw new ExportFailedError(`the scratch container ${scratch} exists`)
+  /** The schema the dump of a package names: a database of its own needs none. */
+  private packageSchema(): string | null {
+    return this.strategy === 'schema' ? PACKAGE_SCHEMA : null
+  }
+
+  /** Why `locator` cannot name a container of this deployment, or null. */
+  locatorRefusal(locator: string): string | null {
+    return locatorRefusal(locator, this.url === null ? [this.controlSchema] : [this.controlSchema, databaseOf(this.url)])
+  }
+
+  /**
+   * Runs `fn` on a database nobody else knows the name of, and drops it after, whatever happened.
+   *
+   * A database under both strategies: under `schema` a second copy of a tenant beside the first
+   * would need another name before it is loaded, and only the server renames a schema safely, after
+   * it is loaded. The role of this provider needs `CREATEDB` for it. The handle reads the copy as a
+   * tenant's: `PACKAGE_SCHEMA` under `schema`, the database itself under `container`.
+   */
+  private async withScratch<T>(server: string, fn: (url: string, handle: PostgresHandle) => Promise<T>): Promise<T> {
+    const scratch = `${SCRATCH_PREFIX}${crypto.randomBytes(8).toString('hex')}`
+    const url = databaseUrl(server, scratch)
+    await this.db.execute(sql.raw(`create database ${escapeIdentifier(scratch)}`))
+    const pool = this.openPool(url, `the scratch database ${scratch}`)
     try {
-      return await fn(scratch)
+      const db = drizzle(pool)
+      if (this.strategy === 'container') return await fn(url, this.buildContainerHandle({ pool, db, tables: appTables('public') }, scratch))
+
+      const missing = await this.copyExtensions(pool)
+      const handle = this.buildHandle('tenant', appTables(PACKAGE_SCHEMA), scratch, PACKAGE_SCHEMA, { pool, db })
+      try {
+        return await fn(url, handle)
+      } catch (error) {
+        if (missing.length && error instanceof ExportFailedError) error.message += `; extensions the scratch database could not get: ${missing.join(', ')}`
+        throw error
+      }
     } finally {
-      await this.dropContainer(scratch)
+      await pool.end().catch(() => undefined)
+      await this.db.execute(sql.raw(`drop database if exists ${escapeIdentifier(scratch)} with (force)`))
     }
+  }
+
+  /**
+   * Gives the database of `pool` the extensions of the control one, in the same schemas: the dump of
+   * a schema uses their types and never creates them. Answers the ones it could not create, which
+   * matter only when a table of the tenant uses them. An extension installed in `template1` is in
+   * every new database already, and asks no permission of this role.
+   */
+  private async copyExtensions(pool: pg.Pool): Promise<string[]> {
+    const quoted = (name: string) => `"${name.replaceAll('"', '""')}"`
+    const { rows } = await this.controlHandle.execute<{ name: string; schema: string }>(
+      sql.raw(
+        `select e.extname as name, n.nspname as schema from pg_extension e join pg_namespace n on n.oid = e.extnamespace ` +
+          `where e.extname <> 'plpgsql' order by e.oid`
+      )
+    )
+    const missing: string[] = []
+    for (const { name, schema } of rows ?? []) {
+      try {
+        // `public` is in every database, and the server refuses to create a `pg_` schema.
+        if (schema !== 'public' && !schema.startsWith('pg_')) await pool.query(`create schema if not exists ${quoted(schema)}`)
+        await pool.query(`create extension if not exists ${quoted(name)} with schema ${quoted(schema)}`)
+      } catch (error) {
+        missing.push(`${name} (${(error as Error).message})`)
+      }
+    }
+    return missing
   }
 
   /**
@@ -664,8 +748,25 @@ export class PostgresProvider {
   }
 
   /**
+   * Whether a container with this name is there. The catalogue answers, so nothing is opened, and a
+   * question that fails throws: it is not a `false`.
+   *
+   * A database whose `DROP DATABASE` was interrupted is still in the catalogue with a connection
+   * limit of -2, and the server lets nobody into it and allows only another drop: it is gone.
+   */
+  async containerExists(locator: string): Promise<boolean> {
+    assertLocator(locator)
+    const { rows } = await this.controlHandle.execute<{ found: number }>(
+      this.strategy === 'container'
+        ? sql`select 1 as found from pg_database where datname = ${locator} and datconnlimit <> -2`
+        : sql`select 1 as found from pg_namespace where nspname = ${locator}`
+    )
+    return (rows ?? []).length > 0
+  }
+
+  /**
    * Drops a container: the undo of a provisioning that failed before its registry row, and the
-   * last step of a destruction, which has exported it first. Under `container` the
+   * step of a destruction that follows its export. Idempotent. Under `container` the
    * pool this process holds on the database goes first, and `FORCE` ends the sessions other
    * processes hold, which would otherwise make the drop fail.
    */
@@ -874,19 +975,6 @@ export function advisoryKey(locator: string): string {
   }
   // Postgres advisory keys are signed 64-bit; the modulus above keeps it in range.
   return hash.toString()
-}
-
-/**
- * The same server, a different database.
- *
- * Under the `container` strategy a tenant's data is a database of its own, so the connection
- * string is the control one with the database swapped. Built with the URL parser rather than
- * by string surgery: a password with a `/` in it is not a reason to connect somewhere else.
- */
-export function databaseUrl(controlUrl: string, database: string): string {
-  const url = new URL(controlUrl)
-  url.pathname = `/${database}`
-  return url.toString()
 }
 
 /** Postgres identifiers cannot be parameterized: they are validated, then quoted. */

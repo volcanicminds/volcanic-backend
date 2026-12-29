@@ -58,6 +58,13 @@ describe('withTenant · a tenant container outside a request', () => {
     expect(released).toEqual([lent[0].scope.requestId])
   })
 
+  it('gives every borrowing a scope and a name of its own, those of one instant too', async () => {
+    const { server, lent } = fakeServer()
+    await Promise.all(Array.from({ length: 50 }, () => withTenant(server, 'acme', async () => undefined)))
+    expect(new Set(lent.map(({ scope }) => scope)).size).toBe(50)
+    expect(new Set(lent.map(({ scope }) => scope.requestId)).size).toBe(50)
+  })
+
   it('gives the container back when fn throws, and rethrows', async () => {
     const { server, released } = fakeServer()
     await expect(

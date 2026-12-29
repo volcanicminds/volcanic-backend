@@ -9,6 +9,7 @@
 // `options.transfer.roles` lists and is then served without asking, and the manager is told whose
 // the upload is.
 //
+import net from 'node:net'
 import { expect } from 'expect'
 import fastify from 'fastify'
 import jwtValidator from '@fastify/jwt'
@@ -279,12 +280,14 @@ describe('loader/transfer · with tenants, the upload is a tenant route', () => 
   /** The real resolution, authentication and mounting; a machine's integration token lives in acme's container only. */
   async function buildWithTenants(transfer: any) {
     const lookedUpIn: string[] = []
+    const lent: any[] = []
+    const givenBack: any[] = []
     const server: any = fastify()
     await server.register(jwtValidator, { secret: SECRET })
     server.decorate('provider', {
       control: () => ({ kind: 'control' }),
-      tenant: async (row: any) => ({ kind: 'tenant', tenantId: row.id }),
-      releaseRequestScope: async () => {},
+      tenant: async (row: any, scope: any) => (lent.push(scope), { kind: 'tenant', tenantId: row.id }),
+      releaseRequestScope: async (scope: any) => void givenBack.push(scope),
       shutdown: async () => {}
     })
     server.decorate('tenantManager', {
@@ -308,7 +311,7 @@ describe('loader/transfer · with tenants, the upload is a tenant route', () => 
     server.addHook('onRequest', authHook)
     await mountTransfer(server)
     await server.ready()
-    return { server, lookedUpIn }
+    return { server, lookedUpIn, lent, givenBack }
   }
 
   it("serves a machine's integration token, found in the container of the tenant it names", async () => {
@@ -319,6 +322,46 @@ describe('loader/transfer · with tenants, the upload is a tenant route', () => 
     expect(lookedUpIn).toEqual([ACME.id])
     // The owner names the tenant: a token of another container with the same id is another owner.
     expect(calls.owners).toEqual([`${ACME.id}/token:t1`])
+    await server.close()
+  })
+
+  it('holds the container of an upload its client cut until the store is done with it', async () => {
+    const { manager } = fakeTransfer()
+    let stored!: () => void
+    const storing = new Promise<void>((resolve) => (stored = resolve))
+    let reached!: (left: Promise<void>) => void
+    const receiving = new Promise<{ left: Promise<void> }>((resolve) => (reached = (left) => resolve({ left })))
+    manager.handle = async (_req: any, res: any) => {
+      reached(new Promise((resolve) => res.once('close', resolve)))
+      await storing
+    }
+    const { server, lent, givenBack } = await buildWithTenants(manager)
+    await server.listen({ port: 0, host: '127.0.0.1' })
+    const token = server.jwt.sign({ sub: 'machine-1', tid: ACME.id, typ: INTEGRATION_TYP })
+    const client = net.connect(server.server.address().port, '127.0.0.1')
+    client.on('error', () => {})
+    client.write(
+      `POST /files HTTP/1.1\r\nhost: probe\r\nauthorization: Bearer ${token}\r\ncontent-type: application/offset+octet-stream\r\ncontent-length: 50\r\n\r\nhalf`
+    )
+    const { left } = await receiving
+    client.destroy()
+    await left
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect([lent.length, givenBack.length]).toEqual([1, 0])
+
+    stored()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(givenBack).toEqual(lent)
+    await server.close()
+  })
+
+  it('gives the container of a served upload back once', async () => {
+    const { server, lent, givenBack } = await buildWithTenants(fakeTransfer().manager)
+    const res = await upload(server, '/files', server.jwt.sign({ sub: 'machine-1', tid: ACME.id, typ: INTEGRATION_TYP }))
+    expect(res.statusCode).toBe(201)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect([lent.length, givenBack.length]).toEqual([1, 1])
+    expect(givenBack[0]).toBe(lent[0])
     await server.close()
   })
 

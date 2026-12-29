@@ -34,6 +34,13 @@ const PUBLIC = [{ code: 'public' }]
 const bag = globalThis as any
 bag.log = {}
 
+/** As both managers write it: a step goes in over an older one alone, and the answer says whether it went. */
+const spendStep = (row: any, counter: number) => {
+  if (row.mfaLastUsedCounter != null && row.mfaLastUsedCounter >= counter) return false
+  row.mfaLastUsedCounter = counter
+  return true
+}
+
 function people() {
   const users: any[] = [
     { id: 'u1', externalId: 'x-anna', email: 'anna@acme.test', password: 'HASH', roles: ['admin'], confirmed: true, blocked: false },
@@ -73,6 +80,7 @@ async function build(over: { accessLog?: any } = {}) {
     retrieveUserByExternalId: async (_c: any, ext: string) => users.find((u) => u.externalId === ext) ?? null,
     retrieveMfaSecret: async (_c: any, id: string) => secrets[id] ?? null,
     updateUserById: async (_c: any, id: string, data: any) => Object.assign(users.find((u) => u.id === id), data),
+    recordMfaCounter: async (_c: any, id: string, counter: number) => spendStep(users.find((u) => u.id === id), counter),
     saveMfaSecret: async (_c: any, id: string, secret: string) => ((secrets[id] = secret), true),
     enableMfa: async (_c: any, id: string) => ((users.find((u) => u.id === id).mfaEnabled = true), true),
     resetExternalId: async (_c: any, id: string) => {
@@ -87,7 +95,7 @@ async function build(over: { accessLog?: any } = {}) {
     retrieveSystemUserByExternalId: async (_c: any, ext: string) => operators.find((o) => o.externalId === ext) ?? null,
     retrieveSystemUserById: async (_c: any, id: string) => operators.find((o) => o.id === id) ?? null,
     retrieveMfaSecret: async (_c: any, id: string) => secrets[id] ?? null,
-    recordMfaCounter: async (_c: any, id: string, counter: number) => ((operators.find((o) => o.id === id).mfaLastUsedCounter = counter), true),
+    recordMfaCounter: async (_c: any, id: string, counter: number) => spendStep(operators.find((o) => o.id === id), counter),
     saveMfaSecret: async (_c: any, id: string, secret: string) => ((secrets[id] = secret), true),
     enableMfa: async (_c: any, id: string) => ((operators.find((o) => o.id === id).mfaEnabled = true), true)
   })
@@ -253,6 +261,30 @@ describe('auth · the flow routes of both planes (T-12.15, T-12.16, T-12.19 to T
       const replay = await step(server, again, { method: 'totp', code: 'SECRET-2-ok' })
       expect(replay.statusCode).toBe(401)
       expect(json(replay)).toMatchObject({ code: 'FLOW_CODE_INVALID', remaining: 4 })
+      await server.close()
+    })
+
+    it('opens one session for one code, when a second flow read the account before the first spent it', async () => {
+      const { server, users, sessions } = await build()
+      const before = { ...users[1] }
+      server.userManager.retrieveUserById = async () => before
+      const flowOf = async () => json(await start(server, 'mfa@acme.test')).flow
+      expect((await step(server, await flowOf(), { method: 'totp', code: 'SECRET-2-ok' })).statusCode).toBe(200)
+      const replay = await step(server, await flowOf(), { method: 'totp', code: 'SECRET-2-ok' })
+      expect([replay.statusCode, json(replay).code]).toEqual([401, 'FLOW_CODE_INVALID'])
+      expect(sessions.rows.size).toBe(1)
+      await server.close()
+    })
+
+    it('enrols nothing with a code another request has spent', async () => {
+      const { server, users, secrets } = await build()
+      bag.config.options.mfa_policy = 'MANDATORY'
+      const { flow } = json(await start(server, 'anna@acme.test'))
+      await step(server, flow, { method: 'totp', action: 'enrol' })
+      server.userManager.recordMfaCounter = async () => false
+      const res = await step(server, flow, { method: 'totp', code: 'ENROLLED-SECRET-ok' })
+      expect([res.statusCode, json(res).code]).toEqual([401, 'FLOW_CODE_INVALID'])
+      expect([users[0].mfaEnabled, secrets.u1]).toEqual([undefined, undefined])
       await server.close()
     })
 
@@ -452,6 +484,18 @@ describe('auth · the flow routes of both planes (T-12.15, T-12.16, T-12.19 to T
       const done = await step(server, controlFlowCredential, { method: 'totp', code: 'SECRET-S2-ok' }, '/system/auth')
       expect(done.statusCode).toBe(200)
       expect(server.jwt.decode(json(done).token)).toMatchObject({ sub: 'x-ops', scp: 'control' })
+      await server.close()
+    })
+
+    it('opens one platform session for one code, when a second flow read the operator before the first spent it', async () => {
+      const { server, operators, sessions } = await build()
+      const flowOf = async () => json(await start(server, 'ops@system.test', {}, '/system/auth')).flow
+      const before = { ...operators[1] }
+      server.systemUserManager.retrieveSystemUserById = async () => before
+      expect((await step(server, await flowOf(), { method: 'totp', code: 'SECRET-S2-ok' }, '/system/auth')).statusCode).toBe(200)
+      const replay = await step(server, await flowOf(), { method: 'totp', code: 'SECRET-S2-ok' }, '/system/auth')
+      expect([replay.statusCode, json(replay).code]).toEqual([401, 'FLOW_CODE_INVALID'])
+      expect(sessions.rows.size).toBe(1)
       await server.close()
     })
 

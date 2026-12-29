@@ -67,25 +67,57 @@ export function scrubPlan(tables: AppTables = appTables('public')): Map<string, 
 /**
  * Empties the credentials of the container `handle` opens, whose tables sit in `schema`. Only the
  * tables and columns that are there: a container at an older version may lack some.
+ *
+ * The application's triggers are off while it writes, in every table of the schema because a delete
+ * cascades: one that names the container it was made in fails on a renamed copy, and one that writes
+ * an audit row changes the counts a package is checked against. One transaction, so a failure leaves
+ * them as they were.
  */
 export async function scrubCredentials(handle: PostgresHandle, schema: string): Promise<void> {
   const plan = scrubPlan()
-  const present = await handle.execute<{ table_name: string; column_name: string }>(
-    sql`select table_name, column_name from information_schema.columns where table_schema = ${schema}`
-  )
+  await handle.transaction(async (tx) => {
+    const present = await tx.execute<{ table_name: string; column_name: string }>(
+      sql`select table_name, column_name from information_schema.columns where table_schema = ${schema}`
+    )
+    const triggers = await enabledTriggers(tx, schema)
+    for (const { table, trigger } of triggers) await tx.execute(sql.raw(`alter table ${table} disable trigger ${trigger}`))
 
-  for (const [table, columns] of plan) {
-    const there = new Set((present.rows ?? []).filter((r) => r.table_name === table).map((r) => r.column_name))
-    if (!there.size) continue
-    if (!columns) {
-      await handle.execute(sql.raw(`delete from ${escapeIdentifier(table)}`))
-      continue
+    for (const [table, columns] of plan) {
+      const there = new Set((present.rows ?? []).filter((r) => r.table_name === table).map((r) => r.column_name))
+      if (!there.size) continue
+      if (!columns) {
+        await tx.execute(sql.raw(`delete from ${escapeIdentifier(table)}`))
+        continue
+      }
+      const set = Object.entries(columns)
+        .filter(([name]) => there.has(name))
+        .map(([name, value]) => `${escapeIdentifier(name)} = ${value}`)
+      if (set.length) await tx.execute(sql.raw(`update ${escapeIdentifier(table)} set ${set.join(', ')}`))
     }
-    const set = Object.entries(columns)
-      .filter(([name]) => there.has(name))
-      .map(([name, value]) => `${escapeIdentifier(name)} = ${value}`)
-    if (set.length) await handle.execute(sql.raw(`update ${escapeIdentifier(table)} set ${set.join(', ')}`))
-  }
+
+    for (const { table, trigger, enable } of triggers) await tx.execute(sql.raw(`alter table ${table} ${enable} trigger ${trigger}`))
+  })
+}
+
+/** How `alter table` gives back each state of `pg_trigger.tgenabled`. */
+const ENABLE: Record<string, string> = { O: 'enable', A: 'enable always', R: 'enable replica' }
+
+/**
+ * The triggers of `schema` that are on, foreign keys excluded, each with the words that turn it on
+ * again as it was. A partitioned table comes before its partitions, which follow what is done to it.
+ */
+async function enabledTriggers(
+  tx: Parameters<Parameters<PostgresHandle['transaction']>[0]>[0],
+  schema: string
+): Promise<{ table: string; trigger: string; enable: string }[]> {
+  // Quoted by the server: the application names its tables and triggers as it likes.
+  const found = await tx.execute<{ table: string; trigger: string; state: string }>(
+    sql`select format('%I.%I', n.nspname, c.relname) as "table", quote_ident(t.tgname) as "trigger", t.tgenabled::text as state
+        from pg_trigger t join pg_class c on c.oid = t.tgrelid join pg_namespace n on n.oid = c.relnamespace
+        where n.nspname = ${schema} and not t.tgisinternal and t.tgenabled <> 'D'
+        order by t.oid`
+  )
+  return (found.rows ?? []).map(({ table, trigger, state }) => ({ table: String(table), trigger: String(trigger), enable: ENABLE[String(state)] }))
 }
 
 /**
@@ -93,12 +125,13 @@ export async function scrubCredentials(handle: PostgresHandle, schema: string): 
  * destruction shows them to an operator about to type a slug, and a package is checked against them.
  */
 export async function countRows(handle: PostgresHandle, schema: string): Promise<Record<string, number>> {
-  const tables = await handle.execute<{ table_name: string }>(
-    sql`select table_name from information_schema.tables where table_schema = ${schema} and table_type = 'BASE TABLE' order by table_name`
+  const tables = await handle.execute<{ table_name: string; quoted: string }>(
+    sql`select table_name, quote_ident(table_name) as quoted from information_schema.tables
+        where table_schema = ${schema} and table_type = 'BASE TABLE' order by table_name`
   )
   const rowCounts: Record<string, number> = {}
   for (const row of tables.rows ?? []) {
-    const counted = await handle.execute<{ n: number }>(sql.raw(`select count(*)::int as n from ${escapeIdentifier(row.table_name)}`))
+    const counted = await handle.execute<{ n: number }>(sql.raw(`select count(*)::int as n from ${row.quoted}`))
     rowCounts[row.table_name] = Number(counted.rows?.[0]?.n ?? 0)
   }
   return rowCounts

@@ -4,3 +4,10 @@ esm
 test
 node_modules
 **/node_modules
+
+# Secrets and data stay out of the build context, so no layer can hold them.
+**/.env*
+!**/.env.example
+data
+logs
+*.log

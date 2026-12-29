@@ -134,15 +134,15 @@ where it is used without passing through the configuration at all.
 | Variable | Default | Meaning | Lands in |
 |---|---|---|---|
 | `CONTROL_ENGINE` | `postgres` | engine of the control plane | `control.engine` |
-| `DATABASE_URL` | — | control plane connection; wins over the discrete variables | `control.url` |
+| `DATABASE_URL` | unset | control plane connection, in any form `node-postgres` accepts: `postgres://`, or a socket (`postgres://user:pw@/db?host=/var/run/postgresql`, `socket:/path?db=name`). `pg_dump` and `psql` get the same one, with `sslmode=no-verify`, which they do not know, as `require`. Wins over the discrete variables | `control.url` |
 | `DB_HOST` `DB_PORT` `DB_USERNAME` `DB_PASSWORD` `DB_NAME` | `127.0.0.1` `5432` `vminds` `vminds` `vminds` | discrete form, Postgres only | no key: read by the Postgres adapter, and only when `control.url` is empty |
 | `DB_SCHEMA` | `public` | Postgres schema of the control plane | `control.schema` |
 | `DB_POOL_MAX` | `10` | control plane pool size | `control.pool.max` |
 | `DB_POOL_IDLE_MS` | `30000` | how long an idle control plane connection is kept | `control.pool.idleTimeoutMs` |
 | `PGLITE_DATA_DIR` | in memory | where PGlite keeps the database; unset, it ends with the process | `control.dataDir` |
 | `TENANT_CONTAINERS_MAX_OPEN` | `20` | LRU limit of live containers | fallback of `tenants.containers.maxOpen` |
-| `EXPORT_DIRECTORY` | `./data/exports` | where tenant packages are written, one folder each, and where a restore reads them | `export_directory` |
-| `TENANT_EXPORT_MAX` | `3` | exports a tenant's administrator may start (`POST /exports`) in one window, failed ones included; past it 429 `EXPORT_QUOTA_EXCEEDED` with `Retry-After`. At most 100. The control plane's exports do not count. The `rateLimit` plugin, where it is on, allows ten times this per minute and address on the four export and download routes | no key |
+| `EXPORT_DIRECTORY` | `./data/exports` | where tenant packages are written, one folder each, and where a restore reads them. Created with mode `0700`; when it exists and other accounts can enter it, a start with tenants logs a WARN and leaves its mode as it is | `export_directory` |
+| `TENANT_EXPORT_MAX` | `3` | exports a tenant's administrator may start (`POST /exports`) in one window, failed ones included; past it 429 `EXPORT_QUOTA_EXCEEDED` with `Retry-After`. At most 100. The control plane's exports do not count. The `rateLimit` plugin, where it is on, allows ten times this per minute and address on the six export, list and download routes | no key |
 | `TENANT_EXPORT_WINDOW` | `3600` | seconds of the window `TENANT_EXPORT_MAX` counts in | no key |
 | `TENANT_EXPORT_RETENTION_DAYS` | unset, off | days a package of an export slot stays on the server before the hourly `exportRetention` job removes it, with a `tenant.export_expired` event. Runs only with a value above zero **and** `scheduler: true`; with either missing it stays off and a start with tenants logs a WARN. 7 is a sensible value. A package of a destruction is never removed, and a package on the server is not a backup (API_V5 §6.3) | no key |
 | `VOLCANIC_MAX_PAGE_SIZE` | `100` | Magic Query page-size clamp | no key: read by the query layer |
@@ -174,6 +174,7 @@ where it is used without passing through the configuration at all.
 | `ACCOUNT_CREATION_DEFAULT` | `invite` | the mode that applies until a tenant's administrator chooses; must be among the allowed ones, or the boot is refused | `accountCreation.default`, same rule |
 | `ADMIN_EMAIL` | none | read at boot, never at request time: creates a system user with `system:admin` when no row has the address, and promotes an existing one only while no superuser that can sign in exists | no key |
 | `DESTRUCTION_TOKEN_TTL` | `600` | seconds a destruction request stays valid | no key |
+| `TENANT_DRAIN_TIMEOUT` | `30` | seconds the requests already on a container are waited for before the export of a destruction or of a move, 0 to 3600; past them the operation answers 409 `TENANT_BUSY` and the tenant returns to its status (API_V5 §6.6) | no key |
 | `IMPERSONATION_TTL` | `1800` | seconds an impersonation token lasts; hard maximum 14400 | `impersonation_ttl` |
 | `AUTH_RATELIMIT_MAX` | `10` | requests per window, per address, on the routes that take a secret, and on unregister (the start of a login and of a step-up on both planes, register, change, forgot and reset password, email confirmation, the platform's renewal) | no key: read by `lib/api/auth/routes.ts` and `lib/api/system/routes.ts` |
 | `AUTH_RATELIMIT_WINDOW` | `60000` | that window, in milliseconds | no key: same |

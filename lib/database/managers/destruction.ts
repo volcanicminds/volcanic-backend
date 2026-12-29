@@ -32,6 +32,39 @@ export function createDestructionManager(): DestructionManagement {
     return { handle, request: table(handle, 'destructionRequest') }
   }
 
+  /**
+   * One attempt, reserved before anything is compared and never refunded, as in the login's code:
+   * concurrent guesses cannot share one. Null when the request has none left or is not live, or
+   * when it lacks the column `holding` names.
+   */
+  const spend = async (
+    ctx: ControlHandle,
+    what: string,
+    id: string,
+    input: { token: string; maxAttempts: number },
+    holding?: 'codeHash'
+  ): Promise<DestructionRequest | null> => {
+    const { handle, request } = requests(ctx, what)
+    const rows = await handle.db
+      .update(request)
+      .set({ codeAttempts: sql`${column(request, 'codeAttempts')} + 1` })
+      .where(
+        and(
+          eq(column(request, 'id'), id as never),
+          eq(column(request, 'tokenHash'), hashToken(String(input.token)) as never),
+          isNull(column(request, 'consumedAt')),
+          gt(column(request, 'expiresAt'), new Date() as never),
+          holding && isNotNull(column(request, holding)),
+          lt(column(request, 'codeAttempts'), input.maxAttempts as never)
+        )
+      )
+      .returning()
+    return (rows[0] as DestructionRequest) ?? null
+  }
+
+  const left = (row: DestructionRequest | null, maxAttempts: number): number =>
+    row ? Math.max(0, maxAttempts - Number(row.codeAttempts)) : 0
+
   return {
     isImplemented: () => true,
 
@@ -75,27 +108,15 @@ export function createDestructionManager(): DestructionManagement {
       return (rows[0] as DestructionRequest) ?? null
     },
 
-    /** One attempt is reserved before the comparison and never refunded, as in the login's code. */
+    async spendAttempt(ctx: ControlHandle, id: string, input) {
+      const row = await spend(ctx, 'spendAttempt', id, input)
+      return { ok: !!row, remaining: left(row, input.maxAttempts) }
+    },
+
     async checkCode(ctx: ControlHandle, id: string, input) {
-      const { handle, request } = requests(ctx, 'checkCode')
-      const rows = await handle.db
-        .update(request)
-        .set({ codeAttempts: sql`${column(request, 'codeAttempts')} + 1` })
-        .where(
-          and(
-            eq(column(request, 'id'), id as never),
-            eq(column(request, 'tokenHash'), hashToken(String(input.token)) as never),
-            isNull(column(request, 'consumedAt')),
-            gt(column(request, 'expiresAt'), new Date() as never),
-            isNotNull(column(request, 'codeHash')),
-            lt(column(request, 'codeAttempts'), input.maxAttempts as never)
-          )
-        )
-        .returning()
-      const row = rows[0] as DestructionRequest | undefined
-      if (!row) return { ok: false, remaining: 0 }
-      const remaining = Math.max(0, input.maxAttempts - Number(row.codeAttempts))
-      return { ok: sameMac(row.codeHash, challengeMac(String(input.token), String(input.code))), remaining }
+      const row = await spend(ctx, 'checkCode', id, input, 'codeHash')
+      const ok = !!row && sameMac(row.codeHash, challengeMac(String(input.token), String(input.code)))
+      return { ok, remaining: left(row, input.maxAttempts) }
     },
 
     /**
@@ -106,7 +127,7 @@ export function createDestructionManager(): DestructionManagement {
      * row and the drop leaves a record saying what was about to happen, which is the version
      * of the story an operator can act on.
      */
-    async consumeRequest(ctx: ControlHandle, id: string, exportRef: string) {
+    async consumeRequest(ctx: ControlHandle, id: string, exportRef: string | null) {
       const { handle, request } = requests(ctx, 'consumeRequest')
       const rows = await handle.db
         .update(request)

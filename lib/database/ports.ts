@@ -56,6 +56,8 @@ export interface PackagedDump extends ExportResult {
   readonly schema: string | null
   /** Rows per table after the credentials were emptied, as the dump loads back. */
   readonly rowCounts: Record<string, number>
+  /** The functions whose text names the container, which a rename does not follow (lib/database/containers/functions.ts). */
+  readonly boundFunctions: string[]
 }
 
 export interface ContainerReport {
@@ -69,9 +71,11 @@ export interface ContainerReport {
 export interface ContainerLifecycle {
   create(tenant: Tenant): Promise<void>
   export(tenant: Tenant, destination: string): Promise<ExportResult>
-  /** Irreversible, and only ever reached after a successful export. */
+  /** Irreversible and idempotent, and only ever reached after a successful export, or on a container already gone. */
   destroy(tenant: Tenant): Promise<void>
   inspect(tenant: Tenant): Promise<ContainerReport>
+  /** Whether the container is there, without opening it; throws when it cannot say. */
+  exists(tenant: Tenant): Promise<boolean>
 }
 
 /** What a data layer must hand back to the framework when it starts. */

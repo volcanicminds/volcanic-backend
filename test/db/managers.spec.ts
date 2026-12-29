@@ -253,13 +253,51 @@ describe('database/managers (T-2.5)', () => {
       expect((await manager.getTenantBySlug(control, 'acme'))!.id).toBe(created.id)
     })
 
-    it('refuses to move a container with an update', async () => {
+    it('updates the name and the configuration, whatever else the patch names', async () => {
       const tenantRow: any = await manager.getTenantBySlug(control, 'acme')
-      await manager.updateTenant(control, tenantRow.id, { name: 'Acme Two', locator: 'elsewhere' })
+      const patch: any = {
+        name: 'Acme Two',
+        config: { brand: 'red' },
+        locator: 'elsewhere',
+        status: 'destroyed',
+        slug: 'globex',
+        schemaVersion: '9999',
+        deletedAt: new Date(),
+        movedTo: 'nowhere'
+      }
+      await manager.updateTenant(control, tenantRow.id, patch)
 
       const after: any = await manager.getTenant(control, tenantRow.id)
-      expect(after.name).toBe('Acme Two')
-      expect(after.locator).toBe('acme') // moving data is a migration, not a field edit
+      expect(after).toEqual({ ...tenantRow, name: 'Acme Two', config: { brand: 'red' }, updatedAt: after.updatedAt })
+      expect(after.updatedAt.getTime()).toBeGreaterThanOrEqual(tenantRow.updatedAt.getTime())
+    })
+
+    it('changes a status only from the one the caller read, once', async () => {
+      const row: any = await manager.createTenant(control, { name: 'Leaving', slug: 'leaving', locator: 'leaving' })
+      const change = { from: 'active', to: 'destroying' } as const
+      const answers = await Promise.all([
+        manager.changeTenantStatus(control, row.id, change),
+        manager.changeTenantStatus(control, row.id, change)
+      ])
+      expect(answers.filter(Boolean)).toHaveLength(1)
+      expect(answers.find(Boolean)).toMatchObject({ id: row.id, status: 'destroying' })
+    })
+
+    it('leaves a tenant in transit to the operation that holds it, and to a restore', async () => {
+      const row: any = await manager.getTenantBySlug(control, 'leaving')
+      expect(row.status).toBe('destroying')
+      expect(await manager.updateTenant(control, row.id, { name: 'Other' })).toBeNull()
+      expect(await manager.suspendTenant(control, row.id)).toBe(false)
+      expect(await manager.softDeleteTenant(control, row.id)).toBe(false)
+      // Only a tenant that left service for a move can be marked moved.
+      expect(await manager.markTenantMoved(control, row.id, 'eu-west-2')).toBe(false)
+      expect(((await manager.getTenant(control, row.id)) as any).status).toBe('destroying')
+
+      expect(await manager.restoreTenant(control, row.id)).toBe(true)
+      expect(await manager.markTenantMoved(control, row.id, 'eu-west-2')).toBe(false)
+      expect(await manager.changeTenantStatus(control, row.id, { from: 'active', to: 'moving' })).toMatchObject({ status: 'moving' })
+      expect(await manager.markTenantMoved(control, row.id, 'eu-west-2')).toBe(true)
+      expect(await manager.getTenant(control, row.id)).toMatchObject({ status: 'moved', movedTo: 'eu-west-2' })
     })
 
     it('separates archiving the registry row from destroying the data', async () => {
@@ -279,7 +317,8 @@ describe('database/managers (T-2.5)', () => {
       expect(await manager.restoreTenant(control, row.id)).toBe(false)
       expect(await manager.suspendTenant(control, row.id)).toBe(false)
       expect(await manager.softDeleteTenant(control, row.id)).toBe(false)
-      expect(await manager.updateTenant(control, row.id, { status: 'active', name: 'Back' })).toBeNull()
+      expect(await manager.updateTenant(control, row.id, { name: 'Back' })).toBeNull()
+      expect(await manager.changeTenantStatus(control, row.id, { from: 'destroyed', to: 'active' })).toBeNull()
 
       const after: any = await manager.getTenant(control, row.id)
       expect(after.status).toBe('destroyed')
@@ -340,6 +379,40 @@ describe('database/managers (T-2.5)', () => {
       expect((await systemUsers.retrieveSystemUserById(control, user.id)).blocked).toBe(true)
       await systemUsers.unblockSystemUserById(control, user.id)
       expect((await systemUsers.retrieveSystemUserById(control, user.id)).blocked).toBe(false)
+    })
+  })
+
+  // One statement decides on both planes: a value read before it says nothing of a call in between.
+  describe('the step of a second factor', () => {
+    const planes = {
+      tenant: async () => {
+        const { id }: any = await users.createUser(tenant, { email: 'step@acme.test', password: 'Step-pw-1234567' })
+        return {
+          record: (counter: number) => users.recordMfaCounter(tenant, id, counter),
+          stored: async () => ((await users.retrieveUserById(tenant, id)) as any).mfaLastUsedCounter
+        }
+      },
+      control: async () => {
+        const { id }: any = await systemUsers.createSystemUser(control, { email: 'step@system.test', password: 'Step-pw-1234567' })
+        return {
+          record: (counter: number) => systemUsers.recordMfaCounter(control, id, counter),
+          stored: async () => ((await systemUsers.retrieveSystemUserById(control, id)) as any).mfaLastUsedCounter
+        }
+      }
+    }
+    for (const [plane, open] of Object.entries(planes)) {
+      it(`is spent once, and never goes back: ${plane}`, async () => {
+        const { record, stored } = await open()
+        expect(await stored()).toBeNull()
+        expect(await record(100)).toBe(true)
+        expect([await record(100), await record(99), await stored()]).toEqual([false, false, 100])
+        expect((await Promise.all([record(101), record(101), record(101)])).filter(Boolean)).toEqual([true])
+        expect(await stored()).toBe(101)
+      })
+    }
+
+    it('is not spent for an account that is not there', async () => {
+      expect(await users.recordMfaCounter(tenant, '00000000-0000-4000-8000-000000000000', 1)).toBe(false)
     })
   })
 })

@@ -149,8 +149,11 @@ describe('manifest · the framework own routes, through the loader', () => {
       expect(action('destruction-request').input).toBeUndefined()
     })
 
-    it('asks the export for its profile, which has no default (T-17.10)', () => {
-      expect(action('exports').input.fields).toEqual([{ name: 'profile', type: 'enum', required: true }])
+    it('asks the export for its profile, which has no default (T-17.10), and offers the move', () => {
+      expect(action('exports').input.fields).toEqual([
+        { name: 'profile', type: 'enum', required: true },
+        { name: 'move', type: 'boolean' }
+      ])
     })
 
     it("gives the export, the download, the import and the move to system:admin alone, no capability's holder (T-17.11)", () => {

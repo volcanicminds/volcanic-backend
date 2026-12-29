@@ -193,13 +193,14 @@ export async function mfaEnable(req: FastifyRequest, reply: FastifyReply) {
   // locks an operator out after the first enrolment: the delta of a code typed in its own window
   // is zero, and every later code, also zero, then reads as already spent.
   const { valid, counter } = absoluteStep(await req.server['mfaManager'].verify(String(token), String(secret)))
-  if (!valid) return reply.status(400).send(httpError(400, 'The code is not valid'))
+  // The step is spent before the code opens anything, and one already spent answers like a wrong code.
+  const spent = valid && (counter === null || (await manager(req).recordMfaCounter(control(req), actor.id, counter)))
+  if (!spent) return reply.status(400).send(httpError(400, 'The code is not valid'))
 
   await manager(req).saveMfaSecret(control(req), actor.id, String(secret))
   await manager(req).enableMfa(control(req), actor.id)
-  if (counter !== null) await manager(req).recordMfaCounter(control(req), actor.id, counter)
   await recordControlAccess(req, { event: 'mfa.enrolled', outcome: 'success', subjectId: actor.externalId ?? null, methods: ['totp'] })
 
-  if (log.i) log.info(`System MFA enabled for ${actor.email}`)
+  if (log.i) log.info(`System MFA enabled for system user ${actor.id}`)
   return { ok: true }
 }

@@ -106,7 +106,7 @@ single `'*'` flow with an optional `totp` stage.
 | `flows[].roles` | role codes of the plane's catalogue (`config/roles.ts`, `config/systemRoles.ts`), or `'*'` |
 | `flows[].identifiers` | the identifiers this flow accepts, a subset of `identify`. Absent: all of them |
 | `flows[].stages` | verifiers only. `idp-mfa` is allowed where `identify` lists `oidc` (§6.3) |
-| `returnUrl` | where the return from an external provider sends the browser (§5.5). Without it the return answers 200 `{ ok }` and the console must be reached some other way |
+| `returnUrl` | where the return from an external provider sends the browser (§5.5): an absolute `http` or `https` address, or the boot is refused. Without it the return answers 200 `{ ok }` and the console must be reached some other way |
 | `providers` | identity providers declared by the deployment (§6.1) |
 
 ### 2.2 Limits

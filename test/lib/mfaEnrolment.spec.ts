@@ -49,6 +49,7 @@ async function build() {
     isValidUser: async (u: any) => !!u && !u.blocked,
     retrieveUserByExternalId: async (_c: any, ext: string) => users.find((u) => u.externalId === ext) ?? null,
     updateUserById: async () => ({}),
+    recordMfaCounter: async () => true,
     saveMfaSecret: async (_c: any, id: string, secret: string) => written.push({ plane: 'tenant', id, secret }),
     enableMfa: async (_c: any, id: string) => ((users.find((u) => u.id === id)!.mfaEnabled = true), true)
   })
@@ -57,7 +58,7 @@ async function build() {
     retrieveSystemUserByExternalId: async (_c: any, ext: string) => operators.find((o) => o.externalId === ext) ?? null,
     saveMfaSecret: async (_c: any, id: string, secret: string) => written.push({ plane: 'control', id, secret }),
     enableMfa: async (_c: any, id: string) => ((operators.find((o) => o.id === id)!.mfaEnabled = true), true),
-    recordMfaCounter: async () => ({})
+    recordMfaCounter: async () => true
   })
   server.decorate('mfaManager', {
     generateSetup: async () => ({ secret: 'NEW-SECRET', qrCode: 'data:' }),
@@ -218,6 +219,24 @@ describe('mfa · the account routes of the second factor, on both planes', () =>
       const enable = await server.inject({ method: 'POST', url: '/auth/mfa/enable', cookies, payload: { secret: 'ATTACKER-SECRET', token: '123456' } })
       expect([enable.statusCode, codeOf(enable)]).toEqual([409, 'MFA_ALREADY_ENABLED'])
       expect(written).toEqual([])
+      await server.close()
+    })
+
+    it('enables nothing with a code another request has spent, on either plane', async () => {
+      const { server, written, users, operators } = await build()
+      const payload = { secret: 'NEW-SECRET', token: '123456' }
+      const calls = [
+        { manager: server.userManager, url: '/auth/mfa/enable', cookies: tenantSession(server, USER), row: users[0] },
+        { manager: server.systemUserManager, url: '/system/auth/mfa/enable', cookies: controlSession(server, OPERATOR), row: operators[0] }
+      ]
+      for (const { manager, url, cookies, row } of calls) {
+        manager.recordMfaCounter = async () => false
+        expect([url, (await server.inject({ method: 'POST', url, cookies, payload })).statusCode]).toEqual([url, 400])
+        expect([row.mfaEnabled, written]).toEqual([undefined, []])
+        manager.recordMfaCounter = async () => true
+        expect((await server.inject({ method: 'POST', url, cookies, payload })).statusCode).toBeLessThan(300)
+        expect(written.splice(0)).toHaveLength(1)
+      }
       await server.close()
     })
 

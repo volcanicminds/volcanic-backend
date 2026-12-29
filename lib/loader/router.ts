@@ -7,6 +7,7 @@ import { normalizeRouteCache, buildCacheHooks, cacheEnabled } from '../util/cach
 import { isSystemRoleCode, SHARED_CAPABILITIES, SYSTEM_CAPABILITIES, SYSTEM_PREFIX } from './roles.js'
 import { isTenancyEnabled } from '../util/tenancy.js'
 import { problemIn, relative } from './problems.js'
+import { whileHandling } from './tenant.js'
 import { globSync } from 'glob'
 import { existsSync } from 'node:fs'
 import path from 'path'
@@ -441,9 +442,13 @@ export async function controllerHandler(file: string, func: string) {
     // ERR_HTTP_HEADERS_SENT. Handing back the reply, a thenable settled when the response
     // ends, keeps the sync contract. An async controller that sends must still `return reply`.
     // Read off the module at each call, so a reassigned export is seen.
-    const result = module[func](req, reply)
-    if (result === undefined) return reply
-    return await result
+    let answersThroughReply = false
+    const result = await whileHandling(req, () => {
+      const returned = module[func](req, reply)
+      answersThroughReply = returned === undefined
+      return returned
+    })
+    return answersThroughReply ? reply : result
   }
 }
 
@@ -513,7 +518,11 @@ async function applyRoutes(server: any, routes: ConfiguredRoute[], problems: str
         // and an answer already kept must not get past it.
         routeDef.preHandler = [...((midds as any).preHandler || []), cacheHooks.preHandler]
       }
-      if (cacheHooks?.onSend) routeDef.onSend = cacheHooks.onSend
+      if (cacheHooks?.onSend) {
+        // The cache writes after the route's own middlewares, so it sees the answer they leave: a
+        // `set-cookie` one of them adds keeps it out. They run on a replay too, on the kept body.
+        routeDef.onSend = [...((midds as any).onSend || []), cacheHooks.onSend]
+      }
 
       try {
         server.route(routeDef)

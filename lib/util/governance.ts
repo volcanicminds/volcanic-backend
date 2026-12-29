@@ -115,17 +115,62 @@ export async function governed<T, H extends DataHandle = ControlHandle>(
   event: (result: T) => GovernanceEvent | null,
   options: { intentId?: string; container?: H } = {}
 ): Promise<T> {
+  return (await changing(source, 'success', change, event, options)).result
+}
+
+/** A change and its event in one transaction, whatever the outcome says; `id` is the event's row, null when none was written. */
+async function changing<T, H extends DataHandle = ControlHandle>(
+  source: Source,
+  outcome: GovernanceLogEntry['outcome'],
+  change: (tx: H) => Promise<T>,
+  event: (result: T) => GovernanceEvent | null,
+  options: { intentId?: string; container?: H } = {}
+): Promise<{ result: T; id: string | null }> {
   const { manager: governance, ctx } = assertGovernanceLog<H>(source, options.container)
   // Cast and not annotated: an annotated `null` stays narrowed to null past the callback that assigns it.
   let written = null as GovernanceEvent | null
+  let id: string | null = null
   const result = await governance.within(ctx, async (tx) => {
     const changed = await change(tx)
     written = event(changed)
-    if (written) await governance.record(tx, entryOf(source, written, 'success', options.intentId))
+    if (written) id = (await governance.record(tx, entryOf(source, written, outcome, options.intentId))).id
     return changed
   })
-  if (written) said(source, written, 'success')
-  return result
+  if (written) said(source, written, outcome)
+  return { result, id }
+}
+
+/**
+ * The intent of such an effect with the change of the registry that announces it, in one
+ * transaction: a tenant leaves service with the row that says why. Null when `event` says nothing
+ * changed, and the effect must not start then either.
+ */
+export async function intendWith<T>(
+  source: Source,
+  change: (tx: ControlHandle) => Promise<T>,
+  event: (result: T) => GovernanceEvent | null
+): Promise<{ intent: string; result: T } | null> {
+  const { result, id } = await changing(source, 'intent', change, event)
+  return id === null ? null : { intent: id, result }
+}
+
+/**
+ * The failure of an intent with the change that undoes what its intent announced, in one
+ * transaction. Never throws: false when nothing was written, and then nothing was undone either.
+ */
+export async function failWith<T>(
+  source: Source,
+  intentId: string,
+  change: (tx: ControlHandle) => Promise<T>,
+  event: (result: T) => GovernanceEvent
+): Promise<boolean> {
+  try {
+    await changing(source, 'failure', change, event, { intentId })
+    return true
+  } catch (error) {
+    if (log.e) log.error(`Governance log: the failure of intent ${intentId} not written, and its change not undone (${(error as Error)?.message})`)
+    return false
+  }
 }
 
 /** The intent of an effect no transaction reaches. It throws, and the effect must not start, when the row is not written. */
@@ -136,16 +181,19 @@ export async function intend(source: Source, event: GovernanceEvent): Promise<st
   return row.id
 }
 
-/** The outcome of an intent, once the effect is over. Never throws: the effect already happened. */
+/**
+ * The outcome of an intent, once the effect is over. Never throws: the effect already happened.
+ * A null intent is an act refused before it had one: its failure is the only row it leaves.
+ */
 export async function settle(
   source: Source,
-  intentId: string,
+  intentId: string | null,
   outcome: 'success' | 'failure',
   event: GovernanceEvent
 ): Promise<void> {
   try {
     const { manager: governance, ctx } = writerOf(source)
-    await governance!.record(ctx!, entryOf(source, event, outcome, intentId))
+    await governance!.record(ctx!, entryOf(source, event, outcome, intentId ?? undefined))
     said(source, event, outcome)
   } catch (error) {
     if (log.e) {

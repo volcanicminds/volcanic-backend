@@ -123,6 +123,8 @@ describe('loaders · what a consuming project may override (T-9.5)', () => {
     expect(entry.enable).toBe(true)
     expect(entry.primaryKey).toBe('uuid')
 
+    // Every method that changes a record is tracked, a partial change included.
+    expect(Object.keys(tracking).sort()).toEqual(['PATCH::/products/:id', 'PUT::/products/:id'])
     // GET is not a tracked method: dropped, rather than stored and ignored later.
     expect(Object.values(tracking).some((t: any) => t.method === 'GET')).toBe(false)
   })

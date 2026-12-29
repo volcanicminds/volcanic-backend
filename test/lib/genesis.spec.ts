@@ -108,6 +108,34 @@ describe('loader/genesis — ensureGenesisAdmin', () => {
     expect(calls).toEqual([{ tx: 'tx', user: expect.objectContaining({ email: 'founder@x.com' }), origin: 'genesis', fields: {} }])
   })
 
+  it('names the founder by id or by the variable, and never writes an address in the log', async () => {
+    process.env.ADMIN_EMAIL = 'founder@x.com'
+    process.env.ADMIN_PASSWORD = 'Given-pw-123'
+    const savedLog = (global as any).log
+    const lines: string[] = []
+    const keep = (line: string) => void lines.push(line)
+    ;(global as any).log = { i: true, w: true, e: true, f: true, info: keep, warn: keep, error: keep, fatal: keep }
+    try {
+      for (const manager of [
+        { existing: null },
+        { existing: { id: 'u1', roles: ['public'] } },
+        { existing: { id: 'u1', roles: ['public'] }, count: 1 },
+        { existing: { id: 'u1', roles: ['admin'] }, founders: 1 }
+      ]) {
+        await ensureGenesisAdmin(serverWith(fakeManager(manager)))
+      }
+    } finally {
+      ;(global as any).log = savedLog
+    }
+    expect(lines).toEqual([
+      expect.stringContaining('the sovereign founder of ADMIN_EMAIL'),
+      expect.stringContaining('reconciled user u1'),
+      expect.stringContaining('user u1 does not hold admin'),
+      expect.stringContaining('user u1 is admin')
+    ])
+    expect(lines.join('\n')).not.toContain('@')
+  })
+
   it('promotes an existing non-admin founder', async () => {
     process.env.ADMIN_EMAIL = 'founder@x.com'
     const um = fakeManager({ existing: { id: 'u1', roles: ['public'] } })

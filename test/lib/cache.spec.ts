@@ -150,6 +150,30 @@ describe('util/cache · a cached route behind its own middleware', () => {
     expect(refused.body).not.toContain('42')
     await server.close()
   })
+
+  it("runs the middleware's onSend and the cache's, and keeps no answer the middleware put a cookie on", async () => {
+    configureCache({ enabled: false })
+    configureCache({ enabled: true, ttl: 60 })
+    invalidateCache('vault')
+    const server = fastify()
+    await loaderRouter.apply({
+      route: (def: any) => def.path === '/vault' && server.route({ ...def, url: def.path, schema: undefined })
+    })
+    const read = (headers = {}) => server.inject({ url: '/vault', headers: { 'x-api-key': 'right', ...headers } })
+    const { hits } = cacheStats()
+
+    const personal = await read({ 'x-visitor': 'anna' })
+    expect(personal.headers).toMatchObject({ 'x-gate': 'passed', 'set-cookie': 'visitor=anna' })
+    // Nothing was kept, so the next caller's answer is a fresh one, and the one after it a replay.
+    for (const expected of [hits, hits + 1]) {
+      const plain = await read()
+      expect(plain.json()).toEqual({ secret: 42 })
+      expect(plain.headers['x-gate']).toBe('passed')
+      expect(plain.headers['set-cookie']).toBeUndefined()
+      expect(cacheStats().hits).toBe(expected)
+    }
+    await server.close()
+  })
 })
 
 describe('util/cache · the default TTL follows the deployment (D-26)', () => {

@@ -27,6 +27,8 @@ import {
   PackageSignatureError,
   createPackage,
   exportRoot,
+  fileEntries,
+  isWhole,
   openPackage,
   packageDir,
   packageNames,
@@ -36,8 +38,10 @@ import {
   sweepPackages,
   tarPackage,
   writeEnvelope,
-  type PackageSlot
+  type PackageSlot,
+  type PeekedPackage
 } from './tenantPackage.js'
+import { canWorkAlone, outOfService, refuseBusy, refuseInTransit } from './tenantTransit.js'
 
 //
 // The export and the download of a tenant's package, for both planes (docs/API_V5.md §6.3). The
@@ -68,6 +72,8 @@ export interface PackagedDump {
   schemaVersion: string | null
   schema: string | null
   rowCounts: Record<string, number>
+  /** The functions whose text names the container: a restore under another locator would leave them writing into it. */
+  boundFunctions: string[]
 }
 
 /** What an export answers: a package is named, never located. */
@@ -90,13 +96,21 @@ export type ContainerPreview = {
   rowCounts: Record<string, number>
   schemaVersion: string | null
   lastExportAt?: string
+  /** True when nothing is there to count: a destruction then only completes what is left. */
+  containerGone?: boolean
 }
 
 export interface ContainerProvider extends DataProvider {
   readonly strategy: TenantStrategy
   createContainer(tenant: Tenant): Promise<boolean>
   forLocator(locator: string, tenantId: string): Promise<TenantHandle>
+  /** Idempotent: a container already gone is not a failure. */
   dropContainer(locator: string): Promise<void>
+  /**
+   * Whether the container of this locator is there, without opening it; throws when it cannot say.
+   * A provider without it cannot destroy a tenant (503 `DESTRUCTION_NOT_AVAILABLE`).
+   */
+  containerExists?(locator: string): Promise<boolean>
   /** `pack` runs on the scratch copy, after the credentials are emptied and before the rows are counted. */
   exportContainer(
     tenant: Tenant,
@@ -110,6 +124,10 @@ export interface ContainerProvider extends DataProvider {
   inspectContainer(tenant: Tenant): Promise<ContainerPreview>
   /** Runs `fn` under a lock no other process holds, or answers null when one does. */
   withLock?<T>(name: string, fn: () => Promise<T>): Promise<T | null>
+  /** Runs `fn` with no request on the container, new ones refused until it ends, or answers null after `timeoutMs`. */
+  whenIdle?<T>(locator: string, timeoutMs: number, fn: () => Promise<T>): Promise<T | null>
+  /** Why a declared container name is not allowed, or null: a word of the DDL, a name of the platform. */
+  locatorRefusal?(locator: string): string | null
 }
 
 export interface MigrationPort {
@@ -165,6 +183,26 @@ export function warnExportCleanupOff(): boolean {
   return true
 }
 
+/**
+ * The warning at the start when an account other than the server's reaches the export folder: a
+ * package is a customer's data in clear. A warning and never a `chmod`, since the mode of a folder
+ * that exists is a volume's or an operator's choice. True when it warned.
+ */
+export function warnExportFolderOpen(): boolean {
+  // Windows answers a mode that says nothing about who reads the folder.
+  if (!isTenancyEnabled() || process.platform === 'win32') return false
+  const root = exportRoot()
+  const mode = fs.statSync(root, { throwIfNoEntry: false })?.mode
+  if (mode === undefined || (mode & 0o077) === 0) return false
+  if (log.w) {
+    log.warn(
+      `The export folder ${root} is open to other accounts of this machine (mode ${(mode & 0o777).toString(8)}): it holds ` +
+        "tenants' data. Give it to the server's user alone (chmod 700)."
+    )
+  }
+  return true
+}
+
 /** A destroyed tenant keeps its row as the record of the destruction, and no change reaches it. */
 export function refuseDestroyed(reply: FastifyReply, tenant: Tenant | null) {
   if (tenant?.status !== 'destroyed') return null
@@ -210,7 +248,7 @@ export async function exportTenant(
       schemaVersion,
       strategy: provider.strategy,
       engine: tenant.engine,
-      dump: { file: DUMP, schema: dump.schema, rowCounts: dump.rowCounts },
+      dump: { file: DUMP, schema: dump.schema, rowCounts: dump.rowCounts, boundFunctions: dump.boundFunctions },
       packages: lifecycles.map((l) => {
         const artifact = artifacts.find((a) => a.name === l.name)
         return {
@@ -287,20 +325,23 @@ async function quotaWait(req: FastifyRequest, tenantId: string): Promise<number>
 export async function exportPackage(
   req: FastifyRequest,
   reply: FastifyReply,
-  request: { tenantId: string; profile: PackageProfile; slot: PackageSlot }
+  request: { tenantId: string; profile: PackageProfile; slot: PackageSlot; move?: boolean }
 ) {
   const tenants: TenantManagement = req.server['tenantManager']
   const tenant = await tenants.getTenant(control(req), request.tenantId)
   if (!tenant) return reply.status(404).send()
-  const destroyed = refuseDestroyed(reply, tenant)
-  if (destroyed) return destroyed
+  const { slot, profile, move = false } = request
+  // A move may export again a tenant that is `moving`: its last package may be lost. Any other
+  // export of a tenant in transit would replace the package the transit is for, or read a
+  // container about to be dropped.
+  const refused = refuseDestroyed(reply, tenant) ?? (move && tenant.status === 'moving' ? null : refuseInTransit(reply, tenant))
+  if (refused) return refused
 
   const provider = providerOf(req)
-  if (!provider?.exportContainer || !provider.withLock) {
+  if (!provider?.exportContainer || !provider.withLock || (move && !canWorkAlone(provider))) {
     return reply.status(503).send(httpError(503, 'This data layer cannot export a container', 'EXPORT_NOT_AVAILABLE'))
   }
 
-  const { slot, profile } = request
   const done = await provider.withLock(slotLock(tenant.id, slot), async () => {
     // Counted under the lock: two requests of one tenant cannot both read the count below the quota.
     if (slot === 'tenant') {
@@ -312,7 +353,7 @@ export async function exportPackage(
           .send(httpError(429, `This tenant used its exports for now: try again in ${wait} seconds`, 'EXPORT_QUOTA_EXCEEDED'))
       }
     }
-    return await exportInSlot(req, reply, provider, tenant, profile, slot)
+    return await exportInSlot(req, reply, provider, tenant, { profile, slot, move })
   })
   if (done === null) {
     return reply.status(409).send(httpError(409, 'Another export of this tenant is running in the same plane', 'EXPORT_IN_PROGRESS'))
@@ -324,14 +365,16 @@ export async function exportPackage(
  * The version is read from the CONTAINER, not from the registry row, and read before the dump
  * starts: the row says what the last migration run believed, the container says what it actually
  * has, and an export is a file that will outlive both.
+ *
+ * With `move` the tenant leaves service first (lib/util/tenantTransit.ts) and stays `moving` once
+ * the package is whole; a failure gives its status back.
  */
 async function exportInSlot(
   req: FastifyRequest,
   reply: FastifyReply,
   provider: ContainerProvider,
   tenant: Tenant,
-  profile: PackageProfile,
-  slot: PackageSlot
+  { profile, slot, move }: { profile: PackageProfile; slot: PackageSlot; move: boolean }
 ) {
   const migrations = migrationsOf(req)
   const schemaVersion = migrations?.version
@@ -341,13 +384,25 @@ async function exportInSlot(
   // A dump is a copy of a customer's data leaving the database, and no transaction reaches it: the
   // intent is written first, and without it the dump does not start.
   const exported = { action: 'tenant.exported', tenantId: tenant.id } as const
-  const intent = await intend(req, { ...exported, detail: { schemaVersion, profile, slot } })
+  const announced = { ...exported, detail: { schemaVersion, profile, slot } }
+  let intent: string
   let result: ExportedPackage & { dir: string }
-  try {
-    result = await exportTenant(req, provider, tenant, schemaVersion, profile, slot)
-  } catch (error) {
-    await settle(req, intent, 'failure', { ...exported, detail: { slot, reason: failureOf(error) } })
-    throw error
+  if (move && canWorkAlone(provider)) {
+    const outcome = await outOfService(req, provider, tenant, { to: 'moving', event: announced }, async (held) => ({
+      intent: held.intent,
+      // The row as it left service: `move` compares it with the registry's.
+      result: await exportTenant(req, provider, held.tenant, schemaVersion, profile, slot)
+    }))
+    if ('busy' in outcome) return refuseBusy(reply, outcome.busy)
+    ;({ intent, result } = outcome.done)
+  } else {
+    intent = await intend(req, announced)
+    try {
+      result = await exportTenant(req, provider, tenant, schemaVersion, profile, slot)
+    } catch (error) {
+      await settle(req, intent, 'failure', { ...exported, detail: { slot, reason: failureOf(error) } })
+      throw error
+    }
   }
 
   // Only now, with the new one sealed: a failed export leaves the previous package where it was.
@@ -373,6 +428,55 @@ export function refusePackage(reply: FastifyReply, error: unknown) {
 }
 
 /**
+ * Whether a caller may see a package at all: the tenant its envelope names, and on the tenant
+ * plane never an `operator` one. The list and the download ask the same question.
+ */
+const isReachable = (found: PeekedPackage | null, caller: { tenantId: string; operator: boolean }): boolean =>
+  found?.envelope.tenant?.id === caller.tenantId && (caller.operator || found.manifest.profile === 'client')
+
+/** What a list says of a package: what its manifest records, and whether the files are still what it records. */
+export interface ListedPackage {
+  package: string
+  createdAt: string
+  bytes: number
+  profile: PackageProfile
+  schemaVersion: string | null
+  slot: PackageSlot | null
+  signed: boolean
+  state: 'ready' | 'damaged'
+}
+
+/**
+ * The packages a caller can download, the newest first, read from the export directory: an answer
+ * that never reached its client, or a page that was closed, does not lose the package it named. A
+ * package being written has no envelope and is not listed. The state is read from names and sizes;
+ * the hashes are the download's check.
+ */
+export function listPackages(caller: { tenantId: string; operator: boolean }): ListedPackage[] {
+  const found: ListedPackage[] = []
+  for (const name of packageNames()) {
+    const dir = path.join(exportRoot(), name)
+    const peeked = peekPackage(dir)
+    if (!peeked || !isReachable(peeked, caller)) continue
+    const { manifest, envelope } = peeked
+    found.push({
+      package: name,
+      createdAt: String(manifest.createdAt),
+      bytes: fileEntries(manifest)?.reduce((sum, file) => sum + file.bytes, 0) ?? 0,
+      profile: manifest.profile,
+      // Read from a file anybody with the disk can write: one value of another type would make the
+      // whole list fail its schema.
+      schemaVersion: typeof manifest.schemaVersion === 'string' ? manifest.schemaVersion : null,
+      slot: envelope.slot === 'control' || envelope.slot === 'tenant' ? envelope.slot : null,
+      signed: !!envelope.signature,
+      state: isWhole(dir, manifest) ? 'ready' : 'damaged'
+    })
+  }
+  // The name carries the instant too, so two packages of one millisecond still have one order.
+  return found.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.package.localeCompare(a.package))
+}
+
+/**
  * The package as one tar file (docs/API_V5.md §6.3), in the profile its manifest names and in no
  * other: the dump was written for that profile. A `client` package leaves the envelope out, and is
  * what goes to a customer; an `operator` package is whole, for a restore elsewhere. Checked before
@@ -390,7 +494,7 @@ export async function sendPackage(
   request: { tenantId: string; name: unknown; operator: boolean }
 ) {
   const dir = packageDir(request.name)
-  if (!dir || peekPackage(dir)?.envelope.tenant?.id !== request.tenantId) return reply.status(404).send()
+  if (!dir || !isReachable(peekPackage(dir), request)) return reply.status(404).send()
   const name = String(request.name)
 
   let opened: Awaited<ReturnType<typeof openPackage>>
@@ -400,7 +504,7 @@ export async function sendPackage(
     return refusePackage(reply, error)
   }
   const { profile } = opened.manifest
-  if (profile === 'operator' && !request.operator) return reply.status(404).send()
+  if (!isReachable(opened, request)) return reply.status(404).send()
 
   const downloaded = { action: 'tenant.downloaded', tenantId: request.tenantId } as const
   const detail = { package: name, manifestSha256: opened.sha256, profile }

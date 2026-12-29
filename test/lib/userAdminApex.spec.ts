@@ -412,6 +412,18 @@ describe('users · the admin apex (T-9.5)', () => {
       expect(calls.length).toBe(0)
     })
 
+    it('holds the password an administrator sets to the same rule as every other', async () => {
+      setConfig({ allow_admin_change_password_users: true })
+      for (const password of ['weak', 'alllowercase1!', `Aa1!${'x'.repeat(69)}`]) {
+        const { req, calls, reply } = request({ callerRoles: ['admin'], targetId: EDITOR.id, data: { password } })
+        await resetPasswordByAdmin(req, reply)
+        expect([password, reply.sent.code, calls]).toEqual([password, 400, []])
+      }
+      const { req, calls, reply } = request({ callerRoles: ['admin'], targetId: EDITOR.id, data: { password: 'Str0ng-passw0rd!' } })
+      await resetPasswordByAdmin(req, reply)
+      expect([reply.sent.code, calls]).toEqual([200, [['resetPassword', EDITOR.id]]])
+    })
+
     it('refuses a non-admin caller even when the feature is on', async () => {
       setConfig({ allow_admin_change_password_users: true })
       const { req, calls, reply } = request({

@@ -8,6 +8,7 @@ import { firstBy } from '../prepared.js'
 import { envInt } from '../env.js'
 import { hasEmail, normalizeEmail } from '../email.js'
 import { keepingLastHolder } from './lastHolder.js'
+import { whereStepUnspent } from './mfaStep.js'
 import { writingEmail } from './user.js'
 
 //
@@ -209,11 +210,12 @@ export function createSystemUserManager(): SystemUserManagement {
     /** The replay guard: a TOTP step is accepted once, and never again. */
     async recordMfaCounter(ctx: ControlHandle, userId: string, counter: number) {
       const { handle, user } = users(ctx, 'recordMfaCounter')
-      await handle.db
+      const rows = await handle.db
         .update(user)
         .set({ mfaLastUsedCounter: counter, updatedAt: new Date() })
-        .where(eq(column(user, 'id'), userId as never))
-      return true
+        .where(whereStepUnspent(user, userId, counter))
+        .returning({ id: column(user, 'id') })
+      return rows.length > 0
     },
 
     async countQuery(ctx: ControlHandle, data: VQuery) {

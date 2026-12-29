@@ -1,4 +1,5 @@
-import type { ControlHandle, DataHandle, Tenant, TenantManagement } from '../../types/global.js'
+import { randomUUID } from 'node:crypto'
+import type { DataHandle, DataProvider, TenantManagement } from '../../types/global.js'
 
 //
 // The fan-out behind `npx volcanic sessions|auth-flows|access-log --purge [--tenants]`.
@@ -12,7 +13,7 @@ export interface PurgeTarget {
 }
 
 export interface PurgeLayer {
-  provider: { control(): ControlHandle | Promise<ControlHandle>; tenant(tenant: Tenant): DataHandle | Promise<DataHandle> }
+  provider: Pick<DataProvider, 'control' | 'tenant' | 'releaseRequestScope'>
   tenantManager: Pick<TenantManagement, 'listActiveTenants'>
 }
 
@@ -25,8 +26,9 @@ export interface PurgeResult {
 }
 
 /**
- * The control plane always, then every active container when `tenants` is set. A container that
- * fails keeps none of the others from its turn: it is reported in `failed`.
+ * The control plane always, then every active container when `tenants` is set, each one borrowed
+ * under a scope of its own and given back before the next. A container that fails keeps none of the
+ * others from its turn: it is reported in `failed`.
  */
 export async function purgeContainers(layer: PurgeLayer, target: PurgeTarget, options: { tenants?: boolean } = {}): Promise<PurgeResult> {
   const result: PurgeResult = { removed: 0, containers: 0, failed: [] }
@@ -44,7 +46,9 @@ export async function purgeContainers(layer: PurgeLayer, target: PurgeTarget, op
   if (!options.tenants) return result
 
   for (const tenant of await layer.tenantManager.listActiveTenants(control)) {
-    await purge(tenant.slug, () => layer.provider.tenant(tenant))
+    const scope = { requestId: `purge:${tenant.id}:${randomUUID()}` }
+    await purge(tenant.slug, () => layer.provider.tenant(tenant, scope))
+    await layer.provider.releaseRequestScope(scope)
   }
   return result
 }

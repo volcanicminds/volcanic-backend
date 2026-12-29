@@ -337,8 +337,15 @@ for (const strategy of ['schema', 'container'] as const) {
       })
       expect([refused.statusCode, body(refused).code]).toEqual([409, 'RESTORE_PROFILE_MISMATCH'])
 
-      const exported = await inject({ method: 'POST', url: `/tenants/${copyId}/exports`, headers: bearer(system), payload: { profile: 'operator' } })
+      // The tenant serves nobody from the moment its last copy is taken.
+      const exported = await inject({
+        method: 'POST',
+        url: `/tenants/${copyId}/exports`,
+        headers: bearer(system),
+        payload: { profile: 'operator', move: true }
+      })
       expect(exported.statusCode).toBe(200)
+      await expect(login(COPY.slug, ACME.adminEmail, COPY.password)).rejects.toThrow(/failed/)
       const { package: name } = body(exported)
       const other = await inject({ method: 'POST', url: `/tenants/${acmeId}/move`, headers: bearer(system), payload: { destination: 'eu-west-2', package: name } })
       expect([other.statusCode, body(other).code]).toEqual([409, 'TENANT_PACKAGE_MISMATCH'])
@@ -361,6 +368,11 @@ for (const strategy of ['schema', 'container'] as const) {
       })
       expect(destroyed.statusCode).toBe(200)
       expect(body(destroyed).artifacts).toHaveLength(1)
+      expect(body(preview).preview.containerGone).toBe(false)
+
+      // A second destruction request finds the record of the first: nothing brings the row back.
+      const again = await inject({ method: 'POST', url: `/tenants/${acmeId}/destruction-request`, headers: bearer(system) })
+      expect([again.statusCode, body(again).code]).toEqual([409, 'TENANT_DESTROYED'])
 
       expect(fs.existsSync(folderOf(ACME.locator))).toBe(false)
       expect(await containerExists(ACME.locator)).toBe(false)

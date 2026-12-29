@@ -145,11 +145,12 @@ route may require it, a tenant route that requires it is refused at boot, and th
 the ones declared. A file may declare capabilities alone, with no roles. `global.systemCapabilities`
 holds the whole catalogue once the boot has read it.
 
-Four control routes carry a tenant's whole data in or out, and answer to `system:admin` alone,
-with no capability of the catalogue: `POST /tenants/:id/exports`, `GET /tenants/:id/exports/:package`,
-`POST /tenants/import` and `POST /tenants/:id/move`. A role granted `tenants`, `system:operator`
-included, gets 403 on them. The export and its download are also `freshAuth` (§10). In the tenant scope
-the same data leaves only through `POST /exports` and `GET /exports/:package`, for the role `admin`
+Five control routes carry a tenant's whole data in or out, or say what is there to take, and answer to
+`system:admin` alone, with no capability of the catalogue: `POST /tenants/:id/exports`,
+`GET /tenants/:id/exports`, `GET /tenants/:id/exports/:package`, `POST /tenants/import` and
+`POST /tenants/:id/move`. A role granted `tenants`, `system:operator` included, gets 403 on them. The
+export, its list and its download are also `freshAuth` (§10). In the tenant scope the same data leaves
+only through `POST /exports`, `GET /exports` and `GET /exports/:package`, for the role `admin`
 with `freshAuth`, always in the `client` profile and for the tenant of the session (docs/API_V5.md
 §4.1).
 
@@ -382,11 +383,11 @@ on, whatever is still written in the container. Removing the rows is separate ho
 happens in three places. Where the scheduler is on, the built-in `retention` job does it every hour
 (docs/CONFIGURATION_V5.md §4). The renewal purges opportunistically, on roughly one call in fifty, so a
 deployment that never runs anything by hand does not grow the table for ever; the work is awaited
-rather than fired and forgotten, because the container is released when the response ends and a
-query outliving it would run on a handle somebody else already holds. A failure there is logged
-and never charged to the renewal, which has a user waiting. An operator can also ask for it:
-`npx volcanic sessions --purge`, and `--tenants` to pass over every active container as well as
-the control plane. The command does nothing unless `--purge` is spelled out, because deleting rows
+rather than fired and forgotten, because the container is released once the handler has settled and
+the response is over, and a query outliving both would run on a container that may be closed. A
+failure there is logged and never charged to the renewal, which has a user waiting. An operator can
+also ask for it: `npx volcanic sessions --purge`, and `--tenants` to pass over every active
+container as well as the control plane. The command does nothing unless `--purge` is spelled out, because deleting rows
 is the only thing it does.
 
 What is removed is what no renewal could use any more, which means a clock has run out. **Revoking

@@ -1,11 +1,13 @@
+import { envInt } from '../../util/env.js'
+
 // Throttle the endpoints that take a secret (login, register, change and reset password, email
 // confirmation) and the one that closes the caller's account
 // to blunt brute-force / credential-stuffing / password-spray (OWASP API2/API4).
 // Per-IP, configurable via env. The rateLimit plugin is registered global:false,
 // so only routes carrying this opt in.
 const authRateLimit = {
-  max: Math.floor(Number(process.env.AUTH_RATELIMIT_MAX) || 10),
-  timeWindow: Math.floor(Number(process.env.AUTH_RATELIMIT_WINDOW) || 60000)
+  max: envInt('AUTH_RATELIMIT_MAX', 10),
+  timeWindow: envInt('AUTH_RATELIMIT_WINDOW', 60000)
 }
 
 // Per IP, on top of the per-flow and per-subject ceilings of the flow store, which are the real

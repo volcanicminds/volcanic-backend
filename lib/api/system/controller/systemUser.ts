@@ -109,7 +109,7 @@ export async function resetMfa(req: FastifyRequest, reply: FastifyReply) {
     () => ({ action: 'system_user.mfa_reset', targetId: target.id })
   )
   await recordControlAccess(req, { event: 'mfa.disabled', outcome: 'success', subjectId: target.externalId ?? null, methods: ['totp'] })
-  if (log.i) log.info(`System MFA reset for ${target.email}, policy ${controlPolicy()}`)
+  if (log.i) log.info(`System MFA reset for system user ${target.id}, policy ${controlPolicy()}`)
   return { ok: true }
 }
 

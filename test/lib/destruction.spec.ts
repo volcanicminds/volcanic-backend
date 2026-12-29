@@ -15,8 +15,9 @@ import path from 'path'
 import { destructionRequest, destroyData, restore } from '../../lib/api/tenants/controller/tenants.js'
 import { hashToken } from '../../lib/database/managers/destruction.js'
 import { challengeMac } from '../../lib/database/managers/authFlow.js'
-import { getData, getParams } from '../../lib/util/common.js'
+import { getBodyData, getData, getParams } from '../../lib/util/common.js'
 import { fakeGovernanceLog } from './fixtures/governanceLog.js'
+import { fakeLock } from './fixtures/lock.js'
 
 ;(global as any).log = {}
 
@@ -38,6 +39,29 @@ function fakes(over: any = {}) {
   const steps: string[] = []
   const deliveries: any[] = []
   const marked: string[] = []
+  // The status of the tenant's row at each step that reads its container.
+  const transit: string[] = []
+  const row = { status: over.destroyedTenant ? 'destroyed' : (over.status ?? 'active') }
+  const container = { there: !over.containerGone }
+  const lock = fakeLock()
+  // The rollback of the registry's row, beside the one the fake log does of its own.
+  const governanceLogManager = fakeGovernanceLog()
+  const within = governanceLogManager.within
+  governanceLogManager.within = async (ctx, change) => {
+    const before = row.status
+    try {
+      return await within(ctx, change)
+    } catch (error) {
+      row.status = before
+      throw error
+    }
+  }
+  const spend = (id: string, token: string, maxAttempts: number) => {
+    const r = requests.get(id)
+    if (!r || r.consumedAt || r.tokenHash !== hashToken(token) || r.codeAttempts >= maxAttempts) return null
+    r.codeAttempts += 1
+    return r
+  }
   const idps = [
     { tenantId: ACME.id, key: 'entra' },
     { tenantId: ACME.id, key: 'okta' },
@@ -52,7 +76,11 @@ function fakes(over: any = {}) {
     idps,
     deliveries,
     marked,
-    governanceLogManager: fakeGovernanceLog(),
+    row,
+    container,
+    transit,
+    held: lock.held,
+    governanceLogManager,
     destructionManager: {
       isImplemented: () => true,
       openRequest: async (_c: any, data: any) => {
@@ -81,12 +109,13 @@ function fakes(over: any = {}) {
             new Date(r.expiresAt).getTime() > Date.now()
         ) ?? null,
       checkCode: async (_c: any, id: string, input: any) => {
-        const r = requests.get(id)
-        if (!r || r.consumedAt || !r.codeHash || r.tokenHash !== hashToken(input.token) || r.codeAttempts >= input.maxAttempts) {
-          return { ok: false, remaining: 0 }
-        }
-        r.codeAttempts += 1
+        const r = requests.get(id)?.codeHash ? spend(id, input.token, input.maxAttempts) : null
+        if (!r) return { ok: false, remaining: 0 }
         return { ok: r.codeHash === challengeMac(input.token, input.code), remaining: input.maxAttempts - r.codeAttempts }
+      },
+      spendAttempt: async (_c: any, id: string, input: any) => {
+        const r = spend(id, input.token, input.maxAttempts)
+        return { ok: !!r, remaining: r ? input.maxAttempts - r.codeAttempts : 0 }
       },
       consumeRequest: async (_c: any, id: string, exportRef: string) => {
         const r = requests.get(id)
@@ -100,34 +129,59 @@ function fakes(over: any = {}) {
       isImplemented: () => true,
       getTenant: async (_c: any, id: string) => {
         if (over.missingTenant || id !== ACME.id) return null
-        return over.destroyedTenant || marked.includes(id) ? { ...ACME, status: 'destroyed' } : ACME
+        return { ...ACME, status: row.status }
       },
       markTenantDestroyed: async (_c: any, id: string) => {
         steps.push('markTenantDestroyed')
+        if (over.markFails) throw new Error('the registry is gone')
         marked.push(id)
+        row.status = 'destroyed'
         return true
       },
+      // Mirrors the real manager: it changes the row only from the status the caller read.
+      changeTenantStatus: async (_c: any, id: string, { from, to }: any) => {
+        if (id !== ACME.id || row.status !== from) return null
+        row.status = to
+        return { ...ACME, status: to }
+      },
       // Mirrors the real manager: a destroyed row is left alone, and the answer is "unchanged".
-      restoreTenant: async (_c: any, id: string) =>
-        !over.missingTenant && id === ACME.id && !(over.destroyedTenant || marked.includes(id))
+      restoreTenant: async (_c: any, id: string) => {
+        if (over.missingTenant || id !== ACME.id || row.status === 'destroyed') return false
+        row.status = 'active'
+        return true
+      }
     },
     provider: {
-      inspectContainer: async () => ({
-        locator: ACME.locator,
-        sizeBytes: 4096,
-        rowCounts: { user: 3, widget: 17 },
-        schemaVersion: '0001_init'
-      }),
+      inspectContainer: async () => {
+        if (!container.there) throw new Error('the schema does not exist')
+        return { locator: ACME.locator, sizeBytes: 4096, rowCounts: { user: 3, widget: 17 }, schemaVersion: '0001_init' }
+      },
+      containerExists: async () => {
+        if (over.existsFails) throw new Error('the server does not answer')
+        return container.there
+      },
       strategy: 'schema',
+      withLock: lock.withLock,
+      whenIdle: async (locator: string, _ms: number, fn: () => Promise<any>) => {
+        transit.push(`idle ${locator} ${row.status}`)
+        return over.stillInUse ? null : await fn()
+      },
       exportContainer: async (_t: any, request: any) => {
+        transit.push(`export ${row.status}`)
+        await over.duringExport?.(row)
         if (over.exportFails) throw new Error('pg_dump is not available')
+        if (!container.there) throw new Error('no matching schemas were found')
         fs.writeFileSync(request.target, over.emptyExport ? '' : 'x'.repeat(2048))
-        const result = { path: request.target, bytes: over.emptyExport ? 0 : 2048, schemaVersion: '0001_init', schema: 'vm_package', rowCounts: { user: 3 } }
+        const bytes = over.emptyExport ? 0 : 2048
+        const result = { path: request.target, bytes, schemaVersion: '0001_init', schema: 'vm_package', rowCounts: { user: 3 }, boundFunctions: [] }
         exported.push(result)
         return result
       },
       dropContainer: async (locator: string) => {
         steps.push('dropContainer')
+        if (over.dropFails) throw new Error('the server refused')
+        container.there = false
+        if (over.dropAnswerLost) throw new Error('the connection closed')
         dropped.push(locator)
       }
     },
@@ -158,7 +212,9 @@ function fakes(over: any = {}) {
     systemUserManager: {
       isImplemented: () => true,
       retrieveMfaSecret: async () => (over.noSecret ? null : 'JBSWY3DPEHPK3PXP'),
+      // Mirrors the real manager: it writes over a null or a lower step, and says whether it wrote.
       recordMfaCounter: async (_c: any, _id: string, counter: number) => {
+        if (over.codeSpentElsewhere || (ACTOR.mfaLastUsedCounter !== null && ACTOR.mfaLastUsedCounter >= counter)) return false
         ACTOR.mfaLastUsedCounter = counter
         return true
       }
@@ -186,6 +242,8 @@ async function build(over: any = {}) {
     delete (server.provider as any).dropContainer
     delete (server.provider as any).inspectContainer
   }
+  if (over.noDrain) delete (server.provider as any).whenIdle
+  if (over.cannotSayIfThere) delete (server.provider as any).containerExists
   server.decorate('migrations', { version: async () => '0001_init' })
   if (over.lifecycles) server.decorate('tenantLifecycles', over.lifecycles(f.steps))
   // The owners of the uploads in the transfer manager's store, which `removeOwned` thins out.
@@ -205,6 +263,7 @@ async function build(over: any = {}) {
 
   server.addHook('onRequest', async (req: any) => {
     req.data = () => getData(req)
+    req.bodyData = () => getBodyData(req)
     req.parameters = () => getParams(req)
     req.control = { kind: 'control' }
     if (over.anonymousActor !== true) req.systemUser = over.actor ?? ACTOR
@@ -280,7 +339,7 @@ describe('destruction · phase 2, every way it says no (T-6.3)', () => {
     // 503 and not 403: the operator has the permission and typed everything right, the
     // deployment simply cannot do it. Answering 403 would send them looking for a missing
     // capability that is not the problem.
-    for (const shape of [{ noDestructionManager: true }, { noDropSupport: true }]) {
+    for (const shape of [{ noDestructionManager: true }, { noDropSupport: true }, { noDrain: true }, { cannotSayIfThere: true }]) {
       const { server } = await build(shape)
 
       const asked = await ask(server)
@@ -334,18 +393,19 @@ describe('destruction · phase 2, every way it says no (T-6.3)', () => {
     await server.close()
   })
 
-  it("removes the tenant's identity providers, its own only, before the container", async () => {
+  it("removes the tenant's identity providers, its own only, after the container", async () => {
     const { server, token, idps, steps } = await open()
     expect((await destroy(server, { token, slug: 'acme', otp: '123456' })).statusCode).toBe(200)
 
     // Each one carries a client secret of the customer's, in the control plane, where dropping
     // the container does not reach.
     expect(idps).toEqual([{ tenantId: 'id-other', key: 'entra' }])
-    expect(steps).toEqual(['removeAll', 'dropContainer', 'markTenantDestroyed'])
+    // The container goes first: a drop that fails leaves the customer able to come back whole.
+    expect(steps).toEqual(['dropContainer', 'removeAll', 'markTenantDestroyed'])
     await server.close()
   })
 
-  it("removes the tenant's uploads, its own only, before the container, and counts them in the record", async () => {
+  it("removes the tenant's uploads, its own only, after the container, and counts them in the record", async () => {
     // A tenant whose id starts like ACME's, and an upload of a deployment without tenants.
     const uploads = [`${ACME.id}/token:1`, `${ACME.id}/user:2`, `${ACME.id}-copy/token:1`, 'token:9']
     const { server, token, steps, governanceLogManager } = await open({ uploads })
@@ -353,20 +413,36 @@ describe('destruction · phase 2, every way it says no (T-6.3)', () => {
 
     // They sit in the one folder or bucket every tenant shares, which dropping the container does not reach.
     expect(uploads).toEqual([`${ACME.id}-copy/token:1`, 'token:9'])
-    expect(steps).toEqual(['removeAll', 'removeOwned', 'dropContainer', 'markTenantDestroyed'])
+    expect(steps).toEqual(['dropContainer', 'removeAll', 'removeOwned', 'markTenantDestroyed'])
     expect(governanceLogManager.rows.at(-1)).toMatchObject({ outcome: 'success', detail: { uploads: 2 } })
     await server.close()
   })
 
-  it('keeps the container when the uploads cannot be removed, so it can be destroyed again', async () => {
-    const { server, token, dropped, governanceLogManager } = await open({ uploads: [`${ACME.id}/token:1`], uploadsFail: true })
-    expect((await destroy(server, { token, slug: 'acme', otp: '123456' })).statusCode).toBe(500)
-    expect(dropped).toEqual([])
-    expect(governanceLogManager.rows.at(-1)).toMatchObject({ outcome: 'failure', detail: { containerDropped: false } })
+  it('goes on with the rest when one part cannot be removed, and a new destruction completes it without an export', async () => {
+    const over: any = { uploads: [`${ACME.id}/token:1`], uploadsFail: true, lifecycles: rag() }
+    const { server, token, steps, row, marked, exported, governanceLogManager } = await open(over)
+    const res = await destroy(server, { token, slug: 'acme', otp: '123456' })
+    expect([res.statusCode, res.json().code]).toEqual([500, 'DESTRUCTION_INCOMPLETE'])
+    expect(res.json().message).toContain('uploads')
+    expect(steps).toEqual(['rag export tenant.rag', 'dropContainer', 'removeAll', 'removeOwned', 'rag destroy tenant_acme'])
+    expect([row.status, marked]).toEqual(['destroying', []])
+    expect(governanceLogManager.rows.at(-1)).toMatchObject({
+      outcome: 'failure',
+      detail: { reason: 'DESTRUCTION_INCOMPLETE', containerDropped: true, left: ['uploads'], exportRef: packages()[0] }
+    })
+
+    over.uploadsFail = false
+    ACTOR.mfaLastUsedCounter = null
+    const again = (await ask(server)).json()
+    const completed = await destroy(server, { token: again.token, slug: 'acme', otp: '123456' })
+    expect([completed.statusCode, completed.json().exportRef]).toEqual([200, null])
+    // The package that holds the data is the first destruction's.
+    expect([exported.length, packages().length]).toEqual([1, 1])
+    expect([row.status, over.uploads, marked]).toEqual(['destroyed', [], [ACME.id]])
     await server.close()
   })
 
-  // What a package keeps for the tenant outside the container: exported with it, removed before it.
+  // What a package keeps for the tenant outside the container: exported with it, removed after it.
   const rag = (failDestroy = false) => (steps: string[]) => [
     {
       name: 'rag',
@@ -382,7 +458,7 @@ describe('destruction · phase 2, every way it says no (T-6.3)', () => {
     }
   ]
 
-  it('exports and removes what the packages keep, before the container, and records both (T-16.2)', async () => {
+  it('exports what the packages keep, removes it after the container, and records both (T-16.2)', async () => {
     const { server, token, steps, governanceLogManager } = await open({ lifecycles: rag() })
     const res = await destroy(server, { token, slug: 'acme', otp: '123456' })
 
@@ -390,9 +466,9 @@ describe('destruction · phase 2, every way it says no (T-6.3)', () => {
     expect(JSON.parse(res.body).artifacts).toEqual(['rag'])
     expect(steps).toEqual([
       'rag export tenant.rag',
+      'dropContainer',
       'removeAll',
       'rag destroy tenant_acme',
-      'dropContainer',
       'markTenantDestroyed'
     ])
     expect(governanceLogManager.rows.at(-1)).toMatchObject({
@@ -402,14 +478,14 @@ describe('destruction · phase 2, every way it says no (T-6.3)', () => {
     await server.close()
   })
 
-  it('keeps the container when a package cannot remove its part, so it can be destroyed again (T-16.2)', async () => {
-    const { server, token, steps, dropped, governanceLogManager } = await open({ lifecycles: rag(true) })
+  it('keeps the tenant out of service when a package cannot remove its part, and does not mark it destroyed (T-16.2)', async () => {
+    const { server, token, steps, row, governanceLogManager } = await open({ lifecycles: rag(true) })
     const res = await destroy(server, { token, slug: 'acme', otp: '123456' })
 
-    expect(res.statusCode).toBe(500)
-    expect(dropped).toEqual([])
+    expect([res.statusCode, res.json().code]).toEqual([500, 'DESTRUCTION_INCOMPLETE'])
     expect(steps).not.toContain('markTenantDestroyed')
-    expect(governanceLogManager.rows.at(-1)).toMatchObject({ outcome: 'failure', detail: { containerDropped: false } })
+    expect(row.status).toBe('destroying')
+    expect(governanceLogManager.rows.at(-1)).toMatchObject({ outcome: 'failure', detail: { containerDropped: true, left: ['packages'] } })
     await server.close()
   })
 
@@ -438,6 +514,37 @@ describe('destruction · phase 2, every way it says no (T-6.3)', () => {
     const again = await destroy(server, { token, slug: 'acme', otp: '123456' })
     expect(again.statusCode).toBe(403)
     expect(JSON.parse(again.body).code).toBe('DESTRUCTION_TOKEN_INVALID')
+    expect(dropped).toEqual([])
+    await server.close()
+  })
+
+  it('refuses a token a concurrent call spent during the export, and removes nothing', async () => {
+    const over: any = { status: 'suspended' }
+    const { server, token, requests, dropped, steps, row } = await open(over)
+    // Two calls passed the check on the token together: the record is written by one of them.
+    over.duringExport = () => {
+      for (const r of requests.values()) r.consumedAt = new Date()
+    }
+    const res = await destroy(server, { token, slug: 'acme', otp: '123456' })
+    expect([res.statusCode, res.json().code]).toEqual([403, 'DESTRUCTION_TOKEN_INVALID'])
+    expect([dropped, steps]).toEqual([[], []])
+    expect(row.status).toBe('suspended')
+    await server.close()
+  })
+
+  it('refuses a code another call spent at the same moment, whatever the row this request read says', async () => {
+    const { server, token, dropped, exported } = await open({ codeSpentElsewhere: true })
+    const res = await destroy(server, { token, slug: 'acme', otp: '123456' })
+    expect([res.statusCode, res.json().code]).toEqual([403, 'DESTRUCTION_OTP_INVALID'])
+    expect([exported, dropped]).toEqual([[], []])
+    await server.close()
+  })
+
+  it('reads the body alone: token, slug and code in the query string destroy nothing', async () => {
+    const { server, token, dropped } = await open()
+    const query = new URLSearchParams({ token, slug: 'acme', otp: '123456' })
+    const res = await server.inject({ method: 'DELETE', url: `/tenants/${ACME.id}/data?${query}` })
+    expect(res.statusCode).toBe(400)
     expect(dropped).toEqual([])
     await server.close()
   })
@@ -510,8 +617,8 @@ describe('destruction · phase 2, every way it says no (T-6.3)', () => {
     const wrong = await destroy(server, { token, slug: 'acme', otp: '000000' })
     expect(wrong.statusCode).toBe(403)
     expect(JSON.parse(wrong.body).code).toBe('DESTRUCTION_OTP_INVALID')
-    // A TOTP has no attempt count of its own to report.
-    expect(JSON.parse(wrong.body).remaining).toBeUndefined()
+    // The request counts them, whichever factor it asked for.
+    expect(JSON.parse(wrong.body).remaining).toBe(4)
 
     // The step is spent by the first use, so the same code cannot destroy a second container.
     //
@@ -617,6 +724,214 @@ describe('destruction · phase 2, every way it says no (T-6.3)', () => {
     // Idempotent: the second caller is told so instead of being handed an error to interpret.
     expect(res.statusCode).toBe(200)
     expect(JSON.parse(res.body).alreadyDestroyed).toBe(true)
+    await server.close()
+  })
+
+  it('counts the wrong TOTP codes on the request, and past the last one refuses the right one', async () => {
+    const { server, token, dropped } = await open()
+    const left: number[] = []
+    for (let i = 0; i < 5; i++) left.push((await destroy(server, { token, slug: 'acme', otp: '000000' })).json().remaining)
+    expect(left).toEqual([4, 3, 2, 1, 0])
+
+    const right = await destroy(server, { token, slug: 'acme', otp: '123456' })
+    expect([right.statusCode, right.json().code, right.json().remaining]).toEqual([403, 'DESTRUCTION_OTP_INVALID', 0])
+    expect(right.json().message).toMatch(/again/)
+    expect(dropped).toEqual([])
+    await server.close()
+  })
+
+  it('writes every refusal to the governance log, with its code and the request it was about', async () => {
+    const refusals: [string, any, any][] = [
+      ['DESTRUCTION_TOKEN_INVALID', {}, { slug: 'acme' }],
+      ['DESTRUCTION_TOKEN_INVALID', { token: 'made-up' }, {}],
+      ['DESTRUCTION_TOKEN_INVALID', {}, { otherOperator: true }],
+      ['DESTRUCTION_SLUG_MISMATCH', { slug: 'globex' }, {}],
+      ['DESTRUCTION_OTP_INVALID', { otp: '000000' }, {}]
+    ]
+    for (const [reason, over, how] of refusals) {
+      const { server, token, requests, governanceLogManager } = await open()
+      if (how.otherOperator) for (const r of requests.values()) r.systemUserId = 'sys-someone-else'
+      const res = await destroy(server, how.slug ? { slug: how.slug } : { token, slug: 'acme', otp: '123456', ...over })
+      expect(res.json().code).toBe(reason)
+
+      const written = governanceLogManager.rows.filter((r) => r.action === 'tenant.destroyed')
+      expect(written).toHaveLength(1)
+      expect(written[0]).toMatchObject({ outcome: 'failure', tenantId: ACME.id, detail: { reason } })
+      // Known only once the token named a request; the token itself is in no row.
+      expect(!!written[0].detail?.requestId).toBe(!how.slug && over.token !== 'made-up')
+      expect(JSON.stringify(governanceLogManager.rows)).not.toContain(token)
+      await server.close()
+    }
+  })
+})
+
+describe('destruction · a tenant that serves nobody while its last copy is taken (§6.2)', () => {
+  beforeEach(() => {
+    ACTOR.mfaEnabled = true
+    ACTOR.mfaLastUsedCounter = null
+  })
+  afterEach(() => {
+    ;(global as any).config = undefined
+  })
+
+  const run = async (over: any = {}) => {
+    ACTOR.mfaLastUsedCounter = null
+    const ctx = await build(over)
+    const { token } = (await ask(ctx.server)).json()
+    const res = await destroy(ctx.server, { token, slug: 'acme', otp: '123456' })
+    const written = ctx.governanceLogManager.rows.filter((r) => r.action === 'tenant.destroyed')
+    return { ...ctx, res, written }
+  }
+
+  it('is out of service before its requests are waited for, and before the export', async () => {
+    const { server, res, transit, row, written } = await run()
+    expect(res.statusCode).toBe(200)
+    expect(transit).toEqual(['idle tenant_acme destroying', 'export destroying'])
+    expect(row.status).toBe('destroyed')
+    // The way back is on the record before anything starts.
+    expect(written[0]).toMatchObject({ outcome: 'intent', detail: { from: 'active' } })
+    await server.close()
+  })
+
+  it('gets back the status it had from every failure before the drop', async () => {
+    for (const [over, http, reason] of [
+      [{ exportFails: true }, 409, 'DESTRUCTION_EXPORT_FAILED'],
+      [{ emptyExport: true }, 409, 'DESTRUCTION_EXPORT_FAILED'],
+      [{ stillInUse: true }, 409, 'TENANT_BUSY']
+    ] as const) {
+      const { server, res, row, dropped, written } = await run({ ...over, status: 'suspended' })
+      expect(res.statusCode).toBe(http)
+      expect(row.status).toBe('suspended')
+      expect(dropped).toEqual([])
+      expect(written.map((r) => r.outcome)).toEqual(['intent', 'failure'])
+      expect(written[1]).toMatchObject({ intentId: written[0].id, detail: { reason } })
+      await server.close()
+    }
+  })
+
+  it('stays out of service when the container is gone and the row could not say so', async () => {
+    const { server, res, row, dropped, written } = await run({ markFails: true })
+    expect(res.statusCode).toBe(500)
+    expect(dropped).toEqual([ACME.locator])
+    // Given its status back, it would resolve requests into a container that is gone.
+    expect(row.status).toBe('destroying')
+    expect(written.at(-1)).toMatchObject({ outcome: 'failure', detail: { containerDropped: true, exportRef: packages()[0] } })
+    await server.close()
+  })
+
+  // A second destruction of the same tenant, with a request and a code of its own.
+  const again = async (server: any) => {
+    ACTOR.mfaLastUsedCounter = null
+    const asked = (await ask(server)).json()
+    return { asked, res: await destroy(server, { token: asked.token, slug: 'acme', otp: '123456' }) }
+  }
+
+  it('stays out of service from the drop on, removes nothing else when the drop fails, and is destroyed whole by a new request', async () => {
+    const over: any = { dropFails: true }
+    const { server, res, row, steps, idps, exported, written } = await run(over)
+    expect([res.statusCode, res.json().code]).toEqual([500, 'DESTRUCTION_INCOMPLETE'])
+    expect(row.status).toBe('destroying')
+    // The container is whole, and so is what sits beside it.
+    expect(steps).toEqual(['dropContainer'])
+    expect(idps).toHaveLength(3)
+    expect(written.at(-1)).toMatchObject({ outcome: 'failure', detail: { containerDropped: false } })
+
+    over.dropFails = false
+    const { asked, res: second } = await again(server)
+    expect(asked.preview).toMatchObject({ containerGone: false, rowCounts: { user: 3, widget: 17 } })
+    expect(second.statusCode).toBe(200)
+    // Its container was there, so its data was exported again.
+    expect(exported).toHaveLength(2)
+    expect(row.status).toBe('destroyed')
+    await server.close()
+  })
+
+  it('stays out of service when the answer of the drop is lost, and is completed by a new request that exports nothing', async () => {
+    const over: any = { dropAnswerLost: true, status: 'suspended' }
+    const { server, res, row, exported, written } = await run(over)
+    expect([res.statusCode, res.json().code]).toEqual([500, 'DESTRUCTION_INCOMPLETE'])
+    expect(row.status).toBe('destroying')
+    expect(written.at(-1)).toMatchObject({ outcome: 'failure', detail: { containerDropped: true } })
+
+    over.dropAnswerLost = false
+    const { asked, res: second } = await again(server)
+    expect(asked.preview).toMatchObject({ containerGone: true, sizeBytes: 0, rowCounts: {} })
+    expect(second.json()).toMatchObject({ destroyed: true, exportRef: null, manifestSha256: null, artifacts: [] })
+    expect(exported).toHaveLength(1)
+    expect(row.status).toBe('destroyed')
+    await server.close()
+  })
+
+  it('stays out of service when nobody can say whether the container is there', async () => {
+    // Failed before the drop, on a tenant that was in service; and found out of service by an earlier one.
+    for (const over of [{ exportFails: true, status: 'active' }, { status: 'destroying' }] as any[]) {
+      ACTOR.mfaLastUsedCounter = null
+      const ctx = await build(over)
+      const { token } = (await ask(ctx.server)).json()
+      over.existsFails = true
+      const res = await destroy(ctx.server, { token, slug: 'acme', otp: '123456' })
+      expect(res.statusCode).toBeGreaterThanOrEqual(400)
+      expect([ctx.row.status, ctx.steps]).toEqual(['destroying', []])
+      expect(ctx.governanceLogManager.rows.at(-1)).toMatchObject({ outcome: 'failure', detail: { containerDropped: null } })
+      await ctx.server.close()
+    }
+  })
+
+  it('completes the destruction of a moved tenant whose container somebody removed, without an export', async () => {
+    const { server, res, row, steps, exported } = await run({ status: 'moved', containerGone: true })
+    expect(res.statusCode).toBe(200)
+    expect(exported).toEqual([])
+    expect(steps).toEqual(['dropContainer', 'removeAll', 'markTenantDestroyed'])
+    expect(row.status).toBe('destroyed')
+    await server.close()
+  })
+
+  it('does not take a missing container of a tenant in service for a finished destruction', async () => {
+    const { server, res, row, steps } = await run({ containerGone: true })
+    // Its data went somewhere no destruction sent it: there is no copy, and the answer says so.
+    expect([res.statusCode, res.json().code]).toEqual([409, 'DESTRUCTION_EXPORT_FAILED'])
+    expect(steps).toEqual([])
+    // Back in service it would resolve requests into nothing.
+    expect(row.status).toBe('destroying')
+    await server.close()
+  })
+
+  it('refuses to restore a tenant whose container is gone, and names the way out', async () => {
+    const { server, row } = await build({ status: 'destroying', containerGone: true })
+    const res = await server.inject({ method: 'POST', url: `/tenants/${ACME.id}/restore`, payload: {} })
+    expect([res.statusCode, res.json().code]).toEqual([409, 'TENANT_CONTAINER_GONE'])
+    expect(res.json().message).toContain('request its destruction')
+    expect(row.status).toBe('destroying')
+    await server.close()
+  })
+
+  it('removes nothing when the tenant came back into service during the export', async () => {
+    const { server, res, row, dropped } = await run({ duringExport: (r: any) => (r.status = 'active') })
+    expect([res.statusCode, res.json().code]).toEqual([409, 'TENANT_BUSY'])
+    expect(dropped).toEqual([])
+    expect(row.status).toBe('active')
+    await server.close()
+  })
+
+  it('refuses a second operation on the tenant while one runs, a restore included, and restores a row left behind', async () => {
+    const { server, held, row, governanceLogManager } = await build({ status: 'destroying' })
+    const { token } = (await ask(server)).json()
+    const back = () => server.inject({ method: 'POST', url: `/tenants/${ACME.id}/restore`, payload: {} })
+
+    held.add(`lifecycle:${ACME.id}`)
+    for (const res of [await back(), await destroy(server, { token, slug: 'acme', otp: '123456' })]) {
+      expect([res.statusCode, res.json().code]).toEqual([409, 'TENANT_BUSY'])
+    }
+    expect(row.status).toBe('destroying')
+    // No intent of this call was written, so the refusal is a record of its own.
+    const written = governanceLogManager.rows.filter((r) => r.action === 'tenant.destroyed')
+    expect(written).toHaveLength(1)
+    expect(written[0]).toMatchObject({ outcome: 'failure', detail: { reason: 'TENANT_BUSY' } })
+
+    // The lock is free once the process that held it is gone.
+    held.clear()
+    expect((await back()).statusCode).toBe(200)
+    expect(row.status).toBe('active')
     await server.close()
   })
 })

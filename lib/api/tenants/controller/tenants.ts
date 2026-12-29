@@ -5,10 +5,12 @@ import type {
   DataHandle,
   DataProvider,
   DestructionManagement,
+  DestructionRequest,
   IdentityProviderManagement,
   ImpersonationManagement,
   MfaManagement,
   SystemUserManagement,
+  Tenant,
   TenantLifecycle,
   TenantManagement,
   TenantPlace,
@@ -28,7 +30,7 @@ import { createUserWith } from '../../../util/userCreation.js'
 import { ENROLMENT_METHOD, floorEnrollable, isImplemented } from '../../../auth/validate.js'
 import { maskEmail, newCode } from '../../../auth/authenticators/emailOtp.js'
 import { accessCookieOf, clearAccessCookie, clearRefreshCookie, isCookieMode, setAccessCookie } from '../../../util/credential.js'
-import { assertGovernanceLog, failureOf, fieldNames, governed, intend, settle, type Unattended } from '../../../util/governance.js'
+import { assertGovernanceLog, failureOf, fieldNames, governed, settle, type Unattended } from '../../../util/governance.js'
 import {
   createInPackages,
   destroyInPackages,
@@ -42,13 +44,26 @@ import {
   exportPackage,
   exportTenant,
   lifecyclesOf,
+  listPackages,
   migrationsOf,
   providerOf,
   refuseDestroyed,
   refusePackage,
   sendPackage,
+  type ContainerPreview,
+  type ContainerProvider,
   type ExportedPackage
 } from '../../../util/tenantExport.js'
+import { LOCATOR_PATTERN, isUsableSlug, locatorFor } from '../../../util/tenantLocator.js'
+import {
+  canWorkAlone,
+  lifecycleLock,
+  outOfService,
+  refuseBusy,
+  refuseInTransit,
+  type AloneProvider,
+  type Held
+} from '../../../util/tenantTransit.js'
 import { ownedInTenant } from '../../../loader/transfer.js'
 
 //
@@ -80,6 +95,14 @@ interface Operator {
   mfaLastUsedCounter?: number | null
 }
 
+/**
+ * Runs `fn` alone among what takes a tenant out of service or brings it back, or answers null when
+ * such an operation is running. A provider without locks has none of them.
+ */
+async function underLifecycleLock<T>(req: FastifyRequest, tenantId: unknown, fn: () => Promise<T>): Promise<T | null> {
+  const provider = providerOf(req)
+  return provider?.withLock ? await provider.withLock(lifecycleLock(String(tenantId)), fn) : await fn()
+}
 
 function unavailable(req: FastifyRequest, reply: FastifyReply): boolean {
   const tm = managerOf(req)
@@ -89,13 +112,34 @@ function unavailable(req: FastifyRequest, reply: FastifyReply): boolean {
 }
 
 /**
- * Postgres identifiers cannot be parameterized, so a container name is always interpolated.
- * It is sanitised ONCE, before it is stored, and the stored value is the used value: saving
- * the raw name and using the sanitised one would let a registry row name a schema that does
- * not exist. A value that changes under sanitisation is rejected, not adjusted.
+ * The 400 of a declared container name this deployment does not take (lib/util/tenantLocator.ts):
+ * one that is not a lowercase identifier, or that the data layer reserves.
  */
-export function sanitizeSchemaName(schema: string): string {
-  return (schema || '').replace(/[^a-z0-9_]/gi, '')
+function refuseLocator(reply: FastifyReply, provider: ContainerProvider | undefined, declared: string) {
+  if (!declared) return null
+  const reason = new RegExp(LOCATOR_PATTERN).test(declared)
+    ? provider?.locatorRefusal?.(declared)
+    : 'it must start with a lowercase letter or an underscore, and hold only those and digits'
+  if (!reason) return null
+  return reply.status(400).send(httpError(400, `The container name is not allowed: ${reason}`, 'TENANT_LOCATOR_INVALID'))
+}
+
+/**
+ * The 409 of a package whose functions name the container it was made from, restored under another
+ * locator: they would read and write in that container, a tenant of its own. The export wrote their
+ * names (`PackagedDump.boundFunctions`); a manifest without the list says nothing about them, and is
+ * refused as well. Under the same locator the names are right.
+ */
+function refuseBoundFunctions(reply: FastifyReply, { manifest, envelope }: Awaited<ReturnType<typeof openPackage>>, locator: string) {
+  const from = envelope.tenant?.locator
+  if (locator === from) return null
+  const bound = manifest.dump.boundFunctions
+  if (Array.isArray(bound) && !bound.length) return null
+  const which = Array.isArray(bound)
+    ? `These functions of the package name the container it was made from, '${from}': ${bound.join(', ')}`
+    : `The package does not say which of its functions name the container it was made from, '${from}'`
+  const message = `${which}. Under '${locator}' they would write into that one: restore it under '${from}', or rewrite them and export again`
+  return reply.status(409).send(httpError(409, message, 'RESTORE_LOCATOR_BOUND'))
 }
 
 export async function list(req: FastifyRequest, reply: FastifyReply) {
@@ -116,18 +160,6 @@ export async function findOne(req: FastifyRequest, reply: FastifyReply) {
   const tenant = await managerOf(req).getTenant(control(req), id)
   if (!tenant) return reply.status(404).send()
   return reply.send(tenant)
-}
-
-/**
- * The container name, derived when the caller did not send one.
- *
- * Prefixed because a container name is a schema name, and an unprefixed one collides with
- * whatever else the database already calls `public`, `information_schema` or the name of a
- * table. The slug is sanitised on the way in, so the derived value is a valid identifier by
- * construction and never triggers the 400 below.
- */
-export function locatorFor(slug: string): string {
-  return `tenant_${sanitizeSchemaName(String(slug))}`
 }
 
 /**
@@ -191,7 +223,7 @@ function refusePolicy(req: FastifyRequest, reply: FastifyReply, verdict: PolicyV
 export async function create(req: FastifyRequest, reply: FastifyReply) {
   if (unavailable(req, reply)) return
 
-  const data = req.data()
+  const data = req.bodyData()
   const declared = String(data.locator ?? '')
 
   // A tenant may only tighten the deployment's MFA policy. A weaker one is refused here
@@ -203,16 +235,10 @@ export async function create(req: FastifyRequest, reply: FastifyReply) {
   const creationRefusal = refuseAccountCreation(reply, data.config)
   if (creationRefusal) return creationRefusal
 
-  // Sanitised once, before it is stored, and a value that CHANGES under sanitisation is
-  // refused rather than adjusted: saving the raw name and using the sanitised one would let a
-  // registry row name a schema that does not exist.
-  if (declared && sanitizeSchemaName(declared) !== declared) {
-    return reply
-      .status(400)
-      .send(httpError(400, 'The container name contains characters that are not allowed', 'TENANT_LOCATOR_INVALID'))
-  }
+  const locatorRefused = refuseLocator(reply, providerOf(req), declared)
+  if (locatorRefused) return locatorRefused
 
-  const locator = declared || locatorFor(data.slug)
+  const locator = declared || locatorFor(String(data.slug))
   const admin = data.admin ?? {}
   const refused = passwordRefusal(admin.password, 'admin.password')
   if (refused) return reply.status(400).send(httpError(400, refused))
@@ -317,7 +343,9 @@ export async function update(req: FastifyRequest, reply: FastifyReply) {
   if (unavailable(req, reply)) return
 
   const { id } = req.parameters()
-  const patch = req.data()
+  // The body alone: `data()` adds the query string, which no schema of this route has checked.
+  const { name, config } = req.bodyData()
+  const patch = { name, config }
 
   // Same rule as on creation: the policy of a tenant may tighten the deployment's, never loosen it.
   const policy = checkTenantPolicy((patch.config as Record<string, unknown> | undefined)?.mfa_policy)
@@ -335,16 +363,17 @@ export async function update(req: FastifyRequest, reply: FastifyReply) {
   return reply.send(tenant)
 }
 
-/** The manager changed nothing: either no such tenant, or one it refused to touch because it was destroyed. */
+/** The manager changed nothing: no such tenant, or one that was destroyed or that another operation holds. */
 async function refuseUnchanged(req: FastifyRequest, reply: FastifyReply, id: string) {
-  return refuseDestroyed(reply, await managerOf(req).getTenant(control(req), id)) ?? reply.status(404).send()
+  const tenant = await managerOf(req).getTenant(control(req), id)
+  return refuseDestroyed(reply, tenant) ?? refuseInTransit(reply, tenant) ?? reply.status(404).send()
 }
 
 export async function suspend(req: FastifyRequest, reply: FastifyReply) {
   if (unavailable(req, reply)) return
 
   const { id } = req.parameters()
-  const { reason } = req.data()
+  const { reason } = req.bodyData()
   // The registry row has no column for the reason: this log is where it is kept.
   const done = await governed(
     req,
@@ -355,15 +384,35 @@ export async function suspend(req: FastifyRequest, reply: FastifyReply) {
   return reply.send({ id, status: 'suspended' })
 }
 
+/**
+ * The one way back to `active`, from every status but `destroyed`. A tenant left `destroying` or
+ * `moving` by a process that died comes back here too: its operation held the lifecycle lock, so
+ * the lock being free says it is gone, and the lock being taken that it is still running.
+ *
+ * A tenant whose container is gone does not come back: `active`, it would resolve requests into
+ * nothing. Asked under the same lock, which every destruction holds while it drops.
+ */
 export async function restore(req: FastifyRequest, reply: FastifyReply) {
   if (unavailable(req, reply)) return
 
   const { id } = req.parameters()
-  const done = await governed(
-    req,
-    (tx) => managerOf(req).restoreTenant(tx, id),
-    (changed) => (changed ? { action: 'tenant.restored', tenantId: id } : null)
-  )
+  const done = await underLifecycleLock(req, id, async () => {
+    const tenant = await managerOf(req).getTenant(control(req), id)
+    // A provider that cannot say whether a container is there cannot destroy one either.
+    const provider = providerOf(req)
+    const standing = tenant && tenant.status !== 'destroyed'
+    if (standing && provider?.containerExists && !(await provider.containerExists(tenant.locator))) return 'gone' as const
+    return await governed(
+      req,
+      (tx) => managerOf(req).restoreTenant(tx, id),
+      (changed) => (changed ? { action: 'tenant.restored', tenantId: id } : null)
+    )
+  })
+  if (done === null) return refuseBusy(reply, 'The export or the destruction of this tenant is running: wait for it to end')
+  if (done === 'gone') {
+    const message = 'The container of this tenant is gone, so it cannot serve again: request its destruction, which completes what is left'
+    return reply.status(409).send(httpError(409, message, 'TENANT_CONTAINER_GONE'))
+  }
   if (!done) return await refuseUnchanged(req, reply, id)
   return reply.send({ id, status: 'active' })
 }
@@ -390,18 +439,35 @@ export async function remove(req: FastifyRequest, reply: FastifyReply) {
  * Takes a customer's data out into the control plane's slot (docs/API_V5.md §6, lib/util/tenantExport.ts).
  *
  * The profile has no default: a `client` package does not restore, and an `operator` one carries
- * the envelope, so neither is the one to get by leaving a field out.
+ * the envelope, so neither is the one to get by leaving a field out. With `move` the tenant leaves
+ * service first and stays out: the package is the one `move` accepts.
  */
 export async function exportContainer(req: FastifyRequest, reply: FastifyReply) {
   if (unavailable(req, reply)) return
 
   const { id } = req.parameters()
-  const { profile } = req.data()
+  const { profile, move: moving } = req.bodyData()
   if (profile !== 'client' && profile !== 'operator') {
     return reply.status(400).send(httpError(400, 'profile is required: client or operator', 'EXPORT_PROFILE_REQUIRED'))
   }
-  return await exportPackage(req, reply, { tenantId: String(id), profile, slot: 'control' })
+  if (moving === true && profile !== 'operator') return refuseClientPackage(reply)
+  return await exportPackage(req, reply, { tenantId: String(id), profile, slot: 'control', move: moving === true })
 }
+
+/** The packages of the tenant in the path, whatever their profile, a destroyed tenant's included. */
+export async function listTenantPackages(req: FastifyRequest, reply: FastifyReply) {
+  if (unavailable(req, reply)) return
+
+  const { id } = req.parameters()
+  if (!(await managerOf(req).getTenant(control(req), id))) return reply.status(404).send()
+  return reply.send(listPackages({ tenantId: String(id), operator: true }))
+}
+
+/** The tenant goes with the package, and the destination restores only an operator one. */
+const refuseClientPackage = (reply: FastifyReply) =>
+  reply
+    .status(409)
+    .send(httpError(409, 'A client package does not restore: move the tenant with an operator package', 'RESTORE_PROFILE_MISMATCH'))
 
 /** Any package of the tenant in the path, in either profile (lib/util/tenantExport.ts). */
 export async function downloadPackage(req: FastifyRequest, reply: FastifyReply) {
@@ -430,7 +496,7 @@ export async function downloadPackage(req: FastifyRequest, reply: FastifyReply) 
 export async function importTenant(req: FastifyRequest, reply: FastifyReply) {
   if (unavailable(req, reply)) return
 
-  const data = req.data()
+  const data = req.bodyData()
   const refused = passwordRefusal(data.founderPassword, 'founderPassword')
   if (refused) return reply.status(400).send(httpError(400, refused))
 
@@ -495,16 +561,15 @@ export async function importTenant(req: FastifyRequest, reply: FastifyReply) {
 
   const slug = String(data.slug ?? envelope.tenant?.slug ?? '')
   const name = String(data.name ?? envelope.tenant?.name ?? slug)
-  if (!/^[a-z0-9_-]+$/.test(slug)) {
+  if (!isUsableSlug(slug)) {
     return reply.status(422).send(httpError(422, 'The package names no usable slug: send one', 'RESTORE_PACKAGE_INVALID'))
   }
   const declared = String(data.locator ?? '')
-  if (declared && sanitizeSchemaName(declared) !== declared) {
-    return reply
-      .status(400)
-      .send(httpError(400, 'The container name contains characters that are not allowed', 'TENANT_LOCATOR_INVALID'))
-  }
+  const locatorRefused = refuseLocator(reply, provider, declared)
+  if (locatorRefused) return locatorRefused
   const locator = declared || locatorFor(slug)
+  const boundRefused = refuseBoundFunctions(reply, opened, locator)
+  if (boundRefused) return boundRefused
   if (await managerOf(req).getTenantBySlug(control(req), slug)) {
     return reply.status(409).send(httpError(409, 'A tenant with that slug already exists', 'TENANT_EXISTS'))
   }
@@ -608,12 +673,17 @@ export async function importTenant(req: FastifyRequest, reply: FastifyReply) {
  * Records that the tenant went elsewhere (docs/API_V5.md §6.5): the row turns `moved`, with the
  * destination, and the event names the package it went with. The container stays until a
  * destruction removes it; a `moved` tenant serves nothing, and `restore` makes it active again.
+ *
+ * Only a `moving` tenant moves, and only with the package its export made: the envelope carries
+ * the row as it left service, and any change of the row since then is a tenant that came back.
+ * Checking a package reads all of it, which may take minutes, so the row is read again after, under
+ * the lock `restore` and the exports take: what is compared is the row that turns `moved`.
  */
 export async function move(req: FastifyRequest, reply: FastifyReply) {
   if (unavailable(req, reply)) return
 
   const { id } = req.parameters()
-  const { destination, package: name } = req.data()
+  const { destination, package: name } = req.bodyData()
   const tenant = await managerOf(req).getTenant(control(req), id)
   if (!tenant) return reply.status(404).send()
   const destroyed = refuseDestroyed(reply, tenant)
@@ -630,22 +700,38 @@ export async function move(req: FastifyRequest, reply: FastifyReply) {
   if (opened.envelope.tenant?.id !== tenant.id) {
     return reply.status(409).send(httpError(409, 'That package was not exported from this tenant', 'TENANT_PACKAGE_MISMATCH'))
   }
-  // The tenant goes with the package, and the destination restores only an operator one.
-  if (opened.manifest.profile !== 'operator') {
-    const message = 'A client package does not restore: move the tenant with an operator package'
-    return reply.status(409).send(httpError(409, message, 'RESTORE_PROFILE_MISMATCH'))
-  }
+  if (opened.manifest.profile !== 'operator') return refuseClientPackage(reply)
 
-  const done = await governed(
-    req,
-    (tx) => managerOf(req).markTenantMoved(tx, tenant.id, String(destination)),
-    (changed) =>
-      changed
-        ? { action: 'tenant.moved', tenantId: tenant.id, detail: { destination: String(destination), package: name, manifestSha256: opened.sha256 } }
-        : null
-  )
-  if (!done) return await refuseUnchanged(req, reply, id)
-  return reply.send({ id: tenant.id, status: 'moved', movedTo: String(destination) })
+  const detail = { destination: String(destination), package: name, manifestSha256: opened.sha256 }
+  const verdict = await underLifecycleLock(req, tenant.id, async () => {
+    const row = await managerOf(req).getTenant(control(req), id)
+    if (row?.status !== 'moving') return 'elsewhere' as const
+    if (instantOf(opened.envelope.tenant) !== instantOf(row)) return 'stale' as const
+    const done = await governed(
+      req,
+      (tx) => managerOf(req).markTenantMoved(tx, row.id, detail.destination),
+      (changed) => (changed ? { action: 'tenant.moved', tenantId: row.id, detail } : null)
+    )
+    return done ? ('moved' as const) : ('elsewhere' as const)
+  })
+  if (verdict === null) return refuseBusy(reply, 'An export of this tenant is running: wait for it to end')
+  if (verdict === 'stale') {
+    const message = 'That package was made before the tenant left service, and may miss what it wrote after: use one made since then'
+    return reply.status(409).send(httpError(409, message, 'TENANT_PACKAGE_STALE'))
+  }
+  if (verdict === 'elsewhere') {
+    const row = await managerOf(req).getTenant(control(req), id)
+    if (!row) return reply.status(404).send()
+    const message = `This tenant is ${row.status}: export it with \`move\`, which takes it out of service first, and move it with that package`
+    return refuseDestroyed(reply, row) ?? reply.status(409).send(httpError(409, message, 'TENANT_NOT_MOVING'))
+  }
+  return reply.send({ id: tenant.id, status: 'moved', movedTo: detail.destination })
+}
+
+/** When the row last changed, comparable between a row read from the registry and one read from an envelope. */
+const instantOf = (tenant: Tenant): string => {
+  const at = new Date(tenant.updatedAt ?? NaN)
+  return Number.isNaN(at.getTime()) ? 'unknown' : at.toISOString()
 }
 
 // ---------------------------------------------------------------------------------------
@@ -663,9 +749,21 @@ export async function move(req: FastifyRequest, reply: FastifyReply) {
 //     to the address on file through `challengeDeliveryManager`. A token in the URL lands in proxy
 //     access logs, browser history and tracing systems, which is a copy of the permission nobody
 //     meant to make;
+//   - every wrong factor spends an attempt of the request, the TOTP as the emailed code, and a
+//     request with none left opens nothing. Every refusal leaves a row in the governance log;
+//   - the tenant leaves service BEFORE the export, and the requests on it are waited for
+//     (lib/util/tenantTransit.ts): what a user is told is saved is in the package;
 //   - the export runs FIRST and must produce a real file. No export, no destruction;
 //   - the event is written BEFORE the data goes, because afterwards there may be nothing left
 //     to write with;
+//   - the container is dropped before anything else is removed, and that is the point of no return.
+//     Up to there a failure leaves a whole tenant, which gets back the status it had: with the
+//     identity providers or the uploads gone first, it would come back into service without them.
+//     From there on the tenant never comes back by itself. What the drop does not reach goes after
+//     it, each step whatever the others did, and the row stays `destroying` until all of it is gone;
+//   - every step is idempotent, so a new destruction completes one that stopped halfway. With the
+//     container still there it runs whole again; with the container gone there is nothing left to
+//     export, and it removes the rest and marks the row;
 //   - calling it twice is not an error. The second answer is `alreadyDestroyed`.
 //
 // What it cannot promise, and llms.txt §2.13 says so: **the data is still in your backups** until
@@ -678,12 +776,20 @@ const DESTRUCTION_TTL_SECONDS = envInt('DESTRUCTION_TOKEN_TTL', 600, { min: 30, 
 
 const destructions = (req: FastifyRequest): DestructionManagement | undefined => req.server['destructionManager']
 
+/** What a destruction asks of the data layer: without one of these a failure halfway has no right way out. */
+type Destroyer = ContainerProvider & AloneProvider & Required<Pick<ContainerProvider, 'containerExists'>>
+
+const DESTROYER_METHODS = ['inspectContainer', 'exportContainer', 'dropContainer', 'containerExists'] as const
+
+const canDestroy = (provider: ContainerProvider | undefined): provider is Destroyer =>
+  !!provider && DESTROYER_METHODS.every((method) => typeof provider[method] === 'function') && canWorkAlone(provider)
+
 export async function destructionRequest(req: FastifyRequest, reply: FastifyReply) {
   if (unavailable(req, reply)) return
 
   const dm = destructions(req)
   const provider = providerOf(req)
-  if (!dm?.isImplemented?.() || !provider?.inspectContainer) {
+  if (!dm?.isImplemented?.() || !canDestroy(provider)) {
     return reply.status(503).send(httpError(503, 'Destruction is not available in this build', 'DESTRUCTION_NOT_AVAILABLE'))
   }
 
@@ -714,7 +820,12 @@ export async function destructionRequest(req: FastifyRequest, reply: FastifyRepl
       )
   }
 
-  const preview = await provider.inspectContainer(tenant)
+  // A container that is gone cannot be opened to be counted, and the operator is told so.
+  const containerGone = !(await provider.containerExists(tenant.locator))
+  const counted: ContainerPreview = containerGone
+    ? { locator: tenant.locator, sizeBytes: 0, rowCounts: {}, schemaVersion: tenant.schemaVersion ?? null }
+    : await provider.inspectContainer(tenant)
+  const preview: ContainerPreview = { ...counted, containerGone }
   // Shown once. What the row keeps is its hash, so a leaked control plane leaks nothing that
   // can destroy anything.
   const token = crypto.randomBytes(32).toString('base64url')
@@ -746,12 +857,12 @@ export async function destructionRequest(req: FastifyRequest, reply: FastifyRepl
         subjectId: actor.externalId ?? actor.id
       })
     } catch (error) {
-      if (log.w) log.warn(`Destruction code for ${tenant.slug} not delivered to ${actor.email} (${(error as Error)?.message})`)
+      if (log.w) log.warn(`Destruction code for ${tenant.slug} not delivered to system user ${actor.id} (${failureOf(error)})`)
       return reply.status(503).send(httpError(503, 'The code could not be sent: ask again, or enrol in MFA', 'DESTRUCTION_FACTOR_NOT_AVAILABLE'))
     }
   }
 
-  if (log.w) log.warn(`Destruction requested for ${tenant.slug} by ${actor.email}: ${JSON.stringify(preview.rowCounts)}`)
+  if (log.w) log.warn(`Destruction requested for ${tenant.slug} by system user ${actor.id}: ${JSON.stringify(preview.rowCounts)}`)
 
   return reply.send({
     requestId: record.id,
@@ -768,7 +879,7 @@ export async function destroyData(req: FastifyRequest, reply: FastifyReply) {
 
   const dm = destructions(req)
   const provider = providerOf(req)
-  if (!dm?.isImplemented?.() || !provider?.dropContainer || !provider?.exportContainer) {
+  if (!dm?.isImplemented?.() || !canDestroy(provider)) {
     return reply.status(503).send(httpError(503, 'Destruction is not available in this build', 'DESTRUCTION_NOT_AVAILABLE'))
   }
 
@@ -778,147 +889,231 @@ export async function destroyData(req: FastifyRequest, reply: FastifyReply) {
   }
 
   const { id } = req.parameters()
-  const { token, slug, otp } = req.data()
+  // The body alone: a query string lands in the access logs, and would carry the permission there.
+  const { token, slug, otp } = req.bodyData()
 
   const tenant = await managerOf(req).getTenant(control(req), id)
   // Idempotent: a tenant marked destroyed, or whose registry row is gone, has already been
   // through this, and the second caller is told so instead of being handed an error to interpret.
   if (!tenant || tenant.status === 'destroyed') return reply.send({ id, alreadyDestroyed: true })
 
+  // A refusal of this route is somebody at the door of a customer's data: each one is written, with
+  // the request it was about when there is one.
+  const destroyed = { action: 'tenant.destroyed', tenantId: tenant.id } as const
+  const refuse = async (status: number, message: string, reason: string, requestId?: string, remaining?: number) => {
+    await settle(req, null, 'failure', { ...destroyed, detail: { ...(requestId && { requestId }), reason } })
+    // `remaining` travels as data, like a login's: the console words it, the message is for logs.
+    return reply.status(status).send({ ...httpError(status, message, reason), ...(remaining !== undefined && { remaining }) })
+  }
+
   if (!token || !slug || !otp) {
-    return reply.status(400).send(httpError(400, 'token, slug and otp are all required, in the body', 'DESTRUCTION_TOKEN_INVALID'))
+    return await refuse(400, 'token, slug and otp are all required, in the body', 'DESTRUCTION_TOKEN_INVALID')
   }
 
   const request = await dm.findLiveRequest(control(req), tenant.id, String(token))
-  if (!request) {
-    return reply.status(403).send(httpError(403, 'That destruction token is not usable', 'DESTRUCTION_TOKEN_INVALID'))
-  }
+  if (!request) return await refuse(403, 'That destruction token is not usable', 'DESTRUCTION_TOKEN_INVALID')
   if (request.systemUserId !== actor.id) {
     // The permission belongs to the operator who asked for it. Handing the token to someone
     // else is how a two-person control becomes one person with two windows open.
-    return reply.status(403).send(httpError(403, 'That destruction token belongs to another operator', 'DESTRUCTION_TOKEN_INVALID'))
+    return await refuse(403, 'That destruction token belongs to another operator', 'DESTRUCTION_TOKEN_INVALID', request.id)
   }
   if (String(slug) !== tenant.slug) {
-    return reply.status(400).send(httpError(400, 'The slug does not match the tenant', 'DESTRUCTION_SLUG_MISMATCH'))
+    return await refuse(400, 'The slug does not match the tenant', 'DESTRUCTION_SLUG_MISMATCH', request.id)
   }
 
-  const factor: { ok: boolean; message: string; remaining?: number } = request.codeHash
+  const factor: FactorVerdict = request.codeHash
     ? await verifyEmailedCode(req, dm, request.id, String(token), String(otp))
-    : await verifySecondFactor(req, actor, String(otp))
-  if (!factor.ok) {
-    // `remaining` travels as data, like a login's: the console words it, the message is for logs.
-    const refusal = httpError(403, factor.message, 'DESTRUCTION_OTP_INVALID')
-    return reply.status(403).send(factor.remaining === undefined ? refusal : { ...refusal, remaining: factor.remaining })
-  }
+    : await verifySecondFactor(req, dm, request.id, actor, String(token), String(otp))
+  if (!factor.ok) return await refuse(403, factor.message, 'DESTRUCTION_OTP_INVALID', request.id, factor.remaining)
 
-  // The intent comes before anything the destruction does, the export included, and without it
-  // nothing starts. Every way out below closes it; the success rides the transaction that marks the row.
+  // The intent comes before anything the destruction does, the export included, in the transaction
+  // that takes the tenant out of service, and without it nothing starts. Every way out closes it;
+  // the success rides the transaction that marks the row.
+  const event = { ...destroyed, detail: { requestId: request.id } }
+  const outcome = await outOfService(req, provider, tenant, { to: 'destroying', event }, (held) =>
+    destroyHeld(req, { provider, destructions: dm, actor, request, held })
+  )
+  if ('busy' in outcome) {
+    return outcome.recorded ? refuseBusy(reply, outcome.busy) : await refuse(409, outcome.busy, 'TENANT_BUSY', request.id)
+  }
+  return reply.status(outcome.done.status).send(outcome.done.body)
+}
+
+const ANOTHER_COMPLETES_IT = 'The tenant stays out of service: request its destruction again, which completes it'
+
+/** The statuses whose container may be missing with nothing lost: an earlier destruction dropped it, or it went elsewhere. */
+const mayBeGone = (from: Tenant['status']): boolean => from === 'destroying' || from === 'moved'
+
+/**
+ * The destruction itself, on a tenant that serves nobody. It answers with a status and a body
+ * instead of sending them: a reply awaited under a lock holds the lock until the client has read it.
+ */
+async function destroyHeld(
+  req: FastifyRequest,
+  work: { provider: Destroyer; destructions: DestructionManagement; actor: Operator; request: DestructionRequest; held: Held }
+): Promise<{ status: number; body: unknown }> {
+  const { provider, destructions: dm, actor, request, held } = work
+  const { tenant } = held
   const destroyed = { action: 'tenant.destroyed', tenantId: tenant.id } as const
-  const intent = await intend(req, { ...destroyed, detail: { requestId: request.id } })
-  const stopped = (reason: string) => settle(req, intent, 'failure', { ...destroyed, detail: { requestId: request.id, reason } })
+  let exported: (ExportedPackage & { dir: string }) | null = null
+  // Set before the drop starts and not after it answers: a drop whose answer was lost may be done,
+  // or may still be running on the server.
+  let dropping = false
 
-  // The export happens first, and a failure stops everything: no export, no destruction.
-  let exported: (ExportedPackage & { dir: string }) | undefined
+  // The one way out of a destruction that does not finish, saying how far it went. The status goes
+  // back only to a tenant whose drop never started and whose container is known to be there: any
+  // other, in service, would resolve requests into nothing.
+  const leave = async (reason: string, more: Record<string, unknown> = {}): Promise<{ out: boolean }> => {
+    const there = await containerThere(provider, tenant)
+    const detail = {
+      requestId: request.id,
+      reason,
+      containerDropped: there === null ? null : !there,
+      ...(exported && { exportRef: exported.package }),
+      ...more
+    }
+    const out = dropping || there !== true
+    await (out ? held.stayOut(detail) : held.giveBack(detail))
+    return { out }
+  }
+  const stopped = async (status: number, message: string, reason: string) => {
+    const { out } = await leave(reason)
+    return { status, body: httpError(status, out ? `${message}. ${ANOTHER_COMPLETES_IT}` : message, reason) }
+  }
+
   try {
-    const migrations = migrationsOf(req)
-    const schemaVersion = migrations?.version
-      ? await migrations.version({ tenantId: tenant.id, locator: tenant.locator })
-      : (tenant.schemaVersion ?? null)
+    // Nothing is left to export where an earlier destruction dropped the container, or where it
+    // left with the package of a move. Any other tenant without a container lost it: its export
+    // fails, and says so.
+    const gone = mayBeGone(held.from) && !(await provider.containerExists(tenant.locator))
+    if (!gone) {
+      // The export happens first, and a failure stops everything: no export, no destruction.
+      let made: ExportedPackage & { dir: string }
+      try {
+        const migrations = migrationsOf(req)
+        const schemaVersion = migrations?.version
+          ? await migrations.version({ tenantId: tenant.id, locator: tenant.locator })
+          : (tenant.schemaVersion ?? null)
 
-    // The package that outlives the tenant is the one that restores it, in no slot: nothing replaces it.
-    exported = await exportTenant(req, provider, tenant, schemaVersion, 'operator', null)
-  } catch (error) {
-    if (log.e) log.error(`Destruction of ${tenant.slug} stopped: the export failed: ${(error as Error)?.message}`)
-    await stopped('DESTRUCTION_EXPORT_FAILED')
-    return reply
-      .status(409)
-      .send(httpError(409, `The export had to succeed first, and it did not: ${(error as Error)?.message}`, 'DESTRUCTION_EXPORT_FAILED'))
-  }
-
-  if (!exported?.package || !exported?.bytes) {
-    if (exported?.dir) fs.rmSync(exported.dir, { recursive: true, force: true })
-    await stopped('DESTRUCTION_EXPORT_FAILED')
-    return reply.status(409).send(httpError(409, 'The export produced no file', 'DESTRUCTION_EXPORT_FAILED'))
-  }
-
-  // Written BEFORE the data goes: afterwards there may be nothing left to write with. A request
-  // spent in the meantime by a concurrent call with the same token is that call's destruction.
-  if (!(await dm.consumeRequest(control(req), request.id, exported.package))) {
-    await stopped('DESTRUCTION_TOKEN_INVALID')
-    return reply.status(403).send(httpError(403, 'That destruction token is not usable', 'DESTRUCTION_TOKEN_INVALID'))
-  }
-  if (log.w) {
-    log.warn(`Destroying ${tenant.slug} (${tenant.locator}) for ${actor.email}, exported to ${exported.dir}`)
-  }
-
-  // The tenant's own identity providers live in the control plane, so dropping the container
-  // does not reach them, and each one carries a client secret of the customer's. They go
-  // before the container: a failure here leaves a tenant that can still be destroyed with a
-  // new request, while a failure after the drop would leave the secrets behind a spent token.
-  const exportRef = exported.package
-  let removedProviders = 0
-  let removedUploads = 0
-  let dropped = false
-  try {
-    const idps: IdentityProviderManagement | undefined = req.server['identityProviderManager']
-    if (isImplemented(idps)) {
-      removedProviders = await idps!.removeAll(control(req), tenant.id)
-      if (removedProviders && log.w) log.warn(`Destroying ${tenant.slug}: removed ${removedProviders} identity provider(s)`)
+        // The package that outlives the tenant is the one that restores it, in no slot: nothing replaces it.
+        made = await exportTenant(req, provider, tenant, schemaVersion, 'operator', null)
+      } catch (error) {
+        if (log.e) log.error(`Destruction of ${tenant.slug} stopped: the export failed: ${(error as Error)?.message}`)
+        return await stopped(409, `The export had to succeed first, and it did not: ${(error as Error)?.message}`, 'DESTRUCTION_EXPORT_FAILED')
+      }
+      if (!made?.package || !made?.bytes) {
+        if (made?.dir) fs.rmSync(made.dir, { recursive: true, force: true })
+        return await stopped(409, 'The export produced no file', 'DESTRUCTION_EXPORT_FAILED')
+      }
+      exported = made
     }
 
-    // The uploads of every tenant share the transfer manager's one folder or bucket, which
-    // dropping the container does not reach either: the tenant's go too, by their owner.
-    const transfers: TransferManagement | undefined = req.server['transferManager']
-    if (isImplemented(transfers)) {
-      removedUploads = await transfers!.removeOwned(ownedInTenant(tenant.id))
-      if (removedUploads && log.w) log.warn(`Destroying ${tenant.slug}: removed ${removedUploads} upload(s)`)
+    // Read again: a lock whose connection dropped during a long export lets a `restore` through, and
+    // a tenant back in service has written what the package does not hold.
+    if ((await managerOf(req).getTenant(control(req), tenant.id))?.status !== 'destroying') {
+      return await stopped(409, 'The tenant came back into service during the export: nothing was removed', 'TENANT_BUSY')
     }
 
-    // What the packages keep outside the container goes before it, for the same reason.
-    const lifecycles = lifecyclesOf(req)
-    await destroyInPackages(lifecycles, tenant)
+    // Written BEFORE the data goes: afterwards there may be nothing left to write with. A request
+    // spent in the meantime by a concurrent call with the same token is that call's destruction.
+    if (!(await dm.consumeRequest(control(req), request.id, exported?.package ?? null))) {
+      return await stopped(403, 'That destruction token is not usable', 'DESTRUCTION_TOKEN_INVALID')
+    }
+    if (log.w) {
+      const copy = exported ? `exported to ${exported.dir}` : 'whose container is already gone'
+      log.warn(`Destroying ${tenant.slug} (${tenant.locator}) for system user ${actor.id}, ${copy}`)
+    }
 
+    dropping = true
     await provider.dropContainer(tenant.locator)
-    dropped = true
-    const artifacts = exported.artifacts.map((a) => a.name)
-    const packages = lifecycles.filter((l) => l.destroy).map((l) => l.name)
+
+    const { left, ...removed } = await removeOutside(req, tenant)
+    if (left.length) {
+      await leave('DESTRUCTION_INCOMPLETE', { left })
+      const message = `The container is gone, and this could not be removed: ${left.join(', ')}. ${ANOTHER_COMPLETES_IT}`
+      return { status: 500, body: httpError(500, message, 'DESTRUCTION_INCOMPLETE') }
+    }
+
+    const artifacts = exported?.artifacts.map((a) => a.name) ?? []
+    const copy = { exportRef: exported?.package ?? null, manifestSha256: exported?.manifestSha256 ?? null, artifacts }
     await governed(
       req,
       (tx) => managerOf(req).markTenantDestroyed(tx, tenant.id),
-      () => ({
-        ...destroyed,
-        detail: {
-          requestId: request.id,
-          exportRef,
-          manifestSha256: exported.manifestSha256,
-          artifacts,
-          packages,
-          identityProviders: removedProviders,
-          uploads: removedUploads
-        }
-      }),
-      { intentId: intent }
+      () => ({ ...destroyed, detail: { requestId: request.id, ...copy, ...removed } }),
+      { intentId: held.intent }
     )
+
+    return {
+      status: 200,
+      body: {
+        id: tenant.id,
+        slug: tenant.slug,
+        destroyed: true,
+        ...copy,
+        warning: 'The data remains in any backup taken before now, until that backup expires.'
+      }
+    }
   } catch (error) {
-    // Said with how far it went: a failure after the drop is data that is gone behind a row that
-    // still says otherwise.
-    await settle(req, intent, 'failure', {
-      ...destroyed,
-      detail: { requestId: request.id, reason: failureOf(error), containerDropped: dropped }
-    })
-    throw error
+    await leave(failureOf(error))
+    if (!dropping) throw error
+    if (log.e) log.error(`Destruction of ${tenant.slug} stopped after it started removing: ${(error as Error)?.message}`)
+    return { status: 500, body: httpError(500, `The destruction did not finish. ${ANOTHER_COMPLETES_IT}`, 'DESTRUCTION_INCOMPLETE') }
+  }
+}
+
+/** Whether the tenant's container is there, or null when the data layer could not say. */
+async function containerThere(provider: Destroyer, tenant: Tenant): Promise<boolean | null> {
+  try {
+    return await provider.containerExists(tenant.locator)
+  } catch (error) {
+    if (log.e) log.error(`Tenant ${tenant.slug}: nobody could tell whether ${tenant.locator} is there: ${(error as Error)?.message}`)
+    return null
+  }
+}
+
+/**
+ * Removes what dropping the container does not reach: the tenant's own identity providers, each
+ * with a client secret of the customer's, in the control plane; its uploads, in the one folder or
+ * bucket every tenant shares; and what the packages keep. Every step runs whatever the others did,
+ * and `left` names the ones to run again.
+ */
+async function removeOutside(req: FastifyRequest, tenant: Tenant) {
+  const left: string[] = []
+  const failed = (what: string, message: string) => {
+    if (!left.includes(what)) left.push(what)
+    if (log.e) log.error(`Destroying ${tenant.slug}: ${what} not removed: ${message}`)
+  }
+  const step = async (what: string, run: () => Promise<number>): Promise<number> => {
+    try {
+      const count = await run()
+      if (count && log.w) log.warn(`Destroying ${tenant.slug}: removed ${count} of ${what}`)
+      return count
+    } catch (error) {
+      failed(what, (error as Error)?.message)
+      return 0
+    }
   }
 
-  return reply.send({
-    id: tenant.id,
-    slug: tenant.slug,
-    destroyed: true,
-    exportRef: exported.package,
-    manifestSha256: exported.manifestSha256,
-    artifacts: exported.artifacts.map((a) => a.name),
-    warning: 'The data remains in any backup taken before now, until that backup expires.'
-  })
+  const idps: IdentityProviderManagement | undefined = req.server['identityProviderManager']
+  const identityProviders = isImplemented(idps) ? await step('identityProviders', () => idps!.removeAll(control(req), tenant.id)) : 0
+  const transfers: TransferManagement | undefined = req.server['transferManager']
+  const uploads = isImplemented(transfers) ? await step('uploads', () => transfers!.removeOwned(ownedInTenant(tenant.id))) : 0
+
+  const lifecycles = lifecyclesOf(req)
+  for (const message of await destroyInPackages(lifecycles, tenant)) failed('packages', message)
+  const packages = lifecycles.filter((l) => l.destroy).map((l) => l.name)
+
+  return { identityProviders, uploads, packages, left }
 }
+
+interface FactorVerdict {
+  ok: boolean
+  message: string
+  /** Attempts left on the request, when the refusal spent one. */
+  remaining?: number
+}
+
+const NO_ATTEMPTS_LEFT = 'No attempts left: request the destruction again'
 
 /** The code the first phase emailed, with the login's attempts: past the last one, only a new request helps. */
 async function verifyEmailedCode(
@@ -927,22 +1122,29 @@ async function verifyEmailedCode(
   requestId: string,
   token: string,
   code: string
-): Promise<{ ok: boolean; message: string; remaining?: number }> {
+): Promise<FactorVerdict> {
   const { ok, remaining } = await dm.checkCode(control(req), requestId, {
     token,
     code,
     maxAttempts: global.authFlows.limits.otpMaxAttempts
   })
   if (ok) return { ok: true, message: '' }
-  return {
-    ok: false,
-    remaining,
-    message: remaining > 0 ? `The code is not valid: ${remaining} attempt(s) left` : 'No attempts left: request the destruction again'
-  }
+  return { ok: false, remaining, message: remaining > 0 ? `The code is not valid: ${remaining} attempt(s) left` : NO_ATTEMPTS_LEFT }
 }
 
-/** The operator's TOTP, the factor the first phase settles on whenever the operator has MFA. */
-async function verifySecondFactor(req: FastifyRequest, actor: Operator, otp: string): Promise<{ ok: boolean; message: string }> {
+/**
+ * The operator's TOTP, the factor the first phase settles on whenever the operator has MFA. It
+ * spends an attempt of the request before the code is compared, like the emailed code: a six-digit
+ * number under a token that lives for minutes is a number that can be tried.
+ */
+async function verifySecondFactor(
+  req: FastifyRequest,
+  dm: DestructionManagement,
+  requestId: string,
+  actor: Operator,
+  token: string,
+  otp: string
+): Promise<FactorVerdict> {
   const mfa: MfaManagement | undefined = req.server['mfaManager']
   const systemUsers: SystemUserManagement = req.server['systemUserManager']
 
@@ -958,16 +1160,23 @@ async function verifySecondFactor(req: FastifyRequest, actor: Operator, otp: str
   const secret = await systemUsers.retrieveMfaSecret(control(req), actor.id)
   if (!secret) return { ok: false, message: 'This operator has MFA enabled but no secret on file' }
 
+  const { ok, remaining } = await dm.spendAttempt(control(req), requestId, { token, maxAttempts: global.authFlows.limits.otpMaxAttempts })
+  if (!ok) return { ok: false, remaining, message: NO_ATTEMPTS_LEFT }
+  const wrong = (why: string): FactorVerdict => ({
+    ok: false,
+    remaining,
+    message: remaining > 0 ? `${why}: ${remaining} attempt(s) left` : NO_ATTEMPTS_LEFT
+  })
+
   // A verifier answers with a DELTA, and comparing it against the stored STEP reads every valid
   // code as already spent: an operator with a second factor could never destroy anything, with a
   // message saying the opposite of what is happening.
   const { valid, counter } = absoluteStep(await mfa.verify(otp, secret))
-  if (!valid) return { ok: false, message: 'The code is not valid' }
-  // The step is spent: the same code cannot destroy a second container.
-  if (isReplay(counter, actor.mfaLastUsedCounter)) {
-    return { ok: false, message: 'That code has already been used' }
-  }
-  if (counter !== null) await systemUsers.recordMfaCounter(control(req), actor.id, counter)
+  if (!valid) return wrong('The code is not valid')
+  // The step is spent: the same code cannot destroy a second container. The write decides, and not
+  // the row this request was authenticated with: of two calls with one code, one writes.
+  const replayed = isReplay(counter, actor.mfaLastUsedCounter) || (counter !== null && !(await systemUsers.recordMfaCounter(control(req), actor.id, counter)))
+  if (replayed) return wrong('That code has already been used')
   return { ok: true, message: '' }
 }
 
@@ -1014,7 +1223,7 @@ export async function impersonate(req: FastifyRequest, reply: FastifyReply) {
   // administrator of globex" has the address; the id of a row inside a customer's container
   // is not something they can look up, and asking them to would mean reading that container
   // first, which is the thing impersonation exists to make accountable.
-  const { userId, reason } = req.data()
+  const { userId, reason } = req.bodyData()
 
   // The reason is what makes the record worth keeping, so it is required and it is checked
   // before anything else happens.
@@ -1065,7 +1274,8 @@ export async function impersonate(req: FastifyRequest, reply: FastifyReply) {
   )
 
   if (log.w) {
-    log.warn(`Impersonation ${record.id}: ${actor.email} acting as ${target.email} in ${tenant.slug}. Reason: ${record.reason}`)
+    // Ids and no reason: the reason is free text, and the record named here holds it.
+    log.warn(`Impersonation ${record.id}: system user ${actor.id} acting as user ${target.id} in ${tenant.slug}`)
   }
 
   // A TENANT token, not a control one: inside the container the session is an ordinary user,
@@ -1102,7 +1312,7 @@ export async function endImpersonation(req: FastifyRequest, reply: FastifyReply)
     return reply.status(503).send(httpError(503, 'Impersonation is not available in this build', 'IMPERSONATION_NOT_AVAILABLE'))
   }
 
-  const { impersonationId } = req.data()
+  const { impersonationId } = req.bodyData()
   if (!impersonationId) {
     return reply.status(400).send(httpError(400, 'impersonationId is required', 'IMPERSONATION_REQUIRED'))
   }
@@ -1126,7 +1336,7 @@ export async function endImpersonation(req: FastifyRequest, reply: FastifyReply)
   // to a caller and telling them apart would let one probe the register from outside.
   if (!revoked) return reply.status(404).send()
 
-  if (log.i) log.info(`Impersonation ${impersonationId} revoked by ${req.systemUser?.email ?? 'unknown'}`)
+  if (log.i) log.info(`Impersonation ${impersonationId} revoked by system user ${req.systemUser?.id ?? 'unknown'}`)
 
   // The record is what kills the session; the cookie goes too, but only when it holds THIS
   // impersonation, so ending one never drops a tenant session opened after it.

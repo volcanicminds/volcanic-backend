@@ -2,7 +2,7 @@ import type { TrackChanges, TrackChangesList, Data } from '../../types/global.js
 import { normalizePatterns } from '../util/path.js'
 import { globSync } from 'glob'
 
-const METHODS = ['POST', 'PUT', 'DELETE']
+const METHODS = ['POST', 'PUT', 'PATCH', 'DELETE']
 
 export async function load() {
   const trackChangesList: TrackChangesList = {}

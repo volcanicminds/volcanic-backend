@@ -10,14 +10,22 @@ import { withoutQuery } from '../util/logger.js'
 import { enterTenant, registerRequestContext } from '../util/requestContext.js'
 
 //
-// The data context of a request: what it gets, and where it gives it back.
+// The data context of a request: what it gets, and when it gives it back.
 //
 // A request never switches a database session: the container is chosen by qualifying the
 // tables, so nothing is left behind to clean up and the order in which the hooks run is not a
 // security property. A session switched with `SET search_path` would go back into the pool
-// still pointing at the tenant. What remains is bookkeeping, and it has exactly ONE address,
-// `release()` below. The response hook and the abort listener both call it, and the second
-// caller finds the scope already released.
+// still pointing at the tenant. What remains is bookkeeping, the lease on the container, and it
+// has exactly ONE address, `release()` below.
+//
+// The lease goes back when two things are true, in whichever order they become so:
+//   - the response is over: written, or cut by a client that left;
+//   - the work is over: from the opening of the scope, through the hooks, to the settling of the
+//     handler. A client that leaves stops neither, and an export or a destruction that finds the
+//     container free under a running handler copies or drops half of what it writes.
+// Whatever ends one of the two calls `release()`, which acts on the call that finds both. A handler
+// that never settles keeps its lease, and whoever must work alone on the container answers that it
+// is busy.
 //
 // Which tenant a request belongs to is decided below: the token first, the resolver only for a
 // request that carries no token.
@@ -25,25 +33,76 @@ import { enterTenant, registerRequestContext } from '../util/requestContext.js'
 const providerOf = (server: FastifyInstance): DataProvider | undefined =>
   (server as unknown as Record<string, DataProvider | undefined>)['provider']
 
+/** How far a request is, for its lease. */
+interface Progress {
+  responseOver: boolean
+  workOver: boolean
+  handlerStarted: boolean
+  /** The body is being read: a client that leaves now takes the request no further. */
+  awaitsBody: boolean
+  /** Why the response ended early, for the data layer. */
+  error?: Error
+}
+
+const progressOf = new WeakMap<FastifyRequest, Progress>()
+
 /**
- * The one place a request's data scope is given back.
+ * The one place a request's data scope is given back, once its response and its work are both over.
  *
- * The flag is set here, synchronously, before anything is awaited: the response path and
- * the abort listener can both reach this line, and whichever arrives first must make the
- * other a no-op. Leaving that decision to the adapter would put it in two places, with an
- * order nobody controls.
+ * The flag is set here, synchronously, before anything is awaited: the end of the response and the
+ * end of the work can both reach this line, and whichever arrives first must make the other a
+ * no-op. It is the core's alone: a data layer that set or read it would take a first release for a
+ * second one, and give nothing back.
  */
-async function release(req: FastifyRequest, error?: Error): Promise<void> {
+async function release(req: FastifyRequest): Promise<void> {
   const scope = req.dataScope
-  if (!scope || scope.released) return
+  const progress = progressOf.get(req)
+  if (!scope || scope.released || !progress?.responseOver || !progress.workOver) return
   scope.released = true
   try {
-    await providerOf(req.server)?.releaseRequestScope(scope, error)
+    await providerOf(req.server)?.releaseRequestScope(scope, progress.error)
   } catch (e) {
     // A failed release must not turn into a failed response: the response is already sent.
     // It must not be silent either, because a container that is never given back is how a
     // pool runs dry.
     if (log.e) log.error(`Data context: release failed for request ${scope.requestId}: ${(e as Error)?.message}`)
+  }
+}
+
+/** The answer to a handler that would start on a scope already given back. Nobody is there to read it. */
+class RequestAbandonedError extends Error {
+  readonly statusCode = 400
+  readonly code = 'REQUEST_ABANDONED'
+  constructor() {
+    super('The client left before its request was whole')
+    this.name = 'RequestAbandonedError'
+  }
+}
+
+/**
+ * Runs the handler of a request, and holds the request's lease until it settles.
+ *
+ * Whatever mounts a route that works on a container runs its handler through here: the lease of a
+ * handler that nobody follows goes back with the answer it sends, whatever it still does after.
+ * A sync handler that returns undefined answers through `reply.send()`, so it settles at once and
+ * its work counts as over with its response.
+ */
+export async function whileHandling<T>(req: FastifyRequest, handle: () => T | Promise<T>): Promise<T> {
+  const progress = progressOf.get(req)
+  if (!progress) return await handle()
+  // A route that reads its body in the handler would wait there for the rest of a body that is cut.
+  if (progress.responseOver && !req.raw.complete) {
+    progress.workOver = true
+    await release(req)
+  }
+  if (req.dataScope?.released) throw new RequestAbandonedError()
+  progress.handlerStarted = true
+  progress.workOver = false
+  try {
+    return await handle()
+  } finally {
+    progress.workOver = true
+    await release(req)
   }
 }
 
@@ -62,20 +121,65 @@ export async function apply(server: FastifyInstance) {
     const provider = providerOf(req.server)
     if (!provider) return
 
+    const progress: Progress = { responseOver: false, workOver: false, handlerStarted: false, awaitsBody: false }
+    progressOf.set(req, progress)
     req.dataScope = { requestId: String(req.id) }
-    req.control = (await provider.control()) as ControlHandle
 
-    // The safety net, and the reason it is not a second release path: if the client goes
-    // away before the response is written, Fastify may never run `onResponse`. The
-    // listener passes an error, which tells the data layer that whatever it hands back was
-    // interrupted and must not be handed out again.
+    // A client that goes away before the response is written: Fastify may never run `onResponse`,
+    // and goes on with the hooks and the handler as if nobody had left. The error tells the data
+    // layer that whatever it is handed back was interrupted and must not be handed out again.
+    // Listening before the first await: a client can leave during any of them.
     reply.raw.on('close', () => {
       if (reply.raw.writableFinished) return
-      void release(req, new Error('Client aborted the request'))
+      progress.responseOver = true
+      progress.error = new Error('Client aborted the request')
+      // No handler follows a reply that a hook has sent or hijacked, nor a body still being read.
+      if (!progress.handlerStarted && (reply.sent || progress.awaitsBody)) progress.workOver = true
+      void release(req)
     })
+
+    req.control = (await provider.control()) as ControlHandle
+  })
+
+  // Past the hooks that need no body. Once a client has left, its body cannot be read, even one that
+  // had arrived whole: Node destroys the stream, and Fastify would wait on it for good. So the
+  // request ends here.
+  server.addHook('preParsing', (req: FastifyRequest, _reply, _payload, done) => {
+    const progress = progressOf.get(req)
+    if (progress) {
+      progress.awaitsBody = true
+      if (progress.responseOver) {
+        progress.workOver = true
+        void release(req)
+        return done(new RequestAbandonedError())
+      }
+    }
+    done()
+  })
+
+  // The body is read, or left to the handler: from here the hooks go on by themselves, whether the
+  // client is there or not, and what they do is work on the container.
+  server.addHook('preValidation', (req: FastifyRequest, _reply, done) => {
+    const progress = progressOf.get(req)
+    if (progress) progress.awaitsBody = false
+    done()
+  })
+
+  // An answer sent while no handler has started comes from a hook, and no handler follows it.
+  server.addHook('onSend', (req: FastifyRequest, _reply, _payload, done) => {
+    const progress = progressOf.get(req)
+    if (progress && !progress.handlerStarted) {
+      progress.workOver = true
+      void release(req)
+    }
+    done()
   })
 
   server.addHook('onResponse', async (req: FastifyRequest) => {
+    const progress = progressOf.get(req)
+    if (!progress) return
+    progress.responseOver = true
+    if (!progress.handlerStarted) progress.workOver = true
     await release(req)
   })
 
@@ -265,5 +369,7 @@ function claimedTenant(req: FastifyRequest): string | typeof CONTROL_TOKEN | typ
 export async function openTenantContext(req: FastifyRequest, tenant: Tenant): Promise<void> {
   const provider = providerOf(req.server)
   if (!provider) throw new Error('No data layer is loaded: a tenant context cannot be opened')
+  // A container taken on a scope already given back would be held for good.
+  if (req.dataScope?.released) throw new RequestAbandonedError()
   req.tenant = await provider.tenant(tenant, req.dataScope)
 }

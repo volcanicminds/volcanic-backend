@@ -408,12 +408,12 @@ Replaces the v4 entity, whose `dbSchema` / `dbName` pair could not describe a co
 |---|---|:---:|---|---|
 | `id` | uuid | no | generated | |
 | `name` | text | no | | human label |
-| `slug` | text | no | | unique, lowercase, `[a-z0-9-]{2,50}`. It is what an operator types to confirm destruction |
+| `slug` | text | no | | unique, at most 56 characters, so that `tenant_` and the slug fit a Postgres name. It is what an operator types to confirm destruction |
 | `strategy` | text | no | | `schema` \| `container` |
 | `engine` | text | no | | always `postgres`: the tenants API accepts no other engine |
 | `locator` | text | no | | **the one field that says where the data is**: the schema name for `schema`, the database name for `container`. Sanitised **once, before saving** (§4) |
 | `config` | jsonb | no | `{}` | per-tenant options: connection overrides, limits, feature flags. Never customer content |
-| `status` | text | no | `active` | `active` \| `suspended` \| `archived` \| `moved` \| `destroyed`. `moved` is written by `POST /tenants/:id/move` and left by a restore. `destroyed` is final: written by the destruction once the container is gone, and no registry method moves a row out of it |
+| `status` | text | no | `active` | `active` \| `suspended` \| `archived` \| `moving` \| `moved` \| `destroying` \| `destroyed`. `moving` and `destroying` are written before the export of a move and of a destruction, so the tenant serves nobody while it is copied (docs/API_V5.md §6.6). `moved` is written by `POST /tenants/:id/move` and left by a restore. `destroyed` is final: written by the destruction once the container is gone, and no registry method moves a row out of it |
 | `moved_to` | text | yes | | where a `moved` tenant went, as the operator named it; cleared by a restore |
 | `schema_version` | text | yes | | last migration applied to this container, mirrored from its own `migration` table for read-only reporting. **Not** the source of truth |
 | `created_at` | timestamp | no | now | |
@@ -472,8 +472,8 @@ Phase 1 of a tenant's destruction (docs/API_V5.md §6.2). A row is single-use.
 | `preview` | jsonb | no | what phase 1 reported: container size, row counts per table, last export |
 | `created_at` | timestamp | no | |
 | `expires_at` | timestamp | no | ten minutes after creation, configurable |
-| `consumed_at` | timestamp | yes | set when phase 2 succeeds |
-| `export_ref` | text | yes | reference to the mandatory export that preceded destruction |
+| `consumed_at` | timestamp | yes | set when phase 2 spends the token, after the export and before the container is dropped |
+| `export_ref` | text | yes | the package of the export that precedes the drop; null when the container was already gone |
 | `code_hash` | text | yes | the code emailed to an operator without MFA, as an HMAC-SHA-256 keyed by the token: without the token, which is never stored, the row does not give the code away. Null when the factor is TOTP |
 | `code_attempts` | integer | no | checks of that code so far, `0` by default; each one is counted before the comparison |
 
@@ -498,7 +498,7 @@ tenant.
 | `updated_at` | timestamp | no | now | |
 
 **Indexes**: unique on `(tenant_id, key)`. Deleted for real, not soft-deleted: a key must be reusable
-after a removal. Destroying the tenant's data removes all its rows, before the container is dropped
+after a removal. Destroying the tenant's data removes all its rows, once the container is dropped
 (docs/API_V5.md §6.2): they live in the control plane, where dropping a container does not reach.
 
 ---
@@ -509,11 +509,13 @@ after a removal. Destroying the tenant's data removes all its rows, before the c
 
 1. Sanitise **once, before saving**. The stored value and the used value are the same string.
    In v4 they were not, and a registry row could name a schema that did not exist.
-2. The sanitised form must match `^[a-z][a-z0-9_]{1,62}$`, a Postgres schema or database name.
+2. The sanitised form must match `^[a-z_][a-z0-9_]{0,62}$`, a Postgres schema or database name.
 3. If the sanitised value differs from what the caller sent, respond **400** and name the
    difference. Never accept silently a name different from the one requested.
 4. Never interpolate `locator` into SQL by string concatenation, even after sanitisation: use
    the quoting helper of the adapter.
+5. A locator the caller declares is refused when it is a name the platform keeps for itself, a
+   reserved word of SQL, or the name of a table or of a column of the container.
 
 ---
 

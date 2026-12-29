@@ -11,16 +11,19 @@ import os from 'os'
 import path from 'path'
 import { expect } from 'expect'
 import fastify from 'fastify'
-import { create, exportContainer } from '../../lib/api/tenants/controller/tenants.js'
-import { getData, getParams } from '../../lib/util/common.js'
+import * as tenantsController from '../../lib/api/tenants/controller/tenants.js'
+import { getBodyData, getData, getParams } from '../../lib/util/common.js'
 import { buildAuthenticatorRegistry, createAuthenticatorRegistry } from '../../lib/auth/registry.js'
 import { passwordAuthenticator } from '../../lib/auth/builtins.js'
-import { tenantBodySchema } from '../../lib/schemas/tenant.js'
+import { tenantBodySchema, tenantUpdateBodySchema } from '../../lib/schemas/tenant.js'
+import tenantRoutes from '../../lib/api/tenants/routes.js'
 import { fakeGovernanceLog } from './fixtures/governanceLog.js'
 import { fakeLock } from './fixtures/lock.js'
 import { tenantLifecyclesOf } from '../../lib/util/tenantLifecycle.js'
 
 ;(global as any).log = {}
+
+const { create, exportContainer } = tenantsController
 
 const ACME: any = { id: 'id-acme', name: 'Acme', slug: 'acme', status: 'active', engine: 'postgres', locator: 'tenant_acme', schemaVersion: '0001_init' }
 
@@ -88,7 +91,7 @@ async function build(over: any = {}) {
           exportContainer: async (_t: any, request: any) => {
             started.push('export')
             fs.writeFileSync(request.target, 'dump')
-            return { path: request.target, bytes: 4, schemaVersion: '0001_init', schema: 'vm_package', rowCounts: { user: 1 } }
+            return { path: request.target, bytes: 4, schemaVersion: '0001_init', schema: 'vm_package', rowCounts: { user: 1 }, boundFunctions: [] }
           }
         })
   })
@@ -96,6 +99,7 @@ async function build(over: any = {}) {
 
   server.addHook('onRequest', async (req: any) => {
     req.data = () => getData(req)
+    req.bodyData = () => getBodyData(req)
     req.parameters = () => getParams(req)
     req.control = { kind: 'control' }
     req.systemUser = { id: 'sys-1', email: 'root@system.test' }
@@ -107,12 +111,73 @@ async function build(over: any = {}) {
 
   server.post('/tenants', { config: { tenantContext: false }, ...body }, create)
   server.post('/tenants/:id/exports', { config: { tenantContext: false } }, exportContainer)
+  over.prepare?.(server)
 
   await server.ready()
   return { server, created, started, governance, exports }
 }
 
 const provision = (server: any, payload: any) => server.inject({ method: 'POST', url: '/tenants', payload })
+
+describe('tenants · what an edit refuses', () => {
+  it('answers 400 to a body that changes nothing, and to a field it does not write', async () => {
+    const server: any = fastify()
+    server.addSchema(tenantUpdateBodySchema)
+    const { body } = (tenantRoutes.routes as any[]).find((route) => route.method === 'PUT' && route.path === '/:id').config
+    server.put('/tenants/:id', { schema: { body } }, async () => ({ written: true }))
+    const statuses: number[] = []
+    for (const payload of [{}, { status: 'active' }, { name: 'Acme' }, { config: {} }]) {
+      statuses.push((await server.inject({ method: 'PUT', url: '/tenants/id-acme', payload })).statusCode)
+    }
+    expect(statuses).toEqual([400, 400, 200, 200])
+    await server.close()
+  })
+})
+
+describe('tenants · where a route that writes reads its fields', () => {
+  it('reads the body and never the query string, on every one of them', async () => {
+    const merged: string[] = []
+    const bodies: string[] = []
+    const writing = (tenantRoutes.routes as any[]).filter((route) => route.method !== 'GET' && route.handler.startsWith('tenants.'))
+    const { server } = await build({
+      prepare: (server: any) => {
+        for (const manager of ['impersonationManager', 'destructionManager']) server.decorate(manager, { isImplemented: () => true })
+        // What a data layer that restores and destroys offers, so that no handler stops before it reads.
+        Object.assign(server.provider, {
+          containerExists: async () => true,
+          inspectContainer: async () => ({}),
+          restoreContainer: async () => ({}),
+          whenIdle: async (_locator: string, _ms: number, work: () => Promise<unknown>) => await work()
+        })
+        Object.assign(server.tenantManager, { suspendTenant: async () => ACME, updateTenant: async () => ACME })
+        server.decorate('tokenManager', { isImplemented: () => true, resetExternalId: async () => 'other' })
+        for (const { method, path: url, handler } of writing) {
+          const name = handler.slice('tenants.'.length)
+          const preHandler = async (req: any) => {
+            req.data = () => (merged.push(name), getData(req))
+            req.bodyData = () => (bodies.push(name), getBodyData(req))
+          }
+          server.route({ method, url: `/every${url}`, config: { tenantContext: false }, preHandler, handler: (tenantsController as any)[name] })
+        }
+      }
+    })
+    const key = process.env.PACKAGE_SIGNING_KEY
+    process.env.PACKAGE_SIGNING_KEY = 'provisioning-signing-key-0123456789'
+    try {
+      for (const { method, path: url } of writing) {
+        await server.inject({ method, url: `/every${url.replace(':id', ACME.id)}?slug=acme&name=Acme&profile=operator&token=t&otp=1` })
+      }
+    } finally {
+      if (key === undefined) delete process.env.PACKAGE_SIGNING_KEY
+      else process.env.PACKAGE_SIGNING_KEY = key
+    }
+    expect(merged).toEqual([])
+    // The others take the id of the address and no field at all.
+    const fieldless = ['remove', 'destructionRequest', 'restore']
+    expect(bodies).toEqual(writing.map((route) => route.handler.slice('tenants.'.length)).filter((name) => !fieldless.includes(name)))
+    await server.close()
+  })
+})
 
 describe('tenants · what provisioning refuses (T-9.5)', () => {
   after(() => {

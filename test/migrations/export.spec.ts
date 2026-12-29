@@ -11,7 +11,17 @@ import os from 'os'
 import path from 'path'
 import { Readable, Writable } from 'stream'
 import { expect } from 'expect'
-import { dumpInto, loadFrom, PACKAGE_SCHEMA, rebase, requireTools } from '../../lib/database/containers/export.js'
+import { openPglite } from '../../lib/database/adapters/postgres/index.js'
+import {
+  copyContainer,
+  dumpInto,
+  dumpReader,
+  loadFrom,
+  PACKAGE_SCHEMA,
+  renameSchema,
+  replaceSchema,
+  requireTools
+} from '../../lib/database/containers/export.js'
 import { countsDiffer, RESTORED_PASSWORD } from '../../lib/database/containers/scrub.js'
 
 ;(global as any).log = {}
@@ -19,14 +29,37 @@ import { countsDiffer, RESTORED_PASSWORD } from '../../lib/database/containers/s
 const URL = process.env.DATABASE_URL
 const suite = URL ? describe : describe.skip
 
-/** What `rebase` makes of `text`, fed in chunks of `size` bytes so a line or a character may be cut. */
-async function through(text: string, from: string | null, to: string | null, size = 7): Promise<string> {
+/** What the reader makes of `text`, fed in chunks of `size` bytes so a line or a character may be cut. */
+async function through(text: string, closing = '', size = 7): Promise<string> {
   const bytes = Buffer.from(text)
   const chunks: Buffer[] = []
   for (let i = 0; i < bytes.length; i += size) chunks.push(bytes.subarray(i, i + size))
   let out = ''
-  for await (const chunk of Readable.from(chunks).pipe(rebase(from, to))) out += String(chunk)
+  // `compose` and not `pipe`: an error of the reader has to reach this loop.
+  for await (const chunk of (Readable.from(chunks) as any).compose(dumpReader(closing))) out += String(chunk)
   return out
+}
+
+/** A sink that keeps nothing: what a test of a failure writes into. */
+const nowhere = () => new Writable({ write: (_chunk, _encoding, done) => done() })
+
+/**
+ * Runs `fn` with `scripts` in place of the programs of the same name: each is a shell script, and
+ * `$HERE` in it is a directory `fn` reads after.
+ */
+async function withTools(scripts: Record<string, string>, fn: (here: string) => Promise<void>): Promise<void> {
+  const here = fs.mkdtempSync(path.join(os.tmpdir(), 'vm-export-tools-'))
+  const saved = process.env.PATH
+  for (const [name, script] of Object.entries(scripts)) {
+    fs.writeFileSync(path.join(here, name), `#!/bin/sh\nHERE='${here}'\n${script}\n`, { mode: 0o755 })
+  }
+  process.env.PATH = `${here}:${saved}`
+  try {
+    await fn(here)
+  } finally {
+    process.env.PATH = saved
+    fs.rmSync(here, { recursive: true, force: true })
+  }
 }
 
 /** The machine `code` of a rejection: what travels in the response body and what a client branches on. */
@@ -40,43 +73,87 @@ const codeOfRejection = async (p: Promise<unknown>): Promise<string> => {
 }
 
 describe('export · the reader every dump goes through (T-17.1)', () => {
-  it('renames the schema, bare and quoted, and leaves the rows untouched', async () => {
-    const dump = [
-      'CREATE SCHEMA tenant_acme;',
-      'CREATE TABLE tenant_acme.widget (id text, tenant_acme_ref text);',
-      'CREATE TABLE "tenant_acme"."gadget" (id text);',
-      'COPY tenant_acme.widget (id, tenant_acme_ref) FROM stdin;',
-      'w1\ttenant_acme is a value, and so is \\copy',
-      '\\.',
-      'ALTER TABLE ONLY tenant_acme.widget ADD CONSTRAINT widget_pkey PRIMARY KEY (id);',
+  /** A dump as `pg_dump` writes it, of a schema whose name is also a table, a column, a default and a value. */
+  const dumpOf = (schema: string) =>
+    [
+      "SELECT pg_catalog.set_config('search_path', '', false);",
+      `CREATE SCHEMA ${schema};`,
+      `CREATE FUNCTION ${schema}.label() RETURNS text LANGUAGE sql IMMUTABLE AS $$ select '${schema}'::text $$;`,
+      `CREATE TABLE ${schema}.${schema} (id text NOT NULL, ${schema} text DEFAULT '${schema}'::text, CONSTRAINT kind CHECK ((${schema} <> 'not ${schema}'::text)));`,
+      `CREATE VIEW ${schema}.seen AS SELECT ${schema}.${schema} AS label FROM ${schema}.${schema};`,
+      `INSERT INTO ${schema}.${schema} (id, ${schema}) VALUES ('1', 'the ${schema} of a customer');`,
+      `ALTER TABLE ONLY ${schema}.${schema} ADD CONSTRAINT ${schema}_pkey PRIMARY KEY (id);`,
       ''
     ].join('\n')
-    const out = await through(dump, 'tenant_acme', PACKAGE_SCHEMA)
-    expect(out.split('\n')).toEqual([
-      `CREATE SCHEMA IF NOT EXISTS "${PACKAGE_SCHEMA}";`,
-      // A column that only starts with the name is another identifier.
-      `CREATE TABLE "${PACKAGE_SCHEMA}".widget (id text, tenant_acme_ref text);`,
-      `CREATE TABLE "${PACKAGE_SCHEMA}"."gadget" (id text);`,
-      `COPY "${PACKAGE_SCHEMA}".widget (id, tenant_acme_ref) FROM stdin;`,
-      'w1\ttenant_acme is a value, and so is \\copy',
-      '\\.',
-      `ALTER TABLE ONLY "${PACKAGE_SCHEMA}".widget ADD CONSTRAINT widget_pkey PRIMARY KEY (id);`,
-      ''
-    ])
+
+  it('passes every line as it is, and adds what closes the load after the last one', async () => {
+    const dump = `${dumpOf('acme')}COPY acme.widget (id) FROM stdin;\nacme and \\copy are values\n\\.\n`
+    expect(await through(dump)).toBe(dump)
+    const closing = renameSchema('acme', PACKAGE_SCHEMA)
+    expect(await through(dump, closing)).toBe(`${dump}\n${closing}`)
+    // A last line without its end is still a line of its own.
+    expect(await through('select 1;', closing)).toBe(`select 1;\n${closing}`)
+  })
+
+  it('changes the name of the schema and of nothing else, out into a package and back into a tenant', async function () {
+    this.timeout(30000)
+    const db = await openPglite()
+    const server = db.$client
+    const rows = async (text: string) => (await server.query<any>(text)).rows
+    const contents = async (schema: string) => {
+      expect(await rows(`select * from "${schema}"."label"`)).toEqual([{ id: '1', label: 'the label of a customer' }])
+      expect(await rows(`select label from "${schema}".seen`)).toEqual([{ label: 'the label of a customer' }])
+      expect(await rows(`select "${schema}".label() as said`)).toEqual([{ said: 'label' }])
+      await server.exec(`begin; insert into "${schema}"."label" (id) values ('2')`)
+      expect(await rows(`select label from "${schema}"."label" where id = '2'`)).toEqual([{ label: 'label' }])
+      await server.exec('rollback')
+    }
+    const schemas = async () => (await rows(`select nspname as s from pg_namespace where nspname in ('label', '${PACKAGE_SCHEMA}', 'tenant_b')`)).map((r) => r.s)
+    try {
+      await server.exec(`begin; ${await through(dumpOf('label'), renameSchema('label', PACKAGE_SCHEMA))} commit`)
+      expect(await schemas()).toEqual([PACKAGE_SCHEMA])
+      await contents(PACKAGE_SCHEMA)
+
+      // The way back: the tenant's name is claimed, empty, before the load.
+      await server.exec('create schema tenant_b')
+      await server.exec(replaceSchema(PACKAGE_SCHEMA, 'tenant_b'))
+      expect(await schemas()).toEqual(['tenant_b'])
+      await contents('tenant_b')
+
+      // A name that holds something is somebody's.
+      await server.exec(`create schema ${PACKAGE_SCHEMA}`)
+      await expect(server.exec(replaceSchema(PACKAGE_SCHEMA, 'tenant_b'))).rejects.toThrow(/depend on it/)
+      await contents('tenant_b')
+    } finally {
+      await server.close()
+    }
   })
 
   it('refuses a meta-command outside the data with RESTORE_INTEGRITY_FAILED, and keeps the two pg_dump writes', async () => {
-    const kept = await through('\\restrict abc123\nselect 1;\n\\unrestrict abc123\n', null, null)
+    const kept = await through('\\restrict abc123\nselect 1;\n\\unrestrict abc123\n')
     expect(kept).toBe('\\restrict abc123\nselect 1;\n\\unrestrict abc123\n')
 
     for (const line of ['\\! touch /tmp/owned', '\\copy x from program \'id\'', '\\restrict abc; \\! id', '\\i /etc/passwd']) {
-      expect(await codeOfRejection(through(`select 1;\n${line}\nselect 2;\n`, null, null))).toBe('RESTORE_INTEGRITY_FAILED')
+      expect(await codeOfRejection(through(`select 1;\n${line}\nselect 2;\n`))).toBe('RESTORE_INTEGRITY_FAILED')
     }
+  })
+
+  it('says on which line the meta-command is, counting the rows it goes past, and where such a line comes from', async () => {
+    const dump = 'COPY t (v) FROM stdin;\n\\N\n\\\\!\n\\.\ncreate function f() as $$\n\\echo x\n$$;\n'
+    for (const size of [1, 7, 500]) {
+      await expect(through(dump, '', size)).rejects.toThrow(/line 6 of the dump is a psql meta-command.*The text of a function may hold it/)
+    }
+  })
+
+  it('refuses a dump that ends in the middle of a table, whose rows the closing statement would join', async () => {
+    const cut = 'COPY acme.widget (id) FROM stdin;\nw1\nw2\n'
+    expect(await codeOfRejection(through(cut, renameSchema('acme', PACKAGE_SCHEMA)))).toBe('RESTORE_INTEGRITY_FAILED')
+    expect(await codeOfRejection(through(cut))).toBe('RESTORE_INTEGRITY_FAILED')
   })
 
   it('reads a character cut between two chunks as one character', async () => {
     const text = "COPY t (v) FROM stdin;\nè più così\n\\.\nselect 'perché';\n"
-    for (const size of [1, 2, 3, 5]) expect(await through(text, null, null, size)).toBe(text)
+    for (const size of [1, 2, 3, 5]) expect(await through(text, '', size)).toBe(text)
   })
 
   it('tells two sets of counts apart by the first table that differs', () => {
@@ -107,33 +184,62 @@ describe('export · the refusals, without a server (T-17.1)', () => {
       ['pg_dump: error: aborting because of server version mismatch', 'pg_dump: detail: server version: 18.0; pg_dump version: 16.4'],
       ['pg_dump: server version: 18.0; pg_dump version: 16.4', 'pg_dump: aborting because of server version mismatch']
     ]
-    const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'vm-export-pgdump-'))
-    const saved = process.env.PATH
-    try {
-      for (const lines of layouts) {
-        const tool = path.join(bin, 'pg_dump')
-        fs.writeFileSync(tool, `#!/bin/sh\n${lines.map((line) => `echo '${line}' >&2`).join('\n')}\nexit 1\n`, { mode: 0o755 })
-        process.env.PATH = bin
-        const sink = new Writable({ write: (_chunk, _encoding, done) => done() })
-        const error: any = await dumpInto('postgres://nobody@127.0.0.1:1/none', null, rebase(null, null), sink).then(
+    for (const lines of layouts) {
+      await withTools({ pg_dump: `${lines.map((line) => `echo '${line}' >&2`).join('\n')}\nexit 1` }, async () => {
+        const error: any = await dumpInto('postgres://nobody@127.0.0.1:1/none', null, nowhere()).then(
           () => null,
           (e) => e
         )
-        process.env.PATH = saved
         expect(error?.code).toBe('EXPORT_TOOL_MISSING')
         expect(error?.message).toContain('server version: 18.0; pg_dump version: 16.4')
-      }
-    } finally {
-      process.env.PATH = saved
-      fs.rmSync(bin, { recursive: true, force: true })
+      })
     }
   })
 
   it('fails with EXPORT_FAILED when psql cannot reach the server', async function () {
     // Nothing listens on port 1: psql starts, fails, and exits non-zero.
-    const code = await codeOfRejection(loadFrom('postgres://nobody@127.0.0.1:1/none', Readable.from(['select 1;\n']), rebase(null, null)))
+    const code = await codeOfRejection(loadFrom('postgres://nobody@127.0.0.1:1/none', Readable.from(['select 1;\n'])))
     if (code === 'EXPORT_TOOL_MISSING') return this.skip()
     expect(code).toBe('EXPORT_FAILED')
+  })
+
+  it('answers with the words of a pg_dump that died in the middle of a table', async () => {
+    const dying = "printf 'COPY acme.widget (id) FROM stdin;\\nw1\\n'\necho 'pg_dump: error: the server closed the connection' >&2\nexit 1"
+    await withTools({ pg_dump: dying, psql: 'cat > "$HERE/loaded"' }, async () => {
+      const target = 'postgres://nobody@127.0.0.1:1/none'
+      await expect(dumpInto(target, null, nowhere())).rejects.toMatchObject({ code: 'EXPORT_FAILED', message: expect.stringContaining('the server closed the connection') })
+      await expect(copyContainer(target, 'acme', target)).rejects.toMatchObject({ code: 'EXPORT_FAILED' })
+    })
+  })
+
+  it('tells the two programs where to connect in their environment: no password in the arguments, no secret of the server', async () => {
+    const planted: Record<string, string> = { JWT_SECRET: 'planted-jwt', MFA_DB_SECRET: 'planted-mfa' }
+    const saved = Object.fromEntries(Object.keys(planted).map((name) => [name, process.env[name]]))
+    Object.assign(process.env, planted)
+    const record = (tool: string) => `printf '%s\\n' "$@" > "$HERE/${tool}.args"\nenv > "$HERE/${tool}.env"`
+    try {
+      await withTools(
+        { pg_dump: `${record('pg_dump')}\necho 'CREATE SCHEMA acme;'`, psql: `${record('psql')}\ncat > "$HERE/loaded"` },
+        async (here) => {
+          const read = (name: string) => fs.readFileSync(path.join(here, name), 'utf8')
+          await copyContainer('postgres://app:s3cr%2Fet@db.one:6001/live', 'acme', 'postgres://app:s3cr%2Fet@db.two:6002/copy', renameSchema('acme', PACKAGE_SCHEMA))
+
+          expect(read('pg_dump.args').trim().split('\n')).toEqual(['--no-password', '--schema', '"acme"', '--no-owner', '--no-privileges'])
+          expect(read('psql.args').trim().split('\n')).toEqual(['--no-password', '-X', '-q', '-v', 'ON_ERROR_STOP=1', '--single-transaction'])
+          for (const [tool, host, port, database] of [['pg_dump', 'db.one', '6001', 'live'], ['psql', 'db.two', '6002', 'copy']]) {
+            const env = read(`${tool}.env`).split('\n')
+            expect(env).toEqual(expect.arrayContaining([`PGHOST=${host}`, `PGPORT=${port}`, `PGDATABASE=${database}`, 'PGUSER=app', 'PGPASSWORD=s3cr/et']))
+            expect(env.join('\n')).not.toContain('planted')
+          }
+          expect(read('loaded')).toBe(`CREATE SCHEMA acme;\n\nALTER SCHEMA "acme" RENAME TO "${PACKAGE_SCHEMA}";\n`)
+        }
+      )
+    } finally {
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[name]
+        else process.env[name] = value
+      }
+    }
   })
 })
 
@@ -143,6 +249,11 @@ suite('export · a Postgres container, out and back (T-17.1, T-17.4)', function 
   const SOURCE = 'test_export_acme'
   const RESTORED = 'test_export_acme_back'
   const BAD = 'test_export_bad'
+  // A container called like a column of its own, a default and a value.
+  const NAMESAKE = 'tag'
+  const NAMESAKE_BACK = 'test_export_tag_back'
+  const ALL = [SOURCE, RESTORED, BAD, NAMESAKE, NAMESAKE_BACK]
+  const scratchLeft = async () => (await provider.db.execute("select datname from pg_database where datname like 'vm_scratch_%'")).rows
   const HASH = '$2b$10$abcdefghijklmnopqrstuuJ1yJ0q2XcZ0k7l9mN3oP5qR7sT9vW1y'
   let dir: string
   let provider: any
@@ -157,7 +268,7 @@ suite('export · a Postgres container, out and back (T-17.1, T-17.4)', function 
     }
     const { PostgresProvider } = await import('../../lib/database/adapters/postgres/index.js')
     provider = new PostgresProvider({ url: URL, schema: 'public', poolMax: 2 })
-    for (const locator of [SOURCE, RESTORED, BAD]) await provider.dropSchema(locator)
+    for (const locator of ALL) await provider.dropSchema(locator)
     await provider.createSchema(SOURCE)
 
     const handle: any = await provider.forLocator(SOURCE, SOURCE)
@@ -184,7 +295,7 @@ suite('export · a Postgres container, out and back (T-17.1, T-17.4)', function 
 
   after(async () => {
     if (!tools) return
-    for (const locator of [SOURCE, RESTORED, BAD]) await provider.dropSchema(locator)
+    for (const locator of ALL) await provider.dropSchema(locator)
     await provider.shutdown()
     fs.rmSync(dir, { recursive: true, force: true })
   })
@@ -192,7 +303,8 @@ suite('export · a Postgres container, out and back (T-17.1, T-17.4)', function 
   let dump: any
   it('writes a dump with the rows, without a credential, and without the name of the container', async () => {
     dump = await provider.exportContainer({ id: 'id-acme', slug: 'acme', locator: SOURCE }, { target: path.join(dir, 'tenant.sql'), schemaVersion: '0001_init' })
-    expect(dump).toMatchObject({ schemaVersion: '0001_init', schema: PACKAGE_SCHEMA, rowCounts: { user: 2, session: 0, token: 1, widget: 1 } })
+    const rowCounts = { user: 2, session: 0, token: 1, widget: 1 }
+    expect(dump).toMatchObject({ schemaVersion: '0001_init', schema: PACKAGE_SCHEMA, rowCounts, boundFunctions: [] })
 
     const text = fs.readFileSync(dump.path, 'utf8')
     expect(text).toContain('ACME PRIVATE ROW')
@@ -202,9 +314,50 @@ suite('export · a Postgres container, out and back (T-17.1, T-17.4)', function 
     }
     // The external identities and the access log point at a user's external_id: it travels.
     expect(text).toContain('ext-founder')
-    // No scratch container outlives the export.
-    const left = await provider.db.execute("select nspname from pg_namespace where nspname like 'vm_scratch_%'")
-    expect(left.rows).toEqual([])
+    // No scratch database outlives the export, and only its owner reads the file.
+    expect(await scratchLeft()).toEqual([])
+    expect(fs.statSync(dump.path).mode & 0o777).toBe(0o600)
+  })
+
+  it('names the functions whose text holds the name of the container, which the package cannot rename', async () => {
+    const handle: any = await provider.forLocator(SOURCE, SOURCE)
+    await handle.execute(`create function ${SOURCE}.widgets() returns bigint language sql as $$ select count(*) from ${SOURCE}.widget $$`)
+    try {
+      const made = await provider.exportContainer({ id: 'id-acme', slug: 'acme', locator: SOURCE }, { target: path.join(dir, 'bound.sql'), schemaVersion: null })
+      expect(made.boundFunctions).toEqual(['widgets'])
+      expect(fs.readFileSync(made.path, 'utf8')).toContain(`from ${SOURCE}.widget`)
+    } finally {
+      await handle.execute(`drop function ${SOURCE}.widgets()`)
+    }
+  })
+
+  it('takes a container called like its own columns and values out and back, with every name and value as it was', async () => {
+    await provider.createSchema(NAMESAKE)
+    const source: any = await provider.forLocator(NAMESAKE, NAMESAKE)
+    await source.execute("create table widget (id text primary key, tag text default 'tag', constraint kind check (tag <> 'not tag'))")
+    await source.execute('create view tags as select tag from widget')
+    await source.execute("insert into widget (id, tag) values ('w1', 'the tag of a customer')")
+    // What a restore reads to say what the caller renews.
+    await source.execute('create table "user" (id text, is_founder boolean, deleted_at timestamptz, created_at timestamptz)')
+    await source.execute('create table token (id text)')
+
+    const made = await provider.exportContainer({ id: 'id-tag', slug: 'tag', locator: NAMESAKE }, { target: path.join(dir, 'tag.sql'), schemaVersion: null })
+    const renew = await provider.restoreContainer(NAMESAKE_BACK, { dump: made.path, schema: made.schema, rowCounts: made.rowCounts })
+    expect(renew).toEqual({ tokenIds: [], founderId: null })
+    const back: any = await provider.forLocator(NAMESAKE_BACK, NAMESAKE_BACK)
+    expect((await back.execute('select tag from tags')).rows).toEqual([{ tag: 'the tag of a customer' }])
+
+    const text = fs.readFileSync(made.path, 'utf8')
+    expect(text).toContain(`${PACKAGE_SCHEMA}.widget`)
+    expect(text).toContain("tag text DEFAULT 'tag'::text")
+    expect(text).toContain('the tag of a customer')
+    expect(text).not.toContain('CREATE SCHEMA tag')
+  })
+
+  it('refuses the dump of the other strategy before anything is created', async () => {
+    const code = await codeOfRejection(provider.restoreContainer(BAD, { dump: dump.path, schema: null, rowCounts: dump.rowCounts }))
+    expect(code).toBe('RESTORE_INTEGRITY_FAILED')
+    expect((await provider.db.execute(`select 1 from pg_namespace where nspname = '${BAD}'`)).rows).toEqual([])
   })
 
   it('restores the dump into a new container, scrubbed again, and names what the caller renews', async () => {
@@ -248,13 +401,13 @@ suite('export · a Postgres container, out and back (T-17.1, T-17.4)', function 
     const live: any = await provider.forLocator(SOURCE, SOURCE)
     expect((await live.execute('select tag from widget')).rows).toEqual([{ tag: 'ACME PRIVATE ROW' }])
 
-    // A pack that throws fails the export, and no scratch container outlives it.
+    // A pack that throws fails the export, and no scratch database outlives it.
     const failed = provider.exportContainer(
       { id: 'id-acme', slug: 'acme', locator: SOURCE },
       { target: path.join(dir, 'failed.sql'), schemaVersion: '0001_init', pack: async () => Promise.reject(new Error('pack refused')) }
     )
     await expect(failed).rejects.toThrow('pack refused')
-    expect((await provider.db.execute("select nspname from pg_namespace where nspname like 'vm_scratch_%'")).rows).toEqual([])
+    expect(await scratchLeft()).toEqual([])
   })
 
   it('refuses a dump that does not hold the rows it claims, or carries a meta-command, and drops what it made', async () => {

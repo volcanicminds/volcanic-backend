@@ -9,6 +9,7 @@ import { firstBy } from '../prepared.js'
 import { envInt } from '../env.js'
 import { hasEmail, normalizeEmail } from '../email.js'
 import { keepingLastHolder } from './lastHolder.js'
+import { whereStepUnspent } from './mfaStep.js'
 
 //
 // The user manager, over Drizzle.
@@ -418,6 +419,17 @@ export function createUserManager(): UserManagement {
         .set({ mfaEnabled: false, mfaSecret: null, mfaLastUsedCounter: null, updatedAt: new Date() })
         .where(eq(column(user, 'id'), userId as never))
       return true
+    },
+
+    /** The replay guard: a TOTP step is accepted once, and never again. */
+    async recordMfaCounter(ctx: DataHandle, userId: string, counter: number) {
+      const { handle, user } = users(ctx, 'recordMfaCounter')
+      const rows = await handle.db
+        .update(user)
+        .set({ mfaLastUsedCounter: counter, updatedAt: new Date() })
+        .where(whereStepUnspent(user, userId, counter))
+        .returning({ id: column(user, 'id') })
+      return rows.length > 0
     },
 
     /** By id, never by email: taking an address here was an invitation to enumerate. */

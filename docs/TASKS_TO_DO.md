@@ -1,6 +1,7 @@
 # volcanic-backend, piano operativo
 
-Ultimo aggiornamento: 29 dicembre 2026, chiuse la 4.4 e la 4.6, fatta la 4.3 tranne un punto, riaperta la 4.1;
+Ultimo aggiornamento: 29 dicembre 2026, chiuse la 4.4 e la 4.6, fatta la 4.3 tranne un punto e la 4.5
+tranne la prova su Postgres, riaperta la 4.1;
 28 dicembre 2026, fase 4 dalla revisione del codice; 2 dicembre 2026, piano creato.
 
 ## Contesto
@@ -135,8 +136,7 @@ che possiede la tabella.
   - [x] CORE-12: la cache si legge dopo i middleware della rotta.
   - [x] CORE-13: la chiave di cache distingue gli operatori e l'impersonazione.
   - [~] CORE-32: livelli di log corretti, nessuna e-mail nei log, codici interni nascosti al client.
-    Restano gli indirizzi nelle righe di log del login, della registrazione, dei tenant e degli
-    operatori.
+    Restano gli indirizzi in due righe di log, un login rifiutato e una registrazione rifiutata.
   - [x] DATA-6 (con CORE-7): il registro non conserva hash, token e segreti, nemmeno quelli di una
     riga di un'altra tabella portata dentro un campo.
   - [x] DATA-20: un solo elenco di campi riservati, dichiarato accanto alla colonna, per query,
@@ -165,27 +165,40 @@ che possiede la tabella.
     prosegue se un tenant fallisce.
   - [x] CORE-28: `GET /health/ready`.
   - [x] CORE-33: numeri di configurazione letti da una sola funzione, che rifiuta i valori non
-    validi. Tre letture restano nella 4.5: durata delle sessioni, limiti delle rotte di accesso,
-    ritenzione degli accessi.
+    validi.
   - 29 dicembre 2026: `test:lib` 908 prove verdi, `test:db` 313 (24 saltate, chiedono
     `DATABASE_URL`), `test:migrations` 22 (19 saltate), `check-all` verde. Con `SIGTERM` una
     richiesta di tre secondi già partita riceve il suo 200 e il processo esce con 0. Trentaquattro
     difetti piantati nel codice sono tutti colti dalle prove. `volcanic-backend-sample` parte, accetta
     un login e si chiude con questo framework, su un database in memoria. Non eseguiti su Postgres: il
     blocco dei lavori pianificati, `/health/ready` e `test:e2e:mt:pg`.
-- [ ] **4.5 Tenant ed esportazioni.** Distruzione, esportazione e modifica di un tenant senza
+- [~] **4.5 Tenant ed esportazioni.** Distruzione, esportazione e modifica di un tenant senza
   perdite e senza scorciatoie. Verifica: `npm run test:lib` e `npm run test:db` verdi con i casi
   nuovi; esportazione e ripristino su Postgres 18 in Docker.
-  - [ ] CORE-6: un tenant in distruzione non accetta scritture durante l'esportazione.
-  - [ ] CORE-10: `PUT /tenants/:id` modifica solo nome e configurazione.
-  - [ ] CORE-11: la password del fondatore segue la regola di robustezza.
-  - [ ] CORE-14: tentativi limitati e registrati sul codice che autorizza la distruzione.
-  - [ ] CORE-20: esportazioni elencabili e scaricabili dopo una risposta persa.
-  - [ ] CORE-21: `.env` e `data/` fuori dal contesto di build, immagine senza utente root.
-  - [ ] CORE-23: slug fino a 56 caratteri.
-  - [ ] CORE-27: `Dockerfile.prod` installa solo ciò che il pacchetto usa.
-  - [ ] DATA-14: password del database fuori dalla riga di comando.
-  - [ ] DATA-19: l'esportazione non tocca colonne e valori che contengono il nome dello schema.
+  - [x] CORE-6: un tenant in distruzione non accetta scritture durante l'esportazione.
+  - [x] CORE-10: `PUT /tenants/:id` modifica solo nome e configurazione.
+  - [x] CORE-11: la password del fondatore segue la regola di robustezza.
+  - [x] CORE-14: tentativi limitati e registrati sul codice che autorizza la distruzione.
+  - [x] CORE-20: esportazioni elencabili e scaricabili dopo una risposta persa.
+  - [x] CORE-21: `.env` e `data/` fuori dal contesto di build, immagine senza utente root.
+  - [x] CORE-23: slug fino a 56 caratteri.
+  - [x] CORE-25: una richiesta restituisce il contenitore del tenant quando finisce, anche se il
+    client se ne è andato.
+  - [x] CORE-27: `Dockerfile.prod` installa solo ciò che il pacchetto usa.
+  - [x] DATA-14: password del database fuori dalla riga di comando.
+  - [x] DATA-19: l'esportazione non tocca colonne e valori che contengono il nome dello schema.
+  - [ ] Esportazione, ripristino, svuotamento delle credenziali e distruzione provati su Postgres 18 in
+    Docker, con i test che chiedono `DATABASE_URL`.
+  - 29 dicembre 2026: `test:lib` 975 prove verdi, `test:db` 346 (24 saltate, chiedono
+    `DATABASE_URL`), `test:migrations` 27 (22 saltate), `check-all` verde. Una distruzione interrotta in
+    ogni punto si completa con la successiva, 460 pacchetti danneggiati non lasciano mai un tenant a
+    metà, e i 46 difetti piantati nel codice sono tutti colti dalle prove. Le due immagini non sono
+    state costruite.
+  - Un `userManager` o `systemUserManager` proprio implementa `recordMfaCounter` con esito booleano, un
+    `tenantManager` proprio `changeTenantStatus`, un provider dei dati proprio `withLock`, `whenIdle` e
+    `containerExists`. `TenantLifecycle.destroy` gira dopo la cancellazione del contenitore e può
+    ripetersi. Per esportare serve un ruolo del database con `CREATEDB`; senza il client di PostgreSQL
+    nell'immagine un tenant non si esporta e non si distrugge.
 - [x] **4.6 Query e paginazione.** Una query malformata è un errore di chi chiama, e una lista si
   sfoglia senza saltare righe. Verifica: `npm run test:lib` e `npm run test:db` verdi con i casi
   nuovi.
@@ -206,7 +219,7 @@ che possiede la tabella.
   test:migrations` verdi con i casi nuovi; pool e lock su Postgres 18 in Docker.
   - [ ] DATA-1 (con DATA-2): migrazioni di progetto mancanti segnalate all'avvio, file del framework
     applicati per primi.
-  - [ ] DATA-5 (con CORE-25): un pool in uso non si chiude e il numero massimo di pool è rispettato.
+  - [ ] DATA-5: un pool in uso non si chiude e il numero massimo di pool è rispettato.
   - [ ] DATA-9: file di migrazione letti una volta per processo.
   - [ ] DATA-10: tempi massimi su connessioni, istruzioni e lock.
   - [ ] DATA-13: password del database con caratteri riservati.

@@ -79,7 +79,7 @@ export async function emergencyMfaReset(server: FastifyInstance, options: Emerge
     return 'no-data-layer'
   }
 
-  if (log.w) log.warn(`Startup: executing FORCE MFA RESET for ${platform ? 'platform identity' : 'admin'} ${email}`)
+  if (log.w) log.warn(`Startup: executing FORCE MFA RESET for the ${platform ? 'platform identity' : 'admin'} of MFA_ADMIN_FORCED_RESET_EMAIL`)
   try {
     const ctx = await provider.control()
     const audit = managers['accessLogManager'] as AccessLogManagement | undefined
@@ -96,13 +96,13 @@ export async function emergencyMfaReset(server: FastifyInstance, options: Emerge
       ? await users.retrieveSystemUserByEmail(ctx as ControlHandle, email)
       : await users.retrieveUserByEmail(ctx as DataHandle, email)
     if (!target?.id) {
-      if (log.e) log.error(`Startup: MFA RESET FAILED, no ${platform ? 'platform identity' : 'user'} with address ${email}`)
+      if (log.e) log.error(`Startup: MFA RESET FAILED, no ${platform ? 'platform identity' : 'user'} has the address of MFA_ADMIN_FORCED_RESET_EMAIL`)
       await record({ outcome: 'failure', code: 'NOT_FOUND', subjectId: null })
       return 'not-found'
     }
     if (platform) await users.disableMfa(ctx as ControlHandle, target.id)
     else await users.forceDisableMfa(ctx as DataHandle, target.id)
-    if (log.w) log.warn(`Startup: MFA RESET SUCCESSFUL for ${email}`)
+    if (log.w) log.warn(`Startup: MFA RESET SUCCESSFUL for ${platform ? 'system user' : 'user'} ${target.id}`)
     await record({ outcome: 'success', subjectId: target.externalId ?? null })
     return 'reset'
   } catch (error) {

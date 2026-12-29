@@ -12,7 +12,7 @@ import { TranslatedError } from './lib/util/errors.js'
 import { errorHandler } from './lib/util/errorHandler.js'
 import { tenantLifecyclesOf } from './lib/util/tenantLifecycle.js'
 import { noticeSourcesOf } from './lib/util/notices.js'
-import { warnExportCleanupOff } from './lib/util/tenantExport.js'
+import { warnExportCleanupOff, warnExportFolderOpen } from './lib/util/tenantExport.js'
 import * as loaderPlugins from './lib/loader/plugins.js'
 import * as loaderRoles from './lib/loader/roles.js'
 import * as loaderRouter from './lib/loader/router.js'
@@ -494,6 +494,7 @@ const start = async (decorators: StartOptions = {}) => {
 
   const schedules = await loaderSchedules.load()
   warnExportCleanupOff()
+  warnExportFolderOpen()
 
   // `authenticators` is not a manager and is not decorated: it feeds the registry, which is.
   // `tenantLifecycles` and `noticeSources` are not managers either: each is checked here and

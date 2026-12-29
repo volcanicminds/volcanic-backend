@@ -92,6 +92,24 @@ describe('session clocks · two deadlines and a tolerance (T-11.12, F23, F24)', 
     expect(sessionLifetimes().idleSeconds).toBe(120)
   })
 
+  it('says so when the environment holds something that is not a number, and keeps the configured value', () => {
+    ;(global as any).config = { options: { sessions: { idleTtl: 600, graceSeconds: 0 } } }
+    const savedLog = (global as any).log
+    const lines: string[] = []
+    ;(global as any).log = { w: true, warn: (line: string) => lines.push(line) }
+    try {
+      process.env.SESSION_IDLE_TTL = '30d'
+      process.env.SESSION_GRACE_SECONDS = 'none'
+      expect(sessionLifetimes()).toMatchObject({ idleSeconds: 600, graceSeconds: 0 })
+      expect(lines).toEqual([
+        "SESSION_IDLE_TTL='30d' is not a positive integer: using 600",
+        "SESSION_GRACE_SECONDS='none' is not zero or a positive integer: using 0"
+      ])
+    } finally {
+      ;(global as any).log = savedLog
+    }
+  })
+
   it('accepts a grace of zero, which is a choice, and refuses a negative one, which is a typo', () => {
     process.env.SESSION_GRACE_SECONDS = '0'
     expect(sessionLifetimes().graceSeconds).toBe(0)

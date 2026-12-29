@@ -5,6 +5,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { TransferManagement } from '../../types/global.js'
 import { httpError } from '../util/httpError.js'
 import { isAnonymous } from '../hooks/onRequest.js'
+import { whileHandling } from './tenant.js'
 
 /**
  * Whose an upload is: the subject of the request, inside its tenant. Tokens, users and system
@@ -135,23 +136,27 @@ export async function mountTransfer(server: FastifyInstance): Promise<void> {
 
       // `tenantContext` is the flag the router stores for the scope (lib/util/tenancy.ts, `dataContext`).
       const config = { requiredRoles: [roles.public], tenantContext: true }
-      instance.all('*', { config }, async (req, reply) => {
-        if (isAnonymous(req)) {
-          if ((await tm.isValid(req)) !== true) {
-            return reply.status(401).send(httpError(401, 'Authentication required', 'UNAUTHORIZED'))
+      // An upload cut by its client is still written by the store: the container stays held until
+      // the store is done with it.
+      instance.all('*', { config }, async (req, reply) =>
+        whileHandling(req, async () => {
+          if (isAnonymous(req)) {
+            if ((await tm.isValid(req)) !== true) {
+              return reply.status(401).send(httpError(401, 'Authentication required', 'UNAUTHORIZED'))
+            }
+          } else if (!everyone && !req.roles().some((code: string) => allowed.includes(code))) {
+            return reply.status(403).send(httpError(403, 'Authorization denied', 'FORBIDDEN'))
           }
-        } else if (!everyone && !req.roles().some((code: string) => allowed.includes(code))) {
-          return reply.status(403).send(httpError(403, 'Authorization denied', 'FORBIDDEN'))
-        }
-        // tus writes the response directly, past the reply: what the plugins put there (CORS,
-        // helmet, the request id) goes over by hand.
-        for (const [name, value] of Object.entries(reply.getHeaders())) {
-          if (value !== undefined) reply.raw.setHeader(name, value)
-        }
-        untilReceived(req.raw, reply.raw)
-        await tm.handle(req.raw, reply.raw, transferOwner(req), { cors: 'host' })
-        reply.hijack()
-      })
+          // tus writes the response directly, past the reply: what the plugins put there (CORS,
+          // helmet, the request id) goes over by hand.
+          for (const [name, value] of Object.entries(reply.getHeaders())) {
+            if (value !== undefined) reply.raw.setHeader(name, value)
+          }
+          untilReceived(req.raw, reply.raw)
+          await tm.handle(req.raw, reply.raw, transferOwner(req), { cors: 'host' })
+          reply.hijack()
+        })
+      )
     },
     { prefix: global.transferPath }
   )

@@ -11,7 +11,7 @@ import { expect } from 'expect'
 import fastify from 'fastify'
 import jwtValidator from '@fastify/jwt'
 import { impersonate, endImpersonation, impersonationTtl } from '../../lib/api/tenants/controller/tenants.js'
-import { getData, getParams } from '../../lib/util/common.js'
+import { getBodyData, getData, getParams } from '../../lib/util/common.js'
 import authHook from '../../lib/hooks/onRequest.js'
 import { fakeGovernanceLog } from './fixtures/governanceLog.js'
 
@@ -86,6 +86,7 @@ async function build(over: any = {}) {
 
   server.addHook('onRequest', async (req: any) => {
     req.data = () => getData(req)
+    req.bodyData = () => getBodyData(req)
     req.parameters = () => getParams(req)
     req.control = { kind: 'control' }
     req.dataScope = { requestId: String(req.id) }
@@ -105,6 +106,24 @@ const open = (server: any, payload: any, id = ACME.id) =>
 describe('impersonation · the record comes first (T-4.2)', () => {
   afterEach(() => {
     ;(global as any).config = undefined
+  })
+
+  it('names both people by id in the log, and leaves the reason to the record', async () => {
+    const savedLog = (global as any).log
+    const lines: string[] = []
+    const keep = (line: string) => void lines.push(line)
+    ;(global as any).log = { i: true, w: true, e: true, info: keep, warn: keep, error: keep }
+    try {
+      const { server } = await build()
+      expect((await open(server, { userId: TARGET.email, reason: 'called by admin@acme.test' })).statusCode).toBe(200)
+      await server.close()
+    } finally {
+      ;(global as any).log = savedLog
+    }
+    const [line] = lines.filter((l) => l.includes('mpersonat'))
+    expect(line).toContain(ACTOR.id)
+    expect(line).toContain(TARGET.id)
+    expect(lines.join('\n')).not.toContain('@')
   })
 
   it('writes who, into which tenant, as whom and why, then mints the token', async () => {
@@ -157,6 +176,17 @@ describe('impersonation · the record comes first (T-4.2)', () => {
     expect(res.statusCode).toBe(400)
     expect(JSON.parse(res.body).code).toBe('USER_REQUIRED')
 
+    expect(impersonationManager.written.length).toBe(0)
+    await server.close()
+  })
+
+  it('reads the body alone: a subject and a reason in the query string open nothing', async () => {
+    const { server, impersonationManager } = await build()
+    const asked = `/tenants/${ACME.id}/impersonate?userId=u1&reason=ticket%204412`
+
+    expect((await server.inject({ method: 'POST', url: asked, payload: {} })).json().code).toBe('REASON_REQUIRED')
+    const other = await server.inject({ method: 'POST', url: asked, payload: { reason: 'ticket 4412' } })
+    expect(other.json().code).toBe('USER_REQUIRED')
     expect(impersonationManager.written.length).toBe(0)
     await server.close()
   })

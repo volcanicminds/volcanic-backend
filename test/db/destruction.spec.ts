@@ -90,6 +90,17 @@ function behaviours(name: string, open: () => Promise<Migrated>) {
       })
     })
 
+    it('spends the attempts of a TOTP request too, never more than the ceiling, and none with another token', async () => {
+      const { token, row } = await request()
+      const spend = (as = token) => destructions.spendAttempt(db.control, row.id, { token: as, maxAttempts: MAX })
+      expect(await spend('another-token')).toEqual({ ok: false, remaining: 0 })
+      expect(await spend()).toEqual({ ok: true, remaining: MAX - 1 })
+
+      const answers = await Promise.all(Array.from({ length: MAX + 3 }, () => spend()))
+      expect(answers.filter((a) => a.ok).length).toBe(MAX - 1)
+      expect(await spend()).toEqual({ ok: false, remaining: 0 })
+    })
+
     it('refuses the code of a request spent or expired', async () => {
       const spent = await request({ code: '333333' })
       expect(await destructions.consumeRequest(db.control, spent.row.id, '/tmp/export.sql')).toBeTruthy()

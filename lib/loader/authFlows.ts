@@ -21,6 +21,10 @@ function deepFreeze<T>(value: T): T {
   return value
 }
 
+/** Whether a browser can be sent to `value`: the first person back from a provider is too late to find out. */
+const isWebAddress = (value: unknown): boolean =>
+  typeof value === 'string' && URL.canParse(value) && ['http:', 'https:'].includes(new URL(value).protocol)
+
 /**
  * The effective flows. A plane block the project declares replaces the framework's whole; the
  * limits are scalars and are taken key by key, the environment winning over both files. Pure
@@ -30,6 +34,9 @@ export function resolveAuthFlows(framework: AuthFlowsConfig, project: AuthFlowsC
   const planeOf = (plane: AuthPlane) => {
     const block = project?.[plane] ?? framework[plane]
     if (!block) throw new Error(`Auth flows: the framework defaults declare no '${plane}' plane`)
+    if (block.returnUrl !== undefined && !isWebAddress(block.returnUrl)) {
+      throw new Error(`Auth flows: the '${plane}' plane has the returnUrl '${block.returnUrl}', which is not an absolute http or https address`)
+    }
     // A copy, so freezing the result never freezes a module's export behind its author's back.
     return structuredClone(block)
   }

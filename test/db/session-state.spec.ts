@@ -244,13 +244,32 @@ describe('database · session state (T-3.1)', () => {
       const pool = new RecordingPool()
       const provider = providerOn(pool)
       const scope: any = scopeOf('r1')
+      const other: any = scopeOf('r2')
 
       await provider.forLocator('tenant_acme', 'acme-id', scope)
+      await provider.forLocator('tenant_acme', 'acme-id', other)
       await provider.releaseRequestScope(scope)
-      expect(scope.released).toBe(true)
-      // The abort listener and the response hook both call it: the second is a no-op.
+      // The second call is a no-op: it frees nothing of what another request holds.
       await provider.releaseRequestScope(scope, new Error('client aborted'))
-      expect(scope.released).toBe(true)
+      const inUse = () => (provider as any).leases.inUse('tenant_acme')
+      expect(inUse()).toBe(true)
+      await provider.releaseRequestScope(other)
+      expect(inUse()).toBe(false)
+    })
+
+    it('gives a scope back whatever its caller has written on it', async () => {
+      const provider = providerOn(new RecordingPool())
+      const scope: any = scopeOf('r1')
+      await provider.forLocator('tenant_acme', 'acme-id', scope)
+
+      // The mark is the caller's, set before the call: an adapter that read it would keep the lease.
+      scope.released = true
+      await provider.releaseRequestScope(scope)
+      expect((provider as any).leases.inUse('tenant_acme')).toBe(false)
+
+      const unmarked: any = scopeOf('r2')
+      await provider.releaseRequestScope(unmarked)
+      expect(unmarked).toEqual(scopeOf('r2'))
     })
 
     it('refuses a container name it has not validated, before it becomes a cache key', async () => {
@@ -265,14 +284,15 @@ describe('database · session state (T-3.1)', () => {
   describe('leases', () => {
     it('counts holders per request, not per call', () => {
       const leases = new RequestLeases()
-      leases.take({ requestId: 'r1' }, 'acme')
-      leases.take({ requestId: 'r1' }, 'acme')
-      leases.take({ requestId: 'r2' }, 'acme')
+      const [first, second] = [{ requestId: 'r1' }, { requestId: 'r2' }]
+      leases.take(first, 'acme')
+      leases.take(first, 'acme')
+      leases.take(second, 'acme')
       expect(leases.inUse('acme')).toBe(true)
 
-      leases.release({ requestId: 'r1' })
+      leases.release(first)
       expect(leases.inUse('acme')).toBe(true)
-      leases.release({ requestId: 'r2' })
+      leases.release(second)
       expect(leases.inUse('acme')).toBe(false)
       expect(leases.size).toBe(0)
     })

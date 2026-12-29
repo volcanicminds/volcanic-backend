@@ -1,4 +1,4 @@
-import { asc, eq, gt, isNull, and, ne, sql } from 'drizzle-orm'
+import { asc, eq, gt, isNull, and, ne, notInArray, sql } from 'drizzle-orm'
 import type { TenantManagement, ControlHandle, Tenant, VQuery, TenantHandle } from '../../../types/global.js'
 import { executeFind } from '../query/index.js'
 import { control, table, column } from './runtime.js'
@@ -39,6 +39,11 @@ export function createTenantManager(provider: TenantProvider): TenantManagement 
   // a tenant restored to `active` would resolve into a container that no longer exists.
   const alive = (tenant: ReturnType<typeof table>, id: string) =>
     and(eq(column(tenant, 'id'), id as never), ne(column(tenant, 'status'), 'destroyed' as never))
+
+  // A row in transit belongs to the operation that put it there, which gives the status it found
+  // back: an edit in between would be lost, or would open the tenant under a dump being taken.
+  const still = (tenant: ReturnType<typeof table>, id: string) =>
+    and(eq(column(tenant, 'id'), id as never), notInArray(column(tenant, 'status'), ['destroyed', 'destroying', 'moving'] as never[]))
 
   const notImplemented = (what: string, task: string) => {
     throw new Error(`${NAME}.${what} arrives with ${task}: it is not implemented in this build`)
@@ -127,17 +132,25 @@ export function createTenantManager(provider: TenantProvider): TenantManagement 
       return rows[0] as Tenant
     },
 
-    async updateTenant(ctx: ControlHandle, id: string, data: Record<string, unknown>) {
+    // The two columns an edit reaches, by name: where the data is, the version of its schema, the
+    // status and the dates each belong to the operation that changes them.
+    async updateTenant(ctx: ControlHandle, id: string, data: { name?: string; config?: Record<string, unknown> }) {
       const { handle, tenant } = registry(ctx, 'updateTenant')
-      const values: Record<string, unknown> = { ...data, updatedAt: new Date() }
-      // What says where the data is cannot be edited in place: moving a container is a
-      // migration with an export, not a field update.
-      delete values.id
-      delete values.locator
-      delete values.engine
-      delete values.strategy
+      const values: Record<string, unknown> = { updatedAt: new Date() }
+      if (data.name !== undefined) values.name = data.name
+      if (data.config !== undefined) values.config = data.config
 
-      const rows = await handle.db.update(tenant).set(values).where(alive(tenant, id)).returning()
+      const rows = await handle.db.update(tenant).set(values).where(still(tenant, id)).returning()
+      return (rows[0] as Tenant) ?? null
+    },
+
+    async changeTenantStatus(ctx: ControlHandle, id: string, change: { from: Tenant['status']; to: Tenant['status'] }) {
+      const { handle, tenant } = registry(ctx, 'changeTenantStatus')
+      const rows = await handle.db
+        .update(tenant)
+        .set({ status: change.to, updatedAt: new Date() })
+        .where(and(alive(tenant, id), eq(column(tenant, 'status'), change.from as never)))
+        .returning()
       return (rows[0] as Tenant) ?? null
     },
 
@@ -146,7 +159,7 @@ export function createTenantManager(provider: TenantProvider): TenantManagement 
       const rows = await handle.db
         .update(tenant)
         .set({ status: 'suspended', updatedAt: new Date() })
-        .where(alive(tenant, id))
+        .where(still(tenant, id))
         .returning()
       return rows.length > 0
     },
@@ -166,18 +179,22 @@ export function createTenantManager(provider: TenantProvider): TenantManagement 
       const rows = await handle.db
         .update(tenant)
         .set({ deletedAt: new Date(), status: 'archived', updatedAt: new Date() })
-        .where(alive(tenant, id))
+        .where(still(tenant, id))
         .returning()
       return rows.length > 0
     },
 
-    /** The tenant went to `destination`; its container stays until a destruction removes it. */
+    /**
+     * The tenant went to `destination`; its container stays until a destruction removes it. Only
+     * from `moving`, where it is since before the package it went with was made: a row serving
+     * requests may hold writes that package does not.
+     */
     async markTenantMoved(ctx: ControlHandle, id: string, destination: string) {
       const { handle, tenant } = registry(ctx, 'markTenantMoved')
       const rows = await handle.db
         .update(tenant)
         .set({ status: 'moved', movedTo: destination, updatedAt: new Date() })
-        .where(alive(tenant, id))
+        .where(and(eq(column(tenant, 'id'), id as never), eq(column(tenant, 'status'), 'moving' as never)))
         .returning()
       return rows.length > 0
     },

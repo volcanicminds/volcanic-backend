@@ -554,14 +554,15 @@ export async function mfaEnable(req: FastifyRequest, reply: FastifyReply) {
       return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'Invalid token' })
     }
 
-    // 2. Store the secret and turn the factor on
+    // 2. Spend the time step, before the code opens anything: the same one cannot be replayed on
+    // the next login, and a step already spent answers like a wrong code.
+    if (counter !== null && !(await req.server['userManager'].recordMfaCounter(dataContext(req), user.id, counter))) {
+      return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'Invalid token' })
+    }
+
+    // 3. Store the secret and turn the factor on
     await req.server['userManager'].saveMfaSecret(dataContext(req), user.id, secret)
     await req.server['userManager'].enableMfa(dataContext(req), user.id)
-
-    // Record the consumed time-step so the same code cannot be replayed on the next login.
-    if (counter !== null) {
-      await req.server['userManager'].updateUserById(dataContext(req), user.id, { mfaLastUsedCounter: counter })
-    }
     await recordTenantAccess(req, { event: 'mfa.enrolled', outcome: 'success', subjectId: user.externalId ?? null, methods: ['totp'] })
 
     // No session is issued here: the caller already holds a complete one, and the

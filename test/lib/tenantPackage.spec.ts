@@ -10,8 +10,8 @@ import os from 'os'
 import path from 'path'
 import { expect } from 'expect'
 import fastify from 'fastify'
-import { downloadPackage, exportContainer, importTenant, move } from '../../lib/api/tenants/controller/tenants.js'
-import { getData, getParams } from '../../lib/util/common.js'
+import { downloadPackage, exportContainer, importTenant, listTenantPackages, move } from '../../lib/api/tenants/controller/tenants.js'
+import { getBodyData, getData, getParams } from '../../lib/util/common.js'
 import {
   createPackage,
   keyId,
@@ -25,7 +25,7 @@ import {
 } from '../../lib/util/tenantPackage.js'
 import * as tenantExports from '../../lib/api/exports/controller/exports.js'
 import { schedule } from '../../lib/schedules/exportRetention.job.js'
-import { expirePackages, exportRetention, warnExportCleanupOff } from '../../lib/util/tenantExport.js'
+import { expirePackages, exportRetention, warnExportCleanupOff, warnExportFolderOpen } from '../../lib/util/tenantExport.js'
 import { fakeGovernanceLog } from './fixtures/governanceLog.js'
 import { fakeLock } from './fixtures/lock.js'
 
@@ -115,7 +115,7 @@ async function sealed(files: Record<string, string> = { 'tenant.sql': 'create ta
     schemaVersion: '0001_init',
     strategy: 'schema',
     engine: 'postgres',
-    dump: { file: 'tenant.sql', schema: 'vm_package', rowCounts: { user: 1 } },
+    dump: { file: 'tenant.sql', schema: 'vm_package', rowCounts: { user: 1 }, boundFunctions: [] },
     packages
   })
   writeEnvelope(dir, { manifestSha256: seal.sha256, tenant: ACME, identityProviders: [] })
@@ -156,6 +156,8 @@ describe('the package of a tenant (T-17.1, T-17.5)', () => {
     const one = await sealed()
     const other = await sealed({ 'tenant.sql': 'another dump\n' })
     fs.copyFileSync(path.join(other.dir, 'envelope.json'), path.join(one.dir, 'envelope.json'))
+    await expect(openPackage(one.dir)).rejects.toThrow(/envelope.json does not belong to this manifest/)
+    fs.writeFileSync(path.join(one.dir, 'envelope.json'), 'null')
     await expect(openPackage(one.dir)).rejects.toThrow(/envelope.json does not belong to this manifest/)
   })
 
@@ -269,13 +271,21 @@ function build(over: any = {}) {
   const lock = fakeLock()
   const steps: string[] = []
   const rows: any[] = [ACME]
+  // The status of Acme's row while each dump was taken.
+  const dumped: string[] = []
+  // Every change of a row is later than the last one, however fast the test runs.
+  let clock = Date.now()
   const idps: any[] = [{ tenantId: ACME.id, key: 'entra', type: 'oidc', status: 'active', config: { issuer: 'https://login.example.com' } }]
 
   const server: any = fastify()
   server.decorate('governanceLogManager', governance)
   server.decorate('tenantManager', {
     isImplemented: () => true,
-    getTenant: async (_c: any, id: string) => rows.find((r) => r.id === id) ?? null,
+    // A copy, as a query answers: a row read before a change does not follow it.
+    getTenant: async (_c: any, id: string) => {
+      const row = rows.find((r) => r.id === id)
+      return row ? { ...row } : null
+    },
     getTenantBySlug: async (_c: any, slug: string) => rows.find((r) => r.slug === slug && r.status !== 'destroyed') ?? null,
     createTenant: async (_c: any, data: any) => {
       if (over.rowFails) throw new Error('the registry is gone')
@@ -285,10 +295,14 @@ function build(over: any = {}) {
       return row
     },
     markTenantMoved: async (_c: any, id: string, destination: string) => {
-      const row = rows.find((r) => r.id === id)
+      const row = rows.find((r) => r.id === id && r.status === 'moving')
       if (!row) return false
       Object.assign(row, { status: 'moved', movedTo: destination })
       return true
+    },
+    changeTenantStatus: async (_c: any, id: string, { from, to }: any) => {
+      const row = rows.find((r) => r.id === id && r.status === from)
+      return row ? { ...Object.assign(row, { status: to, updatedAt: new Date(++clock) }) } : null
     }
   })
   server.decorate('provider', {
@@ -296,8 +310,11 @@ function build(over: any = {}) {
     exportContainer: async (_t: any, request: any) => {
       // As the provider does: on the scratch copy, after the scrub and before the rows are counted.
       if (!over.skipsPack) await request.pack?.({ kind: 'tenant', locator: 'vm_scratch' })
+      if (over.dumpFails) throw new Error('pg_dump ended with code 1')
+      dumped.push(rows[0].status)
       fs.writeFileSync(request.target, 'create table widget();\n')
-      return { path: request.target, bytes: 24, schemaVersion: '0001_init', schema: 'vm_package', rowCounts: { user: 2, token: 1 } }
+      const { boundFunctions = [] } = over
+      return { path: request.target, bytes: 24, schemaVersion: '0001_init', schema: 'vm_package', rowCounts: { user: 2, token: 1 }, boundFunctions }
     },
     ...(over.canRestore === false
       ? {}
@@ -310,7 +327,15 @@ function build(over: any = {}) {
         }),
     forLocator: async (locator: string) => ({ kind: 'tenant', locator }),
     dropContainer: async (locator: string) => void steps.push(`drop ${locator}`),
-    withLock: lock.withLock
+    // `beforeLock` is what another call did between this one's checks and its turn.
+    withLock: async (name: string, fn: () => Promise<any>) => {
+      over.beforeLock?.(name)
+      return await lock.withLock(name, fn)
+    },
+    ...(over.canDrain === false
+      ? {}
+      : { whenIdle: async (_locator: string, _ms: number, fn: () => Promise<any>) => (over.stillInUse ? null : await fn()) }),
+    locatorRefusal: (locator: string) => (locator === 'user' ? 'it is a reserved word' : null)
   })
   server.decorate('migrations', {
     apply: async () => (steps.push('migrate'), '0002_more'),
@@ -338,6 +363,7 @@ function build(over: any = {}) {
 
   server.addHook('onRequest', async (req: any) => {
     req.data = () => getData(req)
+    req.bodyData = () => getBodyData(req)
     req.parameters = () => getParams(req)
     req.control = { kind: 'control' }
     // The tenant plane's routes are Acme's admin's, as the token says, whatever the request carries.
@@ -348,16 +374,18 @@ function build(over: any = {}) {
   })
   const control = { config: { tenantContext: false } }
   server.post('/tenants/:id/exports', control, exportContainer)
+  server.get('/tenants/:id/exports', control, listTenantPackages)
+  server.get('/exports', tenantExports.list)
   server.get('/tenants/:id/exports/:package', control, downloadPackage)
   server.post('/tenants/import', control, importTenant)
   server.post('/tenants/:id/move', control, move)
   server.post('/exports', tenantExports.create)
   server.get('/exports/:package', tenantExports.download)
-  return { server, governance, steps, rows, exports, lock }
+  return { server, governance, steps, rows, dumped, exports, lock }
 }
 
-const exported = async (server: any, profile = 'operator') => {
-  const res = await server.inject({ method: 'POST', url: `/tenants/${ACME.id}/exports`, payload: { profile } })
+const exported = async (server: any, profile = 'operator', more: any = {}) => {
+  const res = await server.inject({ method: 'POST', url: `/tenants/${ACME.id}/exports`, payload: { profile, ...more } })
   expect(res.statusCode).toBe(200)
   return JSON.parse(res.body).package as string
 }
@@ -416,6 +444,9 @@ describe('tenants · the export in a profile (T-17.10)', () => {
       const res = await server.inject({ method: 'POST', url: `/tenants/${ACME.id}/exports`, payload })
       expect([res.statusCode, JSON.parse(res.body).code]).toEqual([400, 'EXPORT_PROFILE_REQUIRED'])
     }
+    // The query string is not a body: a link somebody follows asks for nothing.
+    const linked = await server.inject({ method: 'POST', url: `/tenants/${ACME.id}/exports?profile=operator&move=true` })
+    expect([linked.statusCode, linked.json().code]).toEqual([400, 'EXPORT_PROFILE_REQUIRED'])
     expect(fs.readdirSync(exports)).toEqual([])
     expect(governance.rows).toEqual([])
     await server.close()
@@ -757,6 +788,134 @@ describe('tenants · the cleanup of old packages (T-17.11)', () => {
       expect(warnExportCleanupOff()).toBe(false)
       expect(warned).toEqual([])
     })
+
+    it('warns about an export folder other accounts can read, and leaves its mode as it is', () => {
+      const folder = scratch()
+      configure({ tenants, export_directory: folder })
+      expect(warnExportFolderOpen()).toBe(false)
+      fs.chmodSync(folder, 0o750)
+      expect(warnExportFolderOpen()).toBe(true)
+      expect(warned).toEqual([expect.stringContaining(`${folder} is open to other accounts of this machine (mode 750)`)])
+      expect(fs.statSync(folder).mode & 0o777).toBe(0o750)
+      // The first export creates it, for the server's user alone.
+      configure({ tenants, export_directory: path.join(folder, 'not-there') })
+      expect(warnExportFolderOpen()).toBe(false)
+    })
+  })
+})
+
+describe('tenants · the list of the packages on the server (§6.3)', () => {
+  afterEach(() => (ACME.status = 'active'))
+
+  const list = async (server: any, url: string) => {
+    const res = await server.inject({ method: 'GET', url })
+    return { http: res.statusCode, packages: res.statusCode === 200 ? (res.json() as any[]) : [], body: res.body }
+  }
+
+  it('lists to each plane what its download would send, the newest first, with no path and no id', async () => {
+    const { server, exports } = build()
+    const mine = (await server.inject({ method: 'POST', url: '/exports', payload: {} })).json().package
+    const theirs = await exported(server, 'operator')
+    // The package a destruction left: the tenant's, in nobody's slot.
+    const kept = await sealed()
+
+    const all = await list(server, `/tenants/${ACME.id}/exports`)
+    expect(all.packages.map((p) => p.package)).toEqual([kept.name, theirs, mine])
+    expect(all.packages.map((p) => [p.profile, p.slot, p.state])).toEqual([
+      ['operator', null, 'ready'],
+      ['operator', 'control', 'ready'],
+      ['client', 'tenant', 'ready']
+    ])
+    expect(all.packages[1]).toMatchObject({ bytes: 23, schemaVersion: '0001_init', signed: true })
+    expect(all.packages[1].createdAt).toMatch(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/)
+
+    const own = await list(server, '/exports')
+    expect(own.packages.map((p) => p.package)).toEqual([mine])
+    for (const { body } of [all, own]) {
+      expect(body).not.toContain(exports)
+      expect(body).not.toContain(ACME.id)
+    }
+    // Every name it lists downloads, and one it leaves out does not.
+    expect((await server.inject({ method: 'GET', url: `/exports/${mine}` })).statusCode).toBe(200)
+    expect((await server.inject({ method: 'GET', url: `/exports/${theirs}` })).statusCode).toBe(404)
+    await server.close()
+  })
+
+  it("lists nothing of another tenant's, and answers 404 for a tenant that is not there", async () => {
+    const { server } = build({ tenantId: 'id-other' })
+    await exported(server, 'client')
+    expect((await list(server, '/exports')).packages).toEqual([])
+    expect((await list(server, '/tenants/id-other/exports')).http).toBe(404)
+    await server.close()
+  })
+
+  it('leaves out a package still being written, and calls damaged one that lost a file or a byte', async () => {
+    const { server, exports } = build()
+    // Half-written: files and no envelope, as the folder of an export that is running or that died.
+    const { dir } = createPackage(ACME, '0001_init')
+    fs.writeFileSync(path.join(dir, 'tenant.sql'), 'create table')
+    expect((await list(server, `/tenants/${ACME.id}/exports`)).packages).toEqual([])
+
+    const name = await exported(server, 'client')
+    const state = async () => (await list(server, '/exports')).packages.map((p) => p.state)
+    expect(await state()).toEqual(['ready'])
+    const dump = path.join(exports, name, 'tenant.sql')
+    fs.truncateSync(dump, 3)
+    expect(await state()).toEqual(['damaged'])
+    fs.rmSync(dump)
+    expect(await state()).toEqual(['damaged'])
+    await server.close()
+  })
+
+  it('calls damaged a manifest that holds no list of files, refuses its download, and lists the others', async () => {
+    const { server, exports } = build()
+    const whole = await exported(server, 'client')
+    const broken = await sealed()
+    const file = path.join(exports, broken.name, 'manifest.json')
+    const manifest = JSON.parse(fs.readFileSync(file, 'utf8'))
+    const [entry] = manifest.files
+    for (const files of [undefined, null, {}, 'tenant.sql', [null], [entry, null], [{}], [{ ...entry, bytes: '24' }], [{ ...entry, path: 7 }]]) {
+      fs.writeFileSync(file, JSON.stringify({ ...manifest, files }))
+      const { http, packages } = await list(server, `/tenants/${ACME.id}/exports`)
+      expect(http).toBe(200)
+      expect(new Map(packages.map((p) => [p.package, [p.state, p.bytes]]))).toEqual(
+        new Map([
+          [whole, ['ready', 23]],
+          [broken.name, ['damaged', 0]]
+        ])
+      )
+      const sent = await server.inject({ method: 'GET', url: `/tenants/${ACME.id}/exports/${broken.name}` })
+      expect([sent.statusCode, sent.json().code]).toEqual([422, 'RESTORE_PACKAGE_INVALID'])
+      expect(sent.json().message).toContain('does not hold a list of files')
+    }
+    await server.close()
+  })
+
+  it('lists what a damaged version or slot leaves readable, instead of failing the whole list', async () => {
+    const { server, exports } = build()
+    const { name } = await sealed()
+    const spoil = (file: string, field: string, value: unknown) => {
+      const full = path.join(exports, name, file)
+      fs.writeFileSync(full, JSON.stringify({ ...JSON.parse(fs.readFileSync(full, 'utf8')), [field]: value }))
+    }
+    for (const value of [7, true, {}, ['0001_init']]) {
+      spoil('manifest.json', 'schemaVersion', value)
+      spoil('envelope.json', 'slot', value)
+      const { http, packages } = await list(server, `/tenants/${ACME.id}/exports`)
+      expect([http, packages.map((p) => [p.package, p.schemaVersion, p.slot])]).toEqual([200, [[name, null, null]]])
+    }
+    await server.close()
+  })
+
+  it('keeps the packages readable by the user of the server alone', async () => {
+    const { server, exports } = build()
+    const name = await exported(server)
+    const mode = (file: string) => fs.statSync(file).mode & 0o777
+    expect(mode(path.join(exports, name))).toBe(0o700)
+    const files = fs.readdirSync(path.join(exports, name))
+    expect(files.sort()).toEqual(['envelope.json', 'manifest.json', 'tenant.sql'])
+    for (const file of files) expect(mode(path.join(exports, name, file))).toBe(0o600)
+    await server.close()
   })
 })
 
@@ -864,6 +1023,37 @@ describe('tenants · the restore of a package (T-17.4)', () => {
     await server.close()
   })
 
+  it('refuses a package whose functions name its container under another locator, and builds it under the same one', async () => {
+    const over: any = { boundFunctions: ['audit_row', 'total'] }
+    const { server, steps, exports } = build(over)
+    const name = await exported(server)
+    const manifest = JSON.parse(fs.readFileSync(path.join(exports, name, 'manifest.json'), 'utf8'))
+    expect(manifest.dump.boundFunctions).toEqual(['audit_row', 'total'])
+
+    const elsewhere = await restore(server, { package: name, slug: 'b', founderPassword: PASSWORD })
+    expect([elsewhere.statusCode, elsewhere.json().code]).toEqual([409, 'RESTORE_LOCATOR_BOUND'])
+    expect(elsewhere.json().message).toContain("'tenant_acme': audit_row, total")
+    expect(steps).toEqual([])
+    // As on a rebuilt deployment, where the name is free: the functions reach their own tables.
+    const same = await restore(server, { package: name, slug: 'b', locator: ACME.locator, founderPassword: PASSWORD })
+    expect(same.statusCode).toBe(201)
+
+    // A data layer that does not look for them gives no list: nobody knows, and nothing is built.
+    over.boundFunctions = null
+    const silent = await exported(server)
+    const unknown = await restore(server, { package: silent, slug: 'c', founderPassword: PASSWORD })
+    expect([unknown.statusCode, unknown.json().code]).toEqual([409, 'RESTORE_LOCATOR_BOUND'])
+    await server.close()
+  })
+
+  it('reads the body alone: a restore asked in the query string builds nothing', async () => {
+    const { server, steps } = build()
+    const query = new URLSearchParams({ package: await exported(server), slug: 'b', founderPassword: PASSWORD })
+    expect((await server.inject({ method: 'POST', url: `/tenants/import?${query}` })).statusCode).toBe(400)
+    expect(steps).toEqual([])
+    await server.close()
+  })
+
   it('refuses a slug already taken, before anything is built', async () => {
     const { server, steps } = build()
     const name = await exported(server)
@@ -908,6 +1098,18 @@ describe('tenants · the restore of a package (T-17.4)', () => {
     const before = steps.length
     const res = await restore(server, { package: name, slug: 'b', founderPassword: 'weak' })
     expect([res.statusCode, JSON.parse(res.body).message]).toEqual([400, 'founderPassword not valid'])
+    expect(steps.length).toBe(before)
+    await server.close()
+  })
+
+  it('refuses a container name the data layer cannot use, before anything is built', async () => {
+    const { server, steps } = build()
+    const name = await exported(server)
+    const before = steps.length
+    for (const locator of ['user', 'Tenant_B', '1b']) {
+      const res = await restore(server, { package: name, slug: 'b', locator, founderPassword: PASSWORD })
+      expect([locator, res.statusCode, JSON.parse(res.body).code]).toEqual([locator, 400, 'TENANT_LOCATOR_INVALID'])
+    }
     expect(steps.length).toBe(before)
     await server.close()
   })
@@ -1013,11 +1215,113 @@ describe('tenants · the move of a tenant (T-17.6)', () => {
   afterEach(() => {
     ACME.status = 'active'
     delete ACME.movedTo
+    delete ACME.updatedAt
+  })
+
+  const moveWith = async (server: any, name: string) => {
+    const res = await server.inject({ method: 'POST', url: `/tenants/${ACME.id}/move`, payload: { destination: 'x', package: name } })
+    return [res.statusCode, res.json().code ?? res.json().status]
+  }
+
+  it('takes the tenant out of service before the dump of a move, and leaves it out', async () => {
+    const { server, governance, dumped, rows } = build()
+    await exported(server, 'operator', { move: true })
+    expect(dumped).toEqual(['moving'])
+    expect(rows[0].status).toBe('moving')
+    const written = governance.rows.filter((r) => r.action === 'tenant.exported')
+    expect(written.map((r) => r.outcome)).toEqual(['intent', 'success'])
+    // The status to go back to is on the record, for whoever finds the row after a crash.
+    expect(written[0].detail).toMatchObject({ from: 'active', profile: 'operator' })
+
+    // Any other export of a tenant in transit would replace the package the transit is for.
+    const plain = await server.inject({ method: 'POST', url: `/tenants/${ACME.id}/exports`, payload: { profile: 'operator' } })
+    expect([plain.statusCode, plain.json().code]).toEqual([409, 'TENANT_BUSY'])
+    // The same export again is the way on when its answer was lost.
+    expect(await moveWith(server, await exported(server, 'operator', { move: true }))).toEqual([200, 'moved'])
+    await server.close()
+  })
+
+  it('gives the status back when the export of a move fails or finds the tenant in use, and starts none it cannot', async () => {
+    const asks = async (over: any, payload: any = { profile: 'operator', move: true }) => {
+      const { server, governance, rows } = build(over)
+      ACME.status = 'suspended'
+      const res = await server.inject({ method: 'POST', url: `/tenants/${ACME.id}/exports`, payload })
+      const status = rows[0].status
+      await server.close()
+      return { code: res.json().code, http: res.statusCode, status, outcomes: governance.rows.map((r) => r.outcome) }
+    }
+    expect(await asks({ dumpFails: true })).toMatchObject({ http: 500, status: 'suspended', outcomes: ['intent', 'failure'] })
+    expect(await asks({ stillInUse: true })).toEqual({ http: 409, code: 'TENANT_BUSY', status: 'suspended', outcomes: ['intent', 'failure'] })
+    expect(await asks({ canDrain: false })).toEqual({ http: 503, code: 'EXPORT_NOT_AVAILABLE', status: 'suspended', outcomes: [] })
+    const client = await asks({}, { profile: 'client', move: true })
+    expect(client).toEqual({ http: 409, code: 'RESTORE_PROFILE_MISMATCH', status: 'suspended', outcomes: [] })
+  })
+
+  it('refuses to move a tenant in service with TENANT_NOT_MOVING, and with a package older than its last export with TENANT_PACKAGE_STALE', async () => {
+    const { server, rows, exports } = build()
+    const before = await exported(server)
+    expect(await moveWith(server, before)).toEqual([409, 'TENANT_NOT_MOVING'])
+
+    // A copy of the first package outlives the slot, as an operator's download does.
+    const first = await exported(server, 'operator', { move: true })
+    const kept = scratch()
+    fs.cpSync(path.join(exports, first), kept, { recursive: true })
+    // Restored in between: what the tenant wrote since is in no package but the next.
+    rows[0].status = 'active'
+    const last = await exported(server, 'operator', { move: true })
+    fs.cpSync(kept, path.join(exports, first), { recursive: true })
+    expect(await moveWith(server, first)).toEqual([409, 'TENANT_PACKAGE_STALE'])
+    expect(rows[0].status).toBe('moving')
+    expect(await moveWith(server, last)).toEqual([200, 'moved'])
+    await server.close()
+  })
+
+  it('leaves the package of a move usable when a second export of the same move fails', async () => {
+    const over: any = {}
+    const { server, rows, governance } = build(over)
+    const first = await exported(server, 'operator', { move: true })
+    const { updatedAt } = rows[0]
+
+    over.dumpFails = true
+    const again = await server.inject({ method: 'POST', url: `/tenants/${ACME.id}/exports`, payload: { profile: 'operator', move: true } })
+    expect(again.statusCode).toBe(500)
+    // Nothing was written on the row, so the first package is still the last state of the tenant.
+    expect([rows[0].status, rows[0].updatedAt]).toEqual(['moving', updatedAt])
+    expect(governance.rows.at(-1)).toMatchObject({ action: 'tenant.exported', outcome: 'failure' })
+    expect(await moveWith(server, first)).toEqual([200, 'moved'])
+    await server.close()
+  })
+
+  it('reads the row again in its turn, and marks nothing a call in between changed', async () => {
+    const over: any = {}
+    const { server, rows, lock } = build(over)
+    const name = await exported(server, 'operator', { move: true })
+
+    // Restored and exported again while this call hashed its package: the tenant wrote in between.
+    over.beforeLock = () => (rows[0].updatedAt = new Date(rows[0].updatedAt.getTime() + 1000))
+    expect(await moveWith(server, name)).toEqual([409, 'TENANT_PACKAGE_STALE'])
+    over.beforeLock = () => (rows[0].status = 'active')
+    expect(await moveWith(server, name)).toEqual([409, 'TENANT_NOT_MOVING'])
+    over.beforeLock = undefined
+    rows[0].status = 'moving'
+    lock.held.add(`lifecycle:${ACME.id}`)
+    expect(await moveWith(server, name)).toEqual([409, 'TENANT_BUSY'])
+    expect(rows[0]).not.toHaveProperty('movedTo')
+    await server.close()
+  })
+
+  it('reads the body alone: a move asked in the query string marks nothing', async () => {
+    const { server, rows } = build()
+    const query = new URLSearchParams({ package: await exported(server, 'operator', { move: true }), destination: 'x' })
+    const res = await server.inject({ method: 'POST', url: `/tenants/${ACME.id}/move?${query}` })
+    expect(res.statusCode).toBeGreaterThanOrEqual(400)
+    expect(rows[0].status).toBe('moving')
+    await server.close()
   })
 
   it('marks the tenant moved, with the destination and the package it went with', async () => {
     const { server, governance } = build()
-    const name = await exported(server)
+    const name = await exported(server, 'operator', { move: true })
     const sha = governance.rows.find((r) => r.action === 'tenant.exported' && r.outcome === 'success')?.detail?.manifestSha256
     const res = await server.inject({ method: 'POST', url: `/tenants/${ACME.id}/move`, payload: { destination: 'eu-west-2', package: name } })
     expect(res.statusCode).toBe(200)

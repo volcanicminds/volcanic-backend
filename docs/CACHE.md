@@ -70,8 +70,9 @@ export default {
 
 The read hook is the last `preHandler` of the route: it runs after auth and after the route's own middlewares, so
 a caller one of them refuses never receives a stored response. A hit skips the handler only, and a middleware
-that counts or records something does it on every request. The write hook (`onSend`) stores a
-fresh one. A response is cached only when **all** of these hold:
+that counts or records something does it on every request. The write hook is the last `onSend` of the route, and
+stores the answer its middlewares leave. Their `onSend` runs on a hit too, on the stored body: one that rewrites
+the body must be safe to apply twice on a cached route. A response is cached only when **all** of these hold:
 
 - the route opted in (`cache.enabled`) and the global cache is enabled;
 - the method is **GET**;

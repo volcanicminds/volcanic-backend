@@ -8,8 +8,18 @@ import { purgeContainers } from '../../lib/database/purge.js'
 function fleet(size: number) {
   const tenants = Array.from({ length: size }, (_, i) => ({ id: `t-${i + 1}`, slug: `s-${i + 1}`, status: 'active' }))
   const reads: unknown[] = []
+  const scopes: { taken: unknown[]; held: Set<unknown>; mostHeld: number } = { taken: [], held: new Set(), mostHeld: 0 }
   const layer = {
-    provider: { control: () => ({ kind: 'control' }) as never, tenant: (row: { id: string }) => ({ kind: 'tenant', id: row.id }) as never },
+    provider: {
+      control: () => ({ kind: 'control' }) as never,
+      tenant: async (row: { id: string }, scope?: { requestId: string }) => {
+        scopes.taken.push(scope)
+        scopes.held.add(scope)
+        scopes.mostHeld = Math.max(scopes.mostHeld, scopes.held.size)
+        return { kind: 'tenant', id: row.id } as never
+      },
+      releaseRequestScope: async (scope: { requestId: string }) => void scopes.held.delete(scope)
+    },
     tenantManager: {
       listActiveTenants: async (ctx: unknown) => {
         reads.push(ctx)
@@ -17,7 +27,7 @@ function fleet(size: number) {
       }
     }
   }
-  return { layer, reads }
+  return { layer, reads, scopes }
 }
 
 describe('database · the purge fan-out over the fleet (T-12.33)', () => {
@@ -30,6 +40,18 @@ describe('database · the purge fan-out over the fleet (T-12.33)', () => {
     expect(visited[0]).toBe('control')
     expect(new Set(visited.slice(1)).size).toBe(1050)
     expect(reads).toEqual([{ kind: 'control' }])
+  })
+
+  it('borrows each container under a scope of its own and gives it back before the next, one that fails too', async () => {
+    const { layer, scopes } = fleet(3)
+    const purgeExpired = async (ctx: unknown) => {
+      if ((ctx as { id?: string }).id === 't-2') throw new Error('no table')
+      return 1
+    }
+    await purgeContainers(layer, { purgeExpired }, { tenants: true })
+    expect(new Set(scopes.taken).size).toBe(3)
+    expect(scopes.taken).not.toContain(undefined)
+    expect({ mostHeld: scopes.mostHeld, left: scopes.held.size }).toEqual({ mostHeld: 1, left: 0 })
   })
 
   it('touches the control plane alone without --tenants', async () => {

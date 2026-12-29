@@ -68,6 +68,7 @@ function fakeReply() {
 function fakeRequest(input: { data?: any; params?: any; server?: any; tenantInfo?: any; user?: any }) {
   return {
     data: () => input.data ?? {},
+    bodyData: () => input.data ?? {},
     parameters: () => input.params ?? {},
     params: input.params ?? {},
     control: CONTROL,

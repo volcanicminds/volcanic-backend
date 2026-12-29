@@ -12,7 +12,8 @@ import os from 'os'
 import path from 'path'
 import pg from 'pg'
 import { expect } from 'expect'
-import { PostgresProvider, databaseUrl } from '../../lib/database/adapters/postgres/index.js'
+import { PostgresProvider } from '../../lib/database/adapters/postgres/index.js'
+import { databaseUrl } from '../../lib/database/containers/connection.js'
 import { ExportToolMissingError } from '../../lib/database/containers/export.js'
 
 ;(global as any).log = {}
@@ -287,7 +288,8 @@ suite('containers · the lifecycle of a database per tenant (T-16.1)', function 
     expect(dump).not.toContain(CONTROL_ROW)
     expect(dump).not.toContain('LIFEHASH')
     // A database names no schema of its own: the dump loads into the `public` of the next one.
-    expect(exported).toMatchObject({ schemaVersion: '0001_init', schema: null, rowCounts: { widget: 2, user: 1, token: 0 } })
+    // For the same reason no function of it can be tied to the name of the database.
+    expect(exported).toMatchObject({ schemaVersion: '0001_init', schema: null, rowCounts: { widget: 2, user: 1, token: 0 }, boundFunctions: [] })
   })
 
   it('restores the dump into a new database, and drops nothing it did not make', async function () {
@@ -336,7 +338,9 @@ suite('containers · the lifecycle of a database per tenant (T-16.1)', function 
     elsewhere.on('error', () => {})
     await elsewhere.connect()
 
+    expect(await provider.containerExists(TENANT.locator)).toBe(true)
     await provider.dropContainer(TENANT.locator)
+    expect(await provider.containerExists(TENANT.locator)).toBe(false)
     expect(await databaseExists()).toBe(false)
     expect(live()).not.toContain(TENANT.locator)
     await elsewhere.end().catch(() => {})

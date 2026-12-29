@@ -707,7 +707,7 @@ it, and either case logs a warning.
 | `MFA_ADMIN_FORCED_RESET_EMAIL`, `MFA_ADMIN_FORCED_RESET_UNTIL` | unset | Break-glass reset, at boot, of one administrator's MFA (a system user with tenants, a user without). Both are needed. `UNTIL` is an ISO date at most 10 minutes ahead: further ahead stops the boot, a past or unreadable date is ignored. |
 | **Data** | | |
 | `CONTROL_ENGINE` | `postgres` | Engine of the control plane: `postgres`, or `pglite` as a test double (1.4). Feeds `control.engine`. |
-| `DATABASE_URL` | unset | Control-plane connection. Wins over the discrete `DB_*` variables. Feeds `control.url`. |
+| `DATABASE_URL` | unset | Control-plane connection, in any form `node-postgres` accepts: `postgres://`, or a socket (`postgres://user:pw@/db?host=/var/run/postgresql`, `socket:/path?db=name`). `pg_dump` and `psql` get the same one; they know no `sslmode=no-verify` and run it as `require`. Wins over the discrete `DB_*` variables. Feeds `control.url`. |
 | `DB_HOST`, `DB_PORT`, `DB_USERNAME`, `DB_PASSWORD`, `DB_NAME` | `127.0.0.1`, `5432`, `vminds`, `vminds`, `vminds` | Discrete form of the connection, read when there is no URL. |
 | `DB_SCHEMA` | `public` | Postgres schema of the control plane. Explicit, never inferred. Feeds `control.schema`. |
 | `DB_POOL_MAX` | `10` | Control-plane pool size. Feeds `control.pool.max`. |
@@ -718,7 +718,8 @@ it, and either case logs a warning.
 | `VOLCANIC_MAX_OFFSET` | `100000` | Rows a page may skip, range 1000 to 1000000000. Past it the query answers 400 `QUERY_OFFSET_TOO_LARGE` (§3.5). The `maxOffset` of a route wins. |
 | `TENANT_CONTAINERS_MAX_OPEN` | `20` | LRU bound on live tenant containers, range 1 to 10000. A `tenants.containers.maxOpen` in `config/general.ts` wins. |
 | `DESTRUCTION_TOKEN_TTL` | `600` | Seconds a container-destruction request stays valid, range 30 to 3600. |
-| `EXPORT_DIRECTORY` | `./data/exports` | Where tenant packages are written, one folder each, and where a restore reads them. Configuration, never a request field. Feeds `export_directory`. |
+| `TENANT_DRAIN_TIMEOUT` | `30` | Seconds the requests already on a container are waited for before the export of a destruction or of a move, range 0 to 3600; past them 409 `TENANT_BUSY` (2.12, 2.13). |
+| `EXPORT_DIRECTORY` | `./data/exports` | Where tenant packages are written, one folder each, and where a restore reads them. Configuration, never a request field. Created with mode `0700`; when it exists and other accounts can enter it, a start with tenants logs a WARN and leaves its mode as it is. Feeds `export_directory`. |
 | `TENANT_EXPORT_MAX` | `3` | Exports a tenant's `admin` may start in one window, failed ones included, range 1 to 100; past it 429 `EXPORT_QUOTA_EXCEEDED` with `Retry-After` (2.12). The control plane's exports do not count. |
 | `TENANT_EXPORT_WINDOW` | `3600` | Seconds of the window `TENANT_EXPORT_MAX` counts in. |
 | `TENANT_EXPORT_RETENTION_DAYS` | unset (off) | Days an exported package stays before the hourly `exportRetention` job removes it (2.12). Runs only above zero **and** with `scheduler: true`; otherwise a start with tenants logs a WARN. 7 is a sensible value. Not a backup. |
@@ -834,7 +835,7 @@ reset before the connection goes back to the pool.
 | Situation | Answer |
 |---|---|
 | nothing names a tenant, and tenancy is on | 400 `TENANT_REQUIRED` |
-| the tenant is unknown **or suspended** | 404, the same answer for both, so the registry cannot be probed from outside |
+| the tenant is unknown, or in any status but `active` (suspended, being moved or destroyed) | 404, the same answer for all, so the registry cannot be probed from outside |
 | the token's `tid` disagrees with the resolved tenant | 403 `TENANT_MISMATCH` |
 | a tenant-plane token without `tid`, whatever the header says | 401 `TOKEN_TENANT_MISSING` |
 | a control token inside a tenant, or the reverse | 403 `SCOPE_MISMATCH` |
@@ -989,8 +990,10 @@ Semantics:
 
 - Only **GET** responses with a **2xx** status are cached. The read is the **last** `preHandler`: it runs after
   the auth/roles onRequest hook and after the route's own middlewares, so a caller one of them refuses never
-  receives a kept answer. A hit skips the handler only. The write is an `onSend` capturing the serialized
-  body plus `content-type` and the `v-*` pagination headers (replayed on a hit). Mutations are never cached.
+  receives a kept answer. A hit skips the handler only. The write is the **last** `onSend` of the route, after
+  its middlewares' own, which run on a hit too: one that rewrites the body receives it already rewritten there,
+  so on a cached route it must be safe to apply twice. It captures the serialized body plus `content-type` and
+  the `v-*` pagination headers (replayed on a hit). Mutations are never cached.
 - **Scope-safe key** = `keyGroup :: container :: subject|roles :: METHOD url`, where the container is `control`
   or `tenant:<id>` and the subject is `user:<externalId>`, `system:<externalId>` (a platform operator),
   `token:<id>` or `anon`, followed by `|impersonation:<id>` when an operator acts as the user. Anonymous
@@ -1314,7 +1317,7 @@ await startServer({ ...layer, tenantLifecycles: [ragLifecycle()] })
 | `pack(tenant, handle, profile)` | at export, on the scratch copy of the container, after the framework emptied its credentials and before the rows are counted and dumped; `profile` is the export's, `client` or `operator`; answers `true` when it wrote values in clear that a restore has to encrypt again | fails the export |
 | `unpack(place, handle)` | on a restore, after the dump is loaded and migrated and before `restore` or `create`, only for a package whose `pack` answered `true`; encrypts again, with this machine's key, what `pack` wrote in clear | undoes the restore as `create` undoes a creation |
 | `restore(place, handle, source)` | on a restore from a package, after the dump is loaded and migrated, before the registry row; `source` is what `export` wrote | undoes the restore as `create` undoes a creation |
-| `destroy(place)` | before the container is dropped | stops the destruction with the container still there, to run again |
+| `destroy(place)` | on a destruction, once the container is gone; on a creation or a restore that is undone, before the container is dropped. **Idempotent**: it may run again on what it already removed | leaves the tenant `destroying`, out of service, until a new destruction runs it again; the other packages run all the same |
 
 `place` is `{ slug, locator, strategy }`: no id at creation, because the registry assigns it last,
 and the locator is what a package keys its data by. Every method is optional; they run in the
@@ -1338,7 +1341,8 @@ A package that writes its own SQL instead of using the ORM reaches the container
 `access(handle).raw`: `query(text, params)` and `transaction(run)`, under the same rule as
 `execute`, so an unqualified table is the tenant's. Under the `container` strategy it runs on the
 tenant database's pool, which the LRU and the idle sweep close: nothing taken from `raw` outlives
-the request or the job that borrowed the container.
+the request or the job that borrowed the container. A request keeps it until its answer is over and
+its handler has settled (4.3); a job until its work settles.
 
 ### What a package tells the administrators
 
@@ -1500,16 +1504,18 @@ the measurements.
 ## 2.12 Exporting, restoring and moving a tenant
 
 ```
-POST /tenants/:id/exports                role `system:admin`, fresh   { profile: client|operator }
+POST /tenants/:id/exports                role `system:admin`, fresh   { profile: client|operator, move? }
+GET  /tenants/:id/exports                role `system:admin`, fresh    the packages on the server
 GET  /tenants/:id/exports/:package       role `system:admin`, fresh
 POST /tenants/import                     role `system:admin`
 POST /tenants/:id/move                   role `system:admin`
 POST /exports                            tenant role `admin`, fresh    always `client`
+GET  /exports                            tenant role `admin`, fresh    its `client` packages
 GET  /exports/:package                   tenant role `admin`, fresh
 ```
 
-The four control routes answer to `system:admin` alone, with no capability: a role granted
-`tenants`, `system:operator` included, gets 403. The two tenant routes are mounted only with
+The five control routes answer to `system:admin` alone, with no capability: a role granted
+`tenants`, `system:operator` included, gets 403. The three tenant routes are mounted only with
 tenants and take the tenant from the session, never from a parameter or the body. "Fresh" is
 `freshAuth`: a session older than `STEP_UP_MAX_AGE` gets 403 `STEP_UP_REQUIRED`, an impersonation
 or an integration token `STEP_UP_NOT_AVAILABLE`.
@@ -1521,7 +1527,8 @@ the two, and it is written in the manifest. The package is a folder in `options.
 (`EXPORT_DIRECTORY`, default `./data/exports`) named `<slug>-<schema version>-<instant>-<random>`,
 holding `tenant.sql` (the dump), `tenant.<name>` for each package of 2.8 that keeps something,
 `manifest.json` (the profile, every file with its bytes and SHA-256, the schema version, strategy,
-engine, rows per table, and for each package its `describe` and whether it asks for `unpack`) and
+engine, rows per table, the functions tied to the container's name (`dump.boundFunctions`), and for
+each package its `describe` and whether it asks for `unpack`) and
 `envelope.json` (the registry row and the identity
 providers, bound to the manifest by its hash and signed, HMAC-SHA256, with `PACKAGE_SIGNING_KEY`).
 The response is `{ tenant: { id, slug }, package, manifestSha256, signed, bytes, schemaVersion,
@@ -1535,15 +1542,23 @@ with the path, the manifest hash, the slot and what it replaced.
   slot. A new export that succeeds removes the previous package of its slot after sealing its
   own, and lists it in its event (`replaced: [{ package, manifestSha256, removed }]`); a failed
   export leaves it, and a removal that failed is retried by the next export. The export of a
-  destruction has no slot: it never rotates and the cleanup leaves it.
+  destruction has no slot: it never rotates and the cleanup leaves it. A destruction that stops
+  after its export leaves that package too, named in the failure's `exportRef`, and an operator
+  deletes by hand the ones that are not needed.
 - **One export per slot at a time.** The second answers 409 `EXPORT_IN_PROGRESS`, under a lock the
   data layer holds across processes (`withLock`, a Postgres advisory lock on a connection of its
   own). A download takes no lock.
 - **A quota on the tenant plane.** `TENANT_EXPORT_MAX` (default 3, at most 100) exports in
   `TENANT_EXPORT_WINDOW` seconds (default 3600) per tenant, counted on the governance log under
   the lock, failed ones included; past it 429 `EXPORT_QUOTA_EXCEEDED` with `Retry-After`. The
-  control plane's exports do not count. Where the `rateLimit` plugin is on, the four export and
+  control plane's exports do not count. Where the `rateLimit` plugin is on, the six export, list and
   download routes allow ten times the quota per minute and address.
+- **What is on the server can be listed.** The two `GET` answer `[{ package, createdAt, bytes,
+  profile, schemaVersion, slot, signed, state }]`, the newest first, from the manifests on disk.
+  `state` is `ready`, or `damaged` when a file is missing or has another size, or the manifest holds
+  no list of files; the download checks the hashes, and refuses a damaged package (422
+  `RESTORE_PACKAGE_INVALID`). A package being written is not listed. The lists ask for no fresh
+  authentication, the export and the download do.
 - **Every download is recorded.** `tenant.downloaded` with the package, the manifest hash and the
   profile: the intent before the first byte (503 `GOVERNANCE_LOG_NOT_AVAILABLE` and nothing sent
   without it), the outcome when the response ends, with the bytes. Whose a package is, the
@@ -1555,19 +1570,28 @@ with the path, the manifest hash, the slot and what it replaced.
   `scheduler: true`; otherwise a start with tenants logs a WARN. 7 is a sensible value. A package
   on the server is not a backup.
 
-- **No credential leaves.** The raw dump is loaded into a scratch container, and there every
+- **No credential leaves.** The raw dump is loaded into a scratch database, and there every
   password becomes a value no password matches, `mfa_secret`, `mfa_type` and the reset and
   confirmation tokens are emptied, `mfa_enabled` turns false, and `session` and `auth_flow` lose
-  their rows. A user's `external_id` stays. The identity providers in the envelope carry no client
+  their rows, with the application's own triggers off meanwhile, on export and on restore. A user's
+  `external_id` stays. The identity providers in the envelope carry no client
   secret. Nothing the framework encrypted leaves, so no package depends on the key of the machine
   that made it for the framework's part; the application's own columns are its `pack`'s (2.8).
 - **The customer's part names nothing of the platform.** The manifest carries no tenant id, no
-  locator, no path; under `schema` the dump names `vm_package` instead of the locator. The
-  envelope is written on the server for both profiles; the download serves the profile the export
-  chose and no other: the tar of a `client` package leaves the envelope out, an `operator` one
-  keeps it.
-- **A dump that does not restore fails the export.** It is loaded into a second scratch container
+  locator, no path; under `schema` the dump names `vm_package` instead of the locator, except in the
+  text of a function that spells the locator out (Restore, below). The envelope is written on the
+  server for both profiles; the download serves the profile the export chose and no other: the tar
+  of a `client` package leaves the envelope out, an `operator` one keeps it.
+- **A dump that does not restore fails the export.** It is loaded into a second scratch database
   and its rows counted against the first.
+- **The server renames the schema, not the framework.** The scratch database gets the dump as it is
+  and runs `ALTER SCHEMA ... RENAME TO`; no line of a dump is rewritten. So the role of the data
+  layer needs `CREATEDB` under both strategies, an export holds two temporary databases one after the
+  other, and an extension the container uses must be creatable by that role or be in `template1`. A
+  `vm_scratch_*` database with no export running was left by a process that died: drop it.
+- **The tools get no secret.** `pg_dump` and `psql` read the connection from their environment, never
+  from their arguments, and nothing else of the server's environment reaches them. Package folders
+  have mode `0700`, files `0600`.
 - **No partial export.** A missing `pg_dump` or `psql`, or a `pg_dump` older than the server, fails
   with `EXPORT_TOOL_MISSING`; any other failure with `EXPORT_FAILED`, and the package is removed.
 - **No export on PGlite**: there is no server for `pg_dump` to reach.
@@ -1583,8 +1607,9 @@ built: a key to verify with must exist (503 `RESTORE_NOT_AVAILABLE`), the hashes
 the profile (409 `RESTORE_PROFILE_MISMATCH` for a `client` package), the strategy (409
 `RESTORE_STRATEGY_MISMATCH`), a schema version newer than this build (409 `RESTORE_SCHEMA_AHEAD`),
 a part no package here can restore or an `unpack` none here runs (409 `RESTORE_PACKAGE_UNAVAILABLE`),
-the policies of this deployment, the slug and the container, as on a creation. Then the dump is
-loaded through a reader that refuses any `psql` meta-command outside the data
+functions that name the original container under another locator (409 `RESTORE_LOCATOR_BOUND`), the
+policies of this deployment, the slug and the container, as on a creation. Then the dump is loaded
+through a reader that refuses any `psql` meta-command outside the data
 (`RESTORE_INTEGRITY_FAILED`, also for rows that differ from the manifest), the credentials are
 emptied again, the migrations run, the packages that asked for it `unpack`, every integration token gets a new `external_id`, the founder
 gets `founderPassword` (422 `RESTORE_FOUNDER_MISSING` without one), the packages restore their part,
@@ -1592,15 +1617,42 @@ and the row is written, with the identity providers `disabled` until an operator
 secrets again. A failure drops everything that was built. The event is `tenant.imported`, with the
 source tenant id and the manifest hash. The dump's SQL runs with the data layer's role, so the
 signature is the boundary: anybody can rewrite a dump and hash it again, and the meta-command
-reader is a second line, not a parser of `psql`. `PACKAGE_VERIFY_KEYS` holds the keys that only
-verify: a rotated one, or the source's on a move.
+reader is a second line, not a parser of `psql`: it reads the text of a function like the rest, so
+no line of it may start with a backslash, and the refusal gives the number of the line.
+`PACKAGE_VERIFY_KEYS` holds the keys that only verify: a rotated one, or the source's on a move.
 
-**Move.** `POST /tenants/:id/move` with `{ destination, package }` turns the tenant `moved`, with
-`movedTo`, and it stops resolving requests; the container stays. The package must be one exported
-from this tenant (409 `TENANT_PACKAGE_MISMATCH`) in the `operator` profile (409
-`RESTORE_PROFILE_MISMATCH`), the one the destination restores. The event is `tenant.moved`. The
-move writes no export of its own: the package it names sits in the control plane's slot and a
-later export may replace it. `POST /tenants/:id/restore` makes it active again.
+**Write tenant functions that survive a restore (`schema` strategy).** Tables, views, defaults and
+constraints follow the renamed schema; the body of a function is text, and `insert into
+tenant_acme.audit` goes on writing in `tenant_acme`. The export lists in `dump.boundFunctions` the
+functions whose body or `SET` clauses hold the locator as a name, quoted or not, comments and
+strings included; a name put together at run time is not found. Neither an export nor a destruction
+is refused for it. A restore under the same `locator` goes on; under another it answers 409
+`RESTORE_LOCATOR_BOUND` with their names.
+
+```sql
+-- Never the name of the schema in the text, nor `set search_path = tenant_acme`.
+-- A body in standard SQL is stored by reference, and follows the rename:
+create function total() returns bigint language sql
+  begin atomic select count(*) from audit; end;
+
+-- In plpgsql, a trigger takes the schema from the table it runs on:
+create function audit_row() returns trigger language plpgsql as $$
+begin
+  execute format('insert into %I.audit (note) values ($1)', tg_table_schema) using new.note;
+  return new;
+end $$;
+```
+
+**Move.** First `POST /tenants/:id/exports` with `{ profile: 'operator', move: true }`: the tenant
+leaves service, its requests are waited for, the package is written and the row stays `moving`. Then
+`POST /tenants/:id/move` with `{ destination, package }` turns the tenant `moved`, with `movedTo`;
+the container stays. The package must be one exported from this tenant (409
+`TENANT_PACKAGE_MISMATCH`) in the `operator` profile (409 `RESTORE_PROFILE_MISMATCH`), the one the
+destination restores, made after the tenant left service (409 `TENANT_PACKAGE_STALE`); a tenant
+still in service answers 409 `TENANT_NOT_MOVING`, and one another operation holds 409 `TENANT_BUSY`.
+The event is `tenant.moved`. The package sits in the control plane's slot and a later export may
+replace it; a second export with `move: true` that fails leaves the first one there, and good.
+`POST /tenants/:id/restore` makes the tenant active again, from `moving` and from `moved`.
 
 A single-tenant deployment and the control plane are outside all of this: the customer owns the
 instance there, and the backup is the infrastructure's (`pg_dump` of the whole database, a managed
@@ -1629,7 +1681,8 @@ Phase 1 also settles the second factor. An operator enrolled in MFA (`POST /syst
 then `/system/auth/mfa/enable`) types a TOTP code: `factor: { method: 'totp' }`. For an operator
 without it, phase 1 emails a code through the `challengeDeliveryManager` the project injects, with
 `purpose: 'destruction'`, and answers `factor: { method: 'email-otp', destination }` with the
-address masked. That code is bound to the token and allows `AUTH_OTP_MAX_ATTEMPTS` tries. With
+address masked, and the code is bound to the token. Either factor allows `AUTH_OTP_MAX_ATTEMPTS`
+tries, counted on the request, which the last wrong one spends. With
 neither MFA nor a delivery manager and an address on file, or when the email cannot be sent, phase 1
 answers 503 `DESTRUCTION_FACTOR_NOT_AVAILABLE` and hands out no token: a permission phase 2 could
 never accept is worse than none.
@@ -1646,14 +1699,16 @@ lands in proxy access logs, browser history and tracing systems:
 ```
 
 Then, in this order: the second factor is verified, and a TOTP step is spent so the same code cannot
-destroy a second container; the intent is recorded; **the container is exported** (2.12) and the
-file must exist and not be empty; the token is spent with the package's name; the tenant's identity
-providers, its uploads in the transfer manager's store (`removeOwned`, counted as `uploads` in the
-record) and what the packages keep outside the container (2.8) are removed; the container is
-dropped; the registry row is marked `destroyed`. The response is `{ id, slug, destroyed: true,
-exportRef, manifestSha256, artifacts, warning }`, where `exportRef` names the package and
-`artifacts` the packages of 2.8 that wrote a part. After the destruction the package's envelope is
-the only place where the tenant's identity providers remain.
+destroy a second container; the tenant leaves service, its row `destroying` in the transaction that
+records the intent, and the requests already on the container are waited for, up to
+`TENANT_DRAIN_TIMEOUT` seconds; **the container is exported** (2.12) and the
+file must exist and not be empty; the token is spent with the package's name; **the container is
+dropped**; the tenant's identity providers, its uploads in the transfer manager's store
+(`removeOwned`, counted as `uploads` in the record) and what the packages keep outside the container
+(2.8) are removed, each one even when another failed; the registry row is marked `destroyed`. The
+response is `{ id, slug, destroyed: true, exportRef, manifestSha256, artifacts, warning }`, where
+`exportRef` names the package and `artifacts` the packages of 2.8 that wrote a part. After the
+destruction the package's envelope is the only place where the tenant's identity providers remain.
 
 | Situation | Answer |
 |---|---|
@@ -1661,12 +1716,32 @@ the only place where the tenant's identity providers remain.
 | `token`, `slug` or `otp` missing | 400 `DESTRUCTION_TOKEN_INVALID` |
 | the token is unknown, expired, spent, or opened by another operator | 403 `DESTRUCTION_TOKEN_INVALID` |
 | the slug does not match the tenant | 400 `DESTRUCTION_SLUG_MISMATCH` |
-| the code is wrong | 403 `DESTRUCTION_OTP_INVALID`, with `remaining` for an emailed code |
+| the code is wrong | 403 `DESTRUCTION_OTP_INVALID`, with `remaining` |
+| another operation holds the tenant, or its requests did not end in time | 409 `TENANT_BUSY`, and nothing is destroyed |
 | the export failed | 409 `DESTRUCTION_EXPORT_FAILED`, and nothing is destroyed |
+| the drop started and the destruction did not finish | 500 `DESTRUCTION_INCOMPLETE`: the tenant stays `destroying`, out of service, and a new destruction completes it |
+| the data layer cannot say whether a container is there (`containerExists`) | 503 `DESTRUCTION_NOT_AVAILABLE`, on both phases |
 
-If a package cannot remove its part, the container stays, and a new request destroys it later. The
-registry row stays as the record of the destruction: no update, suspension or restore moves it out
-of `destroyed` (409 `TENANT_DESTROYED`).
+Every refusal is recorded in the governance log, and with the `rateLimit` plugin on each phase allows
+10 requests per minute and address.
+
+A failure before the drop gives the tenant the status it had; from the drop on it never does, and
+the failure in the governance log says how far it went (`containerDropped`, `exportRef`, and in
+`left` what could not be removed). **Request the destruction again to complete it**, both phases and
+the second factor included: with the container still there it runs whole, from the export; with the
+container gone (`containerGone: true` in the preview of phase 1) it exports nothing, answers
+`exportRef: null`, removes what is left and marks the row. So it does for a `moved` tenant whose
+container somebody removed by hand.
+
+A process that dies halfway leaves the row `destroying` (or `moving`, on a move) and an intent with
+no outcome: `POST /tenants/:id/restore` makes the tenant active again, answers 409 `TENANT_BUSY`
+while the operation is still running, and 409 `TENANT_CONTAINER_GONE` when the container is not
+there; the data then comes back as a new tenant from the package (2.12). The wait covers the
+requests of one process, until their handlers settle, their client gone or not: with several
+instances, suspend the tenant first. docs/API_V5.md §6.6.
+
+The registry row stays as the record of the destruction: no update, suspension or restore moves it
+out of `destroyed` (409 `TENANT_DESTROYED`).
 
 **The data is still in your backups.** Dropping a container does not reach a backup taken before
 that moment, until the backup expires; both responses say so in `warning`.
@@ -2177,6 +2252,8 @@ export async function myHandler(req: FastifyRequest, reply: FastifyReply) {
 ```
 
 An async handler answers by returning a value or `return reply.send(...)`. A bare `reply.send(...)` in an async handler resolves to `undefined`, Fastify sends a second time while the async `preSerialization` hooks are still running, and every request logs `ERR_HTTP_HEADERS_SENT`. A sync handler may call `reply.send(...)` without returning: the framework hands the reply back for it.
+
+**The tenant's container is the request's until the answer is over and the handler has settled**, whichever comes last. A client that leaves before its request is read, or halfway through a body, reaches no handler: the request ends with `REQUEST_ABANDONED`, which only the log and the `onError` hooks see. One that closes the page later does not stop an async handler: it goes on with its container, and an eviction, an export with `move` or a destruction waits for it. A handler that never settles keeps the container busy, and those operations answer 409 `TENANT_BUSY`. A sync handler that returns nothing counts as over with its answer: work it leaves behind has no container, so make it async and await that work.
 
 ### 1. Input Normalization (`req.data()`)
 
@@ -3601,7 +3678,7 @@ export default {
   },
   changes: [
     {
-      method: 'PUT', // POST, PUT or DELETE
+      method: 'PUT', // POST, PUT, PATCH or DELETE
       path: '/orders/:id', // the route, as declared
       entity: 'order', // the name recorded in the change
       fields: {
@@ -4472,15 +4549,15 @@ without saying which container it acts on.
 
 | Manager | Interface | Source | Enables (native routes / features) | Key methods (non-exhaustive) |
 | :--- | :--- | :--- | :--- | :--- |
-| `userManager` | `UserManagement` | `@volcanicminds/backend/db` — or your own | All of `/auth/*` and `/users/*`; user resolution in `onRequest` | `retrieveUserByPassword`, `retrieveUserByExternalId`, `createUser`, `changePassword`, `forgotPassword`, `resetPassword`, `userConfirmation`, `isValidUser`, `isPasswordToBeChanged`, `blockUserById`, `saveMfaSecret`/`retrieveMfaSecret`/`enableMfa`/`disableMfa`, `findQuery`/`countQuery`, `isImplemented` |
+| `userManager` | `UserManagement` | `@volcanicminds/backend/db`, or your own | All of `/auth/*` and `/users/*`; user resolution in `onRequest` | `retrieveUserByPassword`, `retrieveUserByExternalId`, `createUser`, `changePassword`, `forgotPassword`, `resetPassword`, `userConfirmation`, `isValidUser`, `isPasswordToBeChanged`, `blockUserById`, `saveMfaSecret`/`retrieveMfaSecret`/`enableMfa`/`disableMfa`, `recordMfaCounter` (spends a TOTP step: `true` when it wrote, `false` when that step or a later one is already spent, and the caller refuses the code), `findQuery`/`countQuery`, `isImplemented` |
 | `tokenManager` | `TokenManagement` | `@volcanicminds/backend/db` | `/token/*` (machine-to-machine API tokens); token-subject resolution in `onRequest` | `createToken`, `retrieveTokenByExternalId`, `isValidToken`, `blockTokenById`/`unblockTokenById`, `removeTokenById`, `findQuery`/`countQuery` |
 | `trackingManager` | `TrackingManagement` | `@volcanicminds/backend/db` | The audit trail: one `change_log` table **inside each container** | `addChange`, `retrieveBy`, `sensitiveFields` |
 | `mfaManager` | `MfaManagement` | `@volcanicminds/tools` (mfa) wrapped in an adapter | TOTP setup/verify used by `/auth/mfa/*` | `generateSetup(appName, email)`, `verify(token, secret)` |
 | `transferManager` | `TransferManagement` | `@volcanicminds/tools` (transfer/TUS) | Mounts a TUS upload endpoint at `getPath()` | `getPath`, `getServer`, `handle(req,res,owner)`, `isValid`, `removeOwned(owns)`, `onUploadCreate/Finish/Terminate` |
-| `tenantManager` | `TenantManagement` | `@volcanicminds/backend/db` | Tenant resolution and `/tenants/*` | `getTenant`/`getTenantBySlug`/`listTenants`, `listActiveTenants` (every active tenant, for the loops of the framework, with no page clamp), `createTenant`, `updateTenant`, `suspendTenant`/`restoreTenant`, `softDeleteTenant`, `markTenantDestroyed`, `isImplemented` |
+| `tenantManager` | `TenantManagement` | `@volcanicminds/backend/db` | Tenant resolution and `/tenants/*` | `getTenant`/`getTenantBySlug`/`listTenants`, `listActiveTenants` (every active tenant, for the loops of the framework, with no page clamp), `createTenant`, `updateTenant` (`name` and `config` alone), `changeTenantStatus`, `suspendTenant`/`restoreTenant`, `softDeleteTenant`, `markTenantMoved`, `markTenantDestroyed`, `isImplemented` |
 | `systemUserManager` | `SystemUserManagement` | `@volcanicminds/backend/db` | `/system/auth/*` and `/system/users/*`: the platform's own identities | `retrieveSystemUserByEmail`/`ByExternalId`/`ById`, `createSystemUser`, `blockSystemUser`, `retrieveMfaSecret`, `recordMfaCounter`, `findQuery`/`countQuery` |
 | `impersonationManager` | `ImpersonationManagement` | `@volcanicminds/backend/db` | `/tenants/:id/impersonate`: a **persisted, revocable** session | `open`, `retrieveImpersonation`, `end` |
-| `destructionManager` | `DestructionManagement` | `@volcanicminds/backend/db` | The two-phase destruction of a container | `openRequest`, `findLiveRequest`, `checkCode`, `consumeRequest` |
+| `destructionManager` | `DestructionManagement` | `@volcanicminds/backend/db` | The two-phase destruction of a container | `openRequest`, `findLiveRequest`, `spendAttempt`, `checkCode`, `consumeRequest` |
 | `sessionManager` | `SessionManagement` | `@volcanicminds/backend/db` — or your own (Redis, say) | The session registry: renewal, rotation, reuse detection, logout. Without it there is **no renewal** | `openSession`, `findBySecret`, `rotate`, `revokeSession`, `revokeAllOfSubject`, `listOfSubject`, `purgeExpired` |
 
 **Gone:** `dataBaseManager`, with `synchronizeSchemas` (schemas are versioned migrations) and the
@@ -4597,8 +4674,8 @@ each becomes *functional* only when its backing manager is implemented (Part 10.
 | Notices | `GET /notices` · `POST /notices/seen` (tenant plane; a person only, 403 to a token) | `notices` cap | **yes** | `noticeManager` + the `noticeSources` (§2.8) |
 | Tenants | `GET /tenants` · `GET /tenants/:id` | `tenants:read` cap | **yes** | `tenantManager` |
 | Tenants | `POST /tenants` · `PUT /tenants/:id` · `POST /tenants/:id/suspend` · `/restore` · `DELETE /tenants/:id` | `tenants` cap | **yes** | `tenantManager` |
-| Tenants | `POST /tenants/:id/exports` · `GET /tenants/:id/exports/:package` (fresh) · `POST /tenants/import` · `POST /tenants/:id/move` | `system:admin` only | **yes** | `provider.exportContainer` + `governanceLogManager` |
-| Exports | `POST /exports` · `GET /exports/:package` (tenant plane, only with tenants, fresh) | `admin` role | **yes** | `provider.exportContainer` + `governanceLogManager` |
+| Tenants | `POST /tenants/:id/exports` (fresh) · `GET /tenants/:id/exports` · `GET /tenants/:id/exports/:package` (fresh) · `POST /tenants/import` · `POST /tenants/:id/move` | `system:admin` only | **yes** | `provider.exportContainer` + `governanceLogManager` |
+| Exports | `POST /exports` (fresh) · `GET /exports` · `GET /exports/:package` (fresh) (tenant plane, only with tenants) | `admin` role | **yes** | `provider.exportContainer` + `governanceLogManager` |
 | Tenants | `POST /tenants/:id/destruction-request` · `DELETE /tenants/:id/data` | `tenants:destroy` cap⁷ | **yes** | `destructionManager` |
 | Tenants | `POST /tenants/:id/impersonate` · `POST /tenants/impersonate/end` | `tenants:impersonate` cap | **yes** | `impersonationManager` |
 | System | `/system/auth/flow/*` (the six flow routes) · `POST /system/auth/refresh-token` · `/logout` · `/mfa/setup` · `/mfa/enable` | public / control token | varies | `systemUserManager` |
@@ -4801,8 +4878,8 @@ npx volcanic access-log --purge --tenants   # past ACCESS_LOG_RETENTION_DAYS (de
 With a `tenants` block, a second `onRequest` hook resolves the tenant of every tenant-scope route.
 The token's `tid` decides; a header or subdomain may only agree with it, and one naming another
 tenant answers `403 TENANT_MISMATCH`. A request with no token is resolved by the configured resolver
-alone, and one that declares no tenant answers `400 TENANT_REQUIRED`. An unknown or suspended tenant
-answers `404 TENANT_NOT_FOUND` (the same answer for both, so the registry cannot be probed), a control
+alone, and one that declares no tenant answers `400 TENANT_REQUIRED`. A tenant that is unknown or not
+`active` answers `404 TENANT_NOT_FOUND` (the same answer for all, so the registry cannot be probed), a control
 token on a tenant route `403 SCOPE_MISMATCH`, a token that names no tenant `401
 TOKEN_TENANT_MISSING`, and a deployment whose data layer cannot resolve tenants `503
 TENANCY_NOT_AVAILABLE`. A route that acts on the platform declares `scope: 'control'` and is not

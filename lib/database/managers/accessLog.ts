@@ -3,6 +3,7 @@ import { isIP } from 'net'
 import type { AccessEvent, AccessLogManagement, AccessLogRecord, DataHandle, SessionScope, VQuery } from '../../../types/global.js'
 import { executeCount, executeFind } from '../query/index.js'
 import { runtime, table, column } from './runtime.js'
+import { envInt } from '../env.js'
 
 //
 // The access log. One table per container, like `session`: a tenant's accesses leave with
@@ -118,9 +119,10 @@ export function createAccessLogManager(options: AccessLogOptions = {}): AccessLo
     return chosen === 'none' ? 'none' : 'truncate'
   }
   const retentionDays = (scope: SessionScope): number =>
-    positiveDays(process.env[RETENTION_ENV[scope]]) ??
-    positiveDays(scope === 'control' ? options.controlRetentionDays : options.retentionDays) ??
-    RETENTION_DEFAULTS[scope]
+    envInt(
+      RETENTION_ENV[scope],
+      positiveDays(scope === 'control' ? options.controlRetentionDays : options.retentionDays) ?? RETENTION_DEFAULTS[scope]
+    )
   const ofScope = (log: unknown, scope?: SessionScope): SQL | undefined =>
     scope ? (eq(column(log as never, 'scope'), scope) as SQL) : undefined
 

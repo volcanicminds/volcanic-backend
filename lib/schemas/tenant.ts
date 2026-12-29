@@ -1,3 +1,8 @@
+import { LOCATOR_MAX_LENGTH, SLUG_MAX_LENGTH, SLUG_PATTERN } from '../util/tenantLocator.js'
+
+// The slug names the container (`tenant_<slug>`), so its limit is what is left of the container's.
+const slug = { type: 'string', minLength: 1, maxLength: SLUG_MAX_LENGTH, pattern: SLUG_PATTERN }
+
 //
 // The provisioning body (docs/API_V5.md §6.1).
 //
@@ -12,19 +17,14 @@ export const tenantBodySchema = {
   required: ['name', 'slug', 'admin'],
   properties: {
     name: { type: 'string', minLength: 1, maxLength: 255 },
-    slug: {
-      type: 'string',
-      minLength: 1,
-      maxLength: 100,
-      pattern: '^[a-z0-9_-]+$'
-    },
+    slug,
     strategy: { type: 'string', enum: ['schema', 'container'] },
     // A container lives on a Postgres server: PGlite is a single process, so it never holds tenants.
     engine: { type: 'string', enum: ['postgres'] },
-    // A safe SQL identifier alphabet. The name is printed into every statement built
-    // for the container, so it is validated at the edge, again before it is stored,
-    // and again before it becomes a cache key. maxLength 63 = Postgres identifier limit.
-    locator: { type: 'string', minLength: 1, maxLength: 63, pattern: '^[a-zA-Z0-9_]+$' },
+    // The name is printed into every statement built for the container, so it is validated by the
+    // controller, which names what is wrong (TENANT_LOCATOR_INVALID), and again before it becomes
+    // a cache key.
+    locator: { type: 'string', minLength: 1, maxLength: LOCATOR_MAX_LENGTH },
     config: { type: 'object', additionalProperties: true },
     // A tenant whose administrator cannot log in is not provisioned, it is broken, so
     // the administrator is part of the request and not a later step.
@@ -45,12 +45,18 @@ export const tenantBodySchema = {
   }
 }
 
+// The two fields an edit writes, one at least. Any other name is refused: `propertyNames` answers
+// 400, where `additionalProperties` alone would drop the field and answer 200 to a change that was
+// not made.
+// The status has its own routes (suspend, restore, DELETE, move), which say what they do in the log.
 export const tenantUpdateBodySchema = {
   $id: 'tenantUpdateBodySchema',
   type: 'object',
+  additionalProperties: false,
+  minProperties: 1,
+  propertyNames: { enum: ['name', 'config'] },
   properties: {
     name: { type: 'string', minLength: 1, maxLength: 255 },
-    status: { type: 'string', enum: ['active', 'suspended', 'archived'] },
     config: { type: 'object' }
   }
 }
@@ -67,8 +73,8 @@ export const tenantImportBodySchema = {
     package: packageName,
     // Both default to the package's: a tenant restored next to the one it came from takes another.
     name: { type: 'string', minLength: 1, maxLength: 255 },
-    slug: { type: 'string', minLength: 1, maxLength: 100, pattern: '^[a-z0-9_-]+$' },
-    locator: { type: 'string', minLength: 1, maxLength: 63, pattern: '^[a-zA-Z0-9_]+$' },
+    slug,
+    locator: { type: 'string', minLength: 1, maxLength: LOCATOR_MAX_LENGTH },
     // Every password in a package is a placeholder: without this one nobody could enter the tenant
     // to reset the others, on a machine whose mail may not work yet.
     founderPassword: { type: 'string' }
@@ -107,7 +113,33 @@ export const tenantExportBodySchema = {
   type: 'object',
   nullable: true,
   properties: {
-    profile: { type: 'string', enum: ['client', 'operator'], description: 'client for the customer, operator for a restore' }
+    profile: { type: 'string', enum: ['client', 'operator'], description: 'client for the customer, operator for a restore' },
+    move: {
+      type: 'boolean',
+      description: 'The tenant leaves service first and stays out: the only package a move accepts. Restore makes it active again'
+    }
+  }
+}
+
+// What the export directory holds of one tenant, read from each package's manifest. The state is
+// `ready` when every file of the manifest is there with the size it records, `damaged` otherwise;
+// a package still being written is in no list.
+export const tenantPackageListSchema = {
+  $id: 'tenantPackageListSchema',
+  type: 'array',
+  items: {
+    type: 'object',
+    properties: {
+      package: { type: 'string' },
+      createdAt: { type: 'string', format: 'date-time' },
+      bytes: { type: 'integer' },
+      profile: { type: 'string', enum: ['client', 'operator'] },
+      schemaVersion: { type: ['string', 'null'] },
+      // Whose export it is: the plane that made it, or null for the one a destruction left.
+      slot: { type: ['string', 'null'] },
+      signed: { type: 'boolean' },
+      state: { type: 'string', enum: ['ready', 'damaged'] }
+    }
   }
 }
 
@@ -125,7 +157,7 @@ export const tenantResponseSchema = {
     // Which migration this container was last brought to. Null on a container that
     // predates the version, which a serializer must be able to say rather than drop.
     schemaVersion: { type: ['string', 'null'] },
-    status: { type: 'string', enum: ['active', 'suspended', 'archived', 'moved', 'destroyed'] },
+    status: { type: 'string', enum: ['active', 'suspended', 'archived', 'moving', 'moved', 'destroying', 'destroyed'] },
     // Where a `moved` tenant went, as the operator wrote it; null for every other status.
     movedTo: { type: ['string', 'null'] },
     config: { type: 'object', additionalProperties: true },

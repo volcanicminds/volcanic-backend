@@ -34,7 +34,7 @@ function store(ctx: AuthContext) {
   return {
     secretOf: (id: string) => users.retrieveMfaSecret(ctx.handle, id),
     lastStepOf: async (id: string) => (await users.retrieveUserById(ctx.handle, id))?.mfaLastUsedCounter as number | null | undefined,
-    recordStep: (id: string, counter: number) => users.updateUserById(ctx.handle, id, { mfaLastUsedCounter: counter }),
+    recordStep: (id: string, counter: number) => users.recordMfaCounter(ctx.handle, id, counter),
     save: async (id: string, secret: string) => {
       await users.saveMfaSecret(ctx.handle, id, secret)
       await users.enableMfa(ctx.handle, id)
@@ -72,12 +72,10 @@ export const totpAuthenticator: Authenticator = {
     const { valid, counter } = absoluteStep(await ctx.managers.mfaManager.verify(code, secret))
     if (!valid) return INVALID
 
-    if (pending) {
-      await keys.save(subject.id, pending)
-    } else if (isReplay(counter, await keys.lastStepOf(subject.id))) {
-      return INVALID
-    }
-    if (counter !== null) await keys.recordStep(subject.id, counter)
+    if (!pending && isReplay(counter, await keys.lastStepOf(subject.id))) return INVALID
+    // The write decides between two calls with one code, and comes before anything the code opens.
+    if (counter !== null && !(await keys.recordStep(subject.id, counter))) return INVALID
+    if (pending) await keys.save(subject.id, pending)
     return { outcome: 'success' }
   }
 }

@@ -308,11 +308,15 @@ export type DataHandle = ControlHandle | TenantHandle
  * hook and a listener on `reply.raw`, can run in the wrong order and put a tenant's
  * `search_path` back into the pool. One scope, one release, and a second call is a no-op
  * rather than a double free.
+ *
+ * The borrower is the object, not `requestId`: whoever borrows makes its own scope, and gives back
+ * that same one.
  */
 export interface DataRequestScope {
+  /** A name for the logs. Two scopes may carry the same one. */
   readonly requestId: string
   tenantId?: string
-  /** Set by the single release point: a scope is given back once. */
+  /** The core's own mark that it has given the scope back. A provider neither reads nor sets it. */
   released?: boolean
 }
 
@@ -331,8 +335,10 @@ export interface DataProvider {
    */
   tenant(tenant: Tenant, scope?: DataRequestScope): Promise<TenantHandle>
   /**
-   * Returns whatever the request borrowed. `error` is passed when the client went away
-   * mid-flight: a connection given back after an abort must be destroyed, not reused.
+   * Returns whatever the scope borrowed, every time it is called: a scope that holds nothing
+   * changes nothing. A request calls it once its response and its handler are both over. `error` is
+   * passed when the client went away mid-flight: a connection given back after an abort must be
+   * destroyed, not reused.
    */
   releaseRequestScope(scope: DataRequestScope, error?: Error): Promise<void>
   /**
@@ -359,11 +365,14 @@ export interface Tenant {
   /**
    * `destroyed` is final: the container is gone and no registry method moves the row out of it.
    * `moved` serves nothing, like `suspended`, and says where the tenant went in `movedTo`.
+   * `moving` and `destroying` serve nothing either: the last export of the container is running, or
+   * ended in a package that no request can make out of date. Only `active` is served.
    */
-  status: 'active' | 'suspended' | 'archived' | 'moved' | 'destroyed'
+  status: 'active' | 'suspended' | 'archived' | 'moving' | 'moved' | 'destroying' | 'destroyed'
   movedTo?: string | null
   schemaVersion?: string | null
   config?: Record<string, unknown>
+  updatedAt?: Date | string
 }
 
 /**
@@ -456,8 +465,11 @@ export interface TenantLifecycle {
    */
   restore?(tenant: TenantPlace, handle: TenantHandle, source: string): Promise<void>
   /**
-   * Removes what the package keeps for the tenant outside the container. Runs before the
-   * container is dropped, so a failure leaves a tenant that can still be destroyed again.
+   * Removes what the package keeps for the tenant outside the container. On a destruction it runs
+   * once the container is gone, so nothing of it can be read there. It must be idempotent and may
+   * run again: a throw leaves the tenant out of service, the other packages still run, and the
+   * next destruction calls every `destroy` once more. It also undoes a creation or a restore that
+   * failed, and there it may find only part of what `create` or `restore` writes.
    */
   destroy?(tenant: TenantPlace): Promise<void>
 }
@@ -816,6 +828,11 @@ export interface UserManagement {
   retrieveMfaSecret(ctx: DataHandle, userId: string): Promise<string | null>
   enableMfa(ctx: DataHandle, userId: string): Promise<boolean>
   disableMfa(ctx: DataHandle, userId: string): Promise<boolean>
+  /**
+   * Spends the TOTP step `counter`: writes it only over a null or a lower one, in one statement, and
+   * answers whether it wrote. False is a code already used, and the caller refuses it.
+   */
+  recordMfaCounter(ctx: DataHandle, userId: string, counter: number): Promise<boolean>
   /** Emergency reset performed by an administrator, by id — never by email (enumeration). */
   forceDisableMfa(ctx: DataHandle, userId: string): Promise<boolean>
 }
@@ -931,6 +948,11 @@ export interface DestructionManagement {
   /** Null for unknown, expired and already spent alike: none of the three is actionable. */
   findLiveRequest(ctx: ControlHandle, tenantId: string, token: string): Promise<DestructionRequest | null>
   /**
+   * Spends one of `maxAttempts` of a live request, whichever its factor, before that factor is
+   * checked; `ok` is false when none was left, and then no factor opens the request.
+   */
+  spendAttempt(ctx: ControlHandle, id: string, input: { token: string; maxAttempts: number }): Promise<{ ok: boolean; remaining: number }>
+  /**
    * Checks the emailed code of a live request. Each call spends one of `maxAttempts` before the
    * comparison, so concurrent guesses cannot share one; `remaining` is what is left after it.
    */
@@ -939,8 +961,11 @@ export interface DestructionManagement {
     id: string,
     input: { token: string; code: string; maxAttempts: number }
   ): Promise<{ ok: boolean; remaining: number }>
-  /** Spends it, and records the export that had to succeed first. Called before the drop. */
-  consumeRequest(ctx: ControlHandle, id: string, exportRef: string): Promise<DestructionRequest | null>
+  /**
+   * Spends it, and records the export that had to succeed first, or null for a container that was
+   * already gone. Called before the drop; null when it is already spent, and nothing is dropped then.
+   */
+  consumeRequest(ctx: ControlHandle, id: string, exportRef: string | null): Promise<DestructionRequest | null>
 }
 
 /** Which plane the subject of a session belongs to. */
@@ -1850,13 +1875,22 @@ export interface TenantManagement {
   getTenant(ctx: ControlHandle, id: string): Promise<Tenant | null>
   getTenantBySlug(ctx: ControlHandle, slug: string): Promise<Tenant | null>
   createTenant(ctx: ControlHandle, data: any): Promise<Tenant>
-  updateTenant(ctx: ControlHandle, id: string, data: any): Promise<Tenant | null>
+  /** Writes `name` and `config` and nothing else: every other column belongs to the operation that changes it. */
+  updateTenant(ctx: ControlHandle, id: string, data: { name?: string; config?: Record<string, unknown> }): Promise<Tenant | null>
+  /**
+   * Moves the row from one status to another, or answers null, having touched nothing, when it is
+   * not in `from`: how a tenant leaves service for its last export, and gets its status back.
+   */
+  changeTenantStatus(ctx: ControlHandle, id: string, change: { from: Tenant['status']; to: Tenant['status'] }): Promise<Tenant | null>
+  /** Like `updateTenant` and `softDeleteTenant`, false on a row in transit (`moving`, `destroying`) or destroyed. */
   suspendTenant(ctx: ControlHandle, id: string, reason?: string): Promise<boolean>
+  /** Makes the row `active` from any status but `destroyed`, a transit whose operation is gone included. */
   restoreTenant(ctx: ControlHandle, id: string): Promise<boolean>
   /** Soft-deletes the registry row only. It does NOT remove data: that is destroyContainer. */
   softDeleteTenant(ctx: ControlHandle, id: string): Promise<boolean>
-  /** Marks the row `destroyed` once its container is gone. Update, suspend, restore and soft delete leave such a row alone. */
+  /** Marks the row `moved`, only from `moving`: a package made of a tenant in service may miss what it wrote after. */
   markTenantMoved(ctx: ControlHandle, id: string, destination: string): Promise<boolean>
+  /** Marks the row `destroyed` once its container is gone. Update, suspend, restore and soft delete leave such a row alone. */
   markTenantDestroyed(ctx: ControlHandle, id: string): Promise<boolean>
 
   openContainer(tenantId: string): Promise<TenantHandle>
@@ -1888,6 +1922,7 @@ export interface SystemUserManagement {
   retrieveMfaSecret(ctx: ControlHandle, userId: string): Promise<string | null>
   enableMfa(ctx: ControlHandle, userId: string): Promise<boolean>
   disableMfa(ctx: ControlHandle, userId: string): Promise<boolean>
+  /** As `UserManagement.recordMfaCounter`, on the control plane. */
   recordMfaCounter(ctx: ControlHandle, userId: string, counter: number): Promise<boolean>
   countQuery(ctx: ControlHandle, data: VQuery): Promise<number>
   findQuery(ctx: ControlHandle, data: VQuery): Promise<VFindResult<any>>

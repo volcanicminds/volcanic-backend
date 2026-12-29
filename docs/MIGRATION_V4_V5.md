@@ -824,8 +824,9 @@ boolean, not the row as in v4: the route answers `ok` with it and rotates the id
 - A new password is refused over 72 bytes in UTF-8, and accepts spaces and letters of any alphabet
   (docs/API_V5.md §2.1).
 
-A custom `userManager` or `systemUserManager` also implements `keepingLastHolder`, and stores every
-address trimmed and lowercase (docs/MANAGERS_V5.md §3).
+A custom `userManager` or `systemUserManager` also implements `keepingLastHolder` and
+`recordMfaCounter`, which spends one TOTP step and answers whether it did, and stores every address
+trimmed and lowercase (docs/MANAGERS_V5.md §3).
 
 ## 35. The upload endpoint wants a subject
 

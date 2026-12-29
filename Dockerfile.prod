@@ -3,7 +3,7 @@ FROM node:26-bookworm-slim AS builder
 
 WORKDIR /usr/src/app
 
-# Build fallback for native modules (bcrypt) — on glibc it normally uses prebuilts
+# Build fallback for native modules (bcrypt): on glibc it normally uses prebuilts
 RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ \
     && rm -rf /var/lib/apt/lists/*
 
@@ -13,16 +13,15 @@ RUN npm ci --prefer-offline --no-audit
 COPY . .
 RUN npm run build
 
-# Keep only runtime deps, then REINSTALL the data-layer peers: the framework declares
-# them in devDependencies (needed by tests), but here they are genuinely needed at runtime.
-RUN npm prune --omit=dev \
-    && npm install --no-save --prefer-offline --no-audit \
-       typeorm@^0.3.28 pg@^8.13.0 bcrypt@^6.0.0 reflect-metadata@^0.2.2 pluralize@^8.0.0
+# Keep only what runs. The libraries of the data layer are optional peers, which the framework
+# declares among its devDependencies: scripts/runtime-peers.mjs moves them among the dependencies, so
+# the prune leaves them where `npm ci` put them, at the versions of the lockfile.
+RUN node scripts/runtime-peers.mjs && npm prune --omit=dev --no-audit
 
 # Stage 2: Production Runner
 FROM node:26-bookworm-slim
 
-LABEL version="3.0.0"
+LABEL version="5.0.0"
 LABEL description="Volcanic Backend"
 LABEL maintainer="Developers <developers@volcanicminds.com>"
 
@@ -34,7 +33,13 @@ COPY --from=builder /usr/src/app/node_modules ./node_modules
 COPY --from=builder /usr/src/app/dist ./dist
 COPY --from=builder /usr/src/app/package.json ./
 
+# The compiled entry of the framework's own test server runs from dist, and the packages of the
+# exports land under it: the one directory the process may write.
+WORKDIR /usr/src/app/dist
+RUN install -d -o node -g node -m 700 data data/exports
+
+USER node
 EXPOSE 2230
 
-# `prod` = cd dist && node server.js (compiled entry of the framework's own test server)
-CMD ["npm", "run", "prod"]
+# `node` itself, not a script of npm: the SIGTERM of `docker stop` reaches the graceful shutdown.
+CMD ["node", "server.js"]

@@ -106,6 +106,17 @@ describe('auth · the flows configuration and its loader (T-12.5)', () => {
     }
   })
 
+  it('refuses at boot a returnUrl no browser can be sent to, naming the plane', () => {
+    const withReturn = (returnUrl: unknown) =>
+      resolveAuthFlows(frameworkFlows, { control: { ...frameworkFlows.control!, returnUrl: returnUrl as string } })
+    for (const wrong of ['/login/return', 'console.acme.test/return', 'javascript:alert(1)', 'ftp://acme.test', '', 42]) {
+      expect(() => withReturn(wrong)).toThrow(/the 'control' plane has the returnUrl .* not an absolute http or https address/)
+    }
+    for (const right of ['https://console.acme.test/login/return', 'http://localhost:5173/return', undefined]) {
+      expect(withReturn(right).control.returnUrl).toBe(right)
+    }
+  })
+
   it('freezes what it hands out, and leaves the module it read untouched', () => {
     const resolved = resolveAuthFlows(frameworkFlows)
     expect(Object.isFrozen(resolved.tenant.flows[0].stages[0].anyOf)).toBe(true)
