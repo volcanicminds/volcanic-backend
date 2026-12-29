@@ -95,6 +95,21 @@ function behaviours(name: string, open: () => Promise<Migrated>) {
       expect(again).toMatchObject({ outcome: 'resolved', event: null, subject: { externalId: anna.externalId } })
     })
 
+    // What `reset_external_id_on_login` does at the end of every login, a provider's included.
+    it('finds the same account at the next login, after the one before renewed its identifier', async () => {
+      const anna = await person()
+      const identity = claims({ email: anna.email, emailVerified: true })
+      const seen = [anna.externalId]
+      for (let login = 0; login < 3; login++) {
+        // The address counts once: from the second login on, only the link can lead to the account.
+        const from: any = login === 0 ? identity : { ...identity, email: null, emailVerified: false }
+        const found: any = await resolveExternal(ctx(), provider({ linkByEmail: true, emailDomains: ['acme.test'] }), from)
+        expect([login, found.outcome, found.subject?.externalId]).toEqual([login, 'resolved', seen.at(-1)])
+        seen.push((await users.resetExternalId(db.tenant, anna.id, { from: seen.at(-1) }))!)
+      }
+      expect(new Set(seen).size).toBe(4)
+    })
+
     it('does not take one sub for another issuer', async () => {
       const anna = await person()
       const sub = `shared-${unique()}`

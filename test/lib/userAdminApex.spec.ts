@@ -2,13 +2,14 @@
 //
 // The admin apex, which is the whole authorization model of `/users`.
 //
-// Four rules protect it (docs/AUTHORIZATION_MODEL.md §6), and each one exists because of a
-// specific way an instance stops being administrable:
+// Five rules protect it (docs/AUTHORIZATION_MODEL.md §6 and docs/AUTHORIZATION_V5.md §6), and each
+// one exists because of a specific way an instance stops being administrable, or its owner's:
 //
 //   A. minting an admin needs an admin caller AND `allow_multiple_admin`
 //   B. only an admin may act on an admin subject
 //   C. the instance never drops to zero admins
 //   D. the sovereign founder cannot be demoted, renamed, deleted or blocked
+//   E. an impersonation leaves nothing that opens an account once it ends
 //
 // Exercising them matters more here than almost anywhere else: a broken authorization rule does
 // not fail, it permits; the happy path is identical, and the only observable difference is that
@@ -56,7 +57,7 @@ function request(opts: any = {}) {
   const callerRoles: string[] = opts.callerRoles ?? ['admin']
 
   const req: any = {
-    data: () => opts.data ?? {},
+    bodyData: () => opts.data ?? {},
     body: opts.data ?? {},
     params: { id: opts.targetId ?? 'u-editor', linkId: 'link-1' },
     parameters: () => ({ id: opts.targetId ?? opts.target?.id ?? 'u-editor' }),
@@ -284,6 +285,38 @@ describe('users · the admin apex (T-9.5)', () => {
       }
     })
 
+    // The fields are named by the controller: a project may replace the body schema with an open one.
+    it('writes the fields of the route and no other column, whatever the body carries', async () => {
+      setConfig({})
+      const closed = {
+        id: 'u-other',
+        externalId: 'mine',
+        isFounder: true,
+        approved: true,
+        confirmedAt: '2020-01-01T00:00:00Z',
+        resetPasswordToken: 'chosen',
+        resetPasswordTokenAt: '2099-01-01T00:00:00Z',
+        confirmationToken: 'chosen',
+        blocked: false,
+        blockedReason: 'x',
+        mfaEnabled: false,
+        mfaSecret: 'chosen',
+        usernameOptional: true,
+        passwordChangedAt: '2099-01-01T00:00:00Z'
+      }
+      const created = request({ data: { ...closed, email: 'x@acme.test', username: 'x', version: 3 } })
+      await create(created.req, created.reply)
+      expect(created.calls).toEqual([['createUser', { email: 'x@acme.test', username: 'x', confirmationTokenTtl: expect.any(Number) }]])
+
+      const updated = request({ data: { ...closed, username: 'x', password: 'Str0ng-passw0rd!' } })
+      await update(updated.req, updated.reply)
+      expect(updated.calls).toEqual([['updateUserById', EDITOR.id, { username: 'x' }]])
+
+      const mine = request({ data: { ...closed, username: 'x', email: 'y@acme.test', roles: ['admin'], version: 3 } })
+      await userController.updateCurrentUser(mine.req, mine.reply)
+      expect(mine.calls).toEqual([['updateUserById', 'u-caller', { username: 'x' }]])
+    })
+
     it('takes another spelling of the founder address as the same address', async () => {
       setConfig({})
       const { req, reply } = request({ data: { email: ` ${FOUNDER.email.toUpperCase()} ` }, targetId: FOUNDER.id })
@@ -293,8 +326,10 @@ describe('users · the admin apex (T-9.5)', () => {
   })
 
   it('answers 404 for an account that does not exist, and writes nothing', async () => {
-    for (const act of ['update', 'remove', 'block', 'unblock', 'approve'] as const) {
-      const { req, reply, calls } = request({ targetId: 'u-nobody', data: { username: 'x', reason: 'x' } })
+    setConfig({ allow_admin_change_password_users: true })
+    for (const act of ['findOne', 'update', 'remove', 'block', 'unblock', 'approve', 'resetMfaByAdmin', 'resetPasswordByAdmin'] as const) {
+      const { req, reply, calls } = request({ targetId: 'u-nobody', data: { username: 'x', reason: 'x', password: 'Str0ng-passw0rd!' } })
+      req.server.accessLogManager = { isImplemented: () => true, record: async (...args: any[]) => calls.push(args) }
       await userController[act](req, reply)
       expect([act, reply.sent.code, reply.sent.body?.code]).toEqual([act, 404, 'NOT_FOUND'])
       expect(calls).toEqual([])
@@ -307,19 +342,19 @@ describe('users · the admin apex (T-9.5)', () => {
 
       const demote = request({ callerRoles: ['admin'], targetId: ADMIN.id, data: { roles: ['editor'] }, adminCount: 1 })
       await update(demote.req, demote.reply)
-      expect(demote.reply.sent.code).toBe(403)
+      expect(demote.reply.sent).toMatchObject({ code: 409, body: { code: 'LAST_ADMIN' } })
       expect(demote.calls.length).toBe(0)
 
       const deleted = request({ callerRoles: ['admin'], targetId: ADMIN.id, adminCount: 1 })
       await remove(deleted.req, deleted.reply)
-      expect(deleted.reply.sent.code).toBe(403)
+      expect(deleted.reply.sent).toMatchObject({ code: 409, body: { code: 'LAST_ADMIN' } })
       expect(deleted.calls.length).toBe(0)
 
       // Blocking counts too: an instance whose only admin is blocked is locked out exactly as
       // thoroughly as one whose only admin was deleted.
       const blocked = request({ callerRoles: ['admin'], targetId: ADMIN.id, adminCount: 1 })
       await block(blocked.req, blocked.reply)
-      expect(blocked.reply.sent.code).toBe(403)
+      expect(blocked.reply.sent).toMatchObject({ code: 409, body: { code: 'LAST_ADMIN' } })
       expect(blocked.calls.length).toBe(0)
     })
 
@@ -407,6 +442,53 @@ describe('users · the admin apex (T-9.5)', () => {
       })
       await resetMfaByAdmin(self.req, self.reply)
       expect(self.calls[0]).toEqual(['disableMfa', FOUNDER.id])
+    })
+  })
+
+  // docs/AUTHORIZATION_V5.md §6. Whoever impersonates must be left with nothing once it ends.
+  describe('rule E · an impersonation leaves no way back in', () => {
+    const impersonation = { id: 'imp-1' }
+
+    it('is never the founder itself, on every route that writes its credentials', async () => {
+      setConfig({ allow_multiple_admin: true, allow_admin_change_password_users: true })
+      const credentials = (userRoutes as any).routes.filter((r: any) => r.method !== 'GET' && /\/(mfa|password|identities)/.test(r.path))
+      expect(credentials.length).toBeGreaterThanOrEqual(4)
+      for (const route of credentials) {
+        const [file, name] = route.handler.split('.')
+        const handler = ({ user: userController, identities: identitiesController } as any)[file][name]
+        const data = { password: 'Str0ng-passw0rd!', provider: 'corp', issuer: 'https://idp.test', subject: 's-1' }
+        const { req, calls, reply } = request({ caller: { ...FOUNDER }, targetId: FOUNDER.id, data })
+        await handler(Object.assign(req, { impersonation }), reply)
+        expect([route.handler, reply.sent.code, calls]).toEqual([route.handler, 403, []])
+      }
+    })
+
+    it('gives nobody a credential: the routes that do ask for a fresh login, which it never has', () => {
+      const giving = (userRoutes as any).routes.filter((r: any) => r.method === 'POST' && /\/(mfa|password|identities)/.test(r.path))
+      expect(giving.map((r: any) => [r.path, r.freshAuth])).toEqual([
+        ['/:id/mfa/reset', true],
+        ['/:id/password/reset', true],
+        ['/:id/identities', true]
+      ])
+    })
+
+    it('moves no address and grants no admin role (NOT_WHILE_IMPERSONATING)', async () => {
+      setConfig({ allow_multiple_admin: true })
+      for (const [act, targetId, data] of [
+        [update, EDITOR.id, { email: 'mine@acme.test' }],
+        [update, ADMIN.id, { email: 'mine@acme.test' }],
+        [update, EDITOR.id, { roles: ['editor', 'admin'] }],
+        [create, undefined, { email: 'new@acme.test', roles: ['admin'] }]
+      ] as const) {
+        const { req, calls, reply } = request({ targetId, data })
+        await act(Object.assign(req, { impersonation }), reply)
+        expect([data, reply.sent.code, reply.sent.body.code, calls]).toEqual([data, 403, 'NOT_WHILE_IMPERSONATING', []])
+      }
+
+      // The rest is the user's own work, which is what an impersonation is for.
+      const { req, calls, reply } = request({ targetId: EDITOR.id, data: { username: 'ed', email: ` ${EDITOR.email.toUpperCase()}` } })
+      await update(Object.assign(req, { impersonation }), reply)
+      expect([reply.sent.code, calls.length]).toEqual([200, 1])
     })
   })
 

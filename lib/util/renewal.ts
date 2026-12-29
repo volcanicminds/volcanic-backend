@@ -67,7 +67,7 @@ export interface RenewalContext<S = unknown> {
 /** The credential presented on this request: the cookie in cookie mode, the body in bearer mode. */
 function presented(req: FastifyRequest, plane: Plane): string | undefined {
   if (isCookieMode()) return refreshCookieOf(req, plane)
-  const body = req.data() as { refreshToken?: unknown } | undefined
+  const body = req.bodyData() as { refreshToken?: unknown } | undefined
   return typeof body?.refreshToken === 'string' ? body.refreshToken : undefined
 }
 

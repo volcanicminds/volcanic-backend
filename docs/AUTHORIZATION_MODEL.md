@@ -1,24 +1,15 @@
 # Authorization Model — Roles, Capabilities & Admin Governance
 
-> **Status: IMPLEMENTED (v4.0.1).** This document is the authoritative specification of the
-> authorization model in `@volcanicminds/backend`. It supersedes the ad-hoc `backoffice` role.
-> Complements `AUTH_FLOW_V5.md` (login *flows*); this doc is about *authorization*.
->
-> **Released in `4.0.1`** — a major, matching the breaking changes in §9.
+> **Status: implemented.** This document is the specification of roles, capabilities and admin
+> governance in `@volcanicminds/backend`. `AUTHORIZATION_V5.md` extends it to the two planes, and
+> `AUTH_FLOW_V5.md` covers the login flows.
 
 ## 1. Motivation
 
-Today the framework ships three built-in roles — `public`, `admin`, `backoffice` — but only two
-are coherent. `admin` is a well-defined universal superuser; `public` is the anonymous role.
-`backoffice`, instead, is an **accreted role**: it exists only as a scattered set of route grants
-(`GET /admin/manifest`, the whole `/token` API, and `/users/:id/block|unblock`) with no designed
-persona. It can block a user but not list users; it can fully CRUD integration tokens. It answers
-no clear question ("limited operator *of what*?") because the framework has no domain resources of
-its own.
-
-An opinionated framework must be **coherent**. The target model keeps exactly two authority
-primitives built in — **anonymous** and **superuser** — and expresses every "in-between" operator
-as a **capability** grantable to a **consumer-defined role**.
+The framework has no domain resources of its own, so a built-in operator role would answer no clear
+question ("limited operator *of what*?"). It ships two authority primitives, **anonymous** and
+**superuser**, and expresses every operator in between as a **capability** granted to a role that the
+project defines.
 
 ## 2. Roles
 
@@ -29,24 +20,18 @@ as a **capability** grantable to a **consumer-defined role**.
 | `public` | Implicit anonymous role. Routes with `roles: []` are open to everyone. |
 | `admin` | **Universal superuser.** Appended to every route's allowed roles at load (`lib/loader/router.ts`). Within a tenant, can do everything. |
 
-`backoffice` is **removed** from the built-in catalog.
-
 ### 2.2 Consumer-defined roles
 
 Any project that needs an operator role (e.g. `backoffice`, `editor`, `support`) **declares it in
-its own `config/roles.ts`** and grants it the capabilities it needs. The framework never ships a
-half-defined middle role again.
-
-> **Breaking change.** Consumers currently referencing `backoffice` must re-declare it in
-> `config/roles.ts`. Roles are merged from consumer config, so this is a one-line addition.
+its own `config/roles.ts`** and grants it the capabilities it needs. A route gated on a role nobody
+declared stops the boot (§3.5).
 
 ### 2.3 Overriding built-in roles (protected)
 
 `admin` and `public` are **protected built-ins**. A consumer's `config/roles.ts` may override
 **only their `name` and `description`** (labels); their `code` and `capabilities` are **locked**, and
-any capabilities provided for them are ignored. This requires the role loader to move from
-replace-by-`code` to a **protected merge**: a code matching a built-in → keep the built-in's `code`
-and (empty) capability set, apply only the provided labels; any **new** code → added verbatim (full
+any capabilities provided for them are ignored. The role loader does a **protected merge**: a code
+matching a built-in → keep the built-in's `code` and (empty) capability set, apply only the provided labels; any **new** code → added verbatim (full
 freedom over `code`, labels, and `capabilities`).
 
 Neither protected role can carry capabilities, by design:
@@ -187,7 +172,8 @@ may become "de facto admins" while remaining powerless against real admins.
 - The `allow_multiple_admin` guard is enforced **symmetrically** on **create**, **update** and
   **token creation**.
 - **Never zero admins.** At runtime, a delete, an update (a demotion, `confirmed: false`), a block or
-  an unregister is refused when it would leave nobody who holds `admin` **and can sign in**: a
+  an unregister is refused with 409 `LAST_ADMIN` when it would leave nobody who holds `admin` **and can
+  sign in**: a
   blocked, removed, unconfirmed or unapproved admin does not count. The manager method
   `keepingLastHolder` holds the rule: it takes an advisory lock, applies the change and counts, in one
   transaction, so two admins who remove each other at the same moment cannot both succeed. The
@@ -221,15 +207,16 @@ move it: pointed at another admin, it logs a warning and leaves the founder wher
 
 ### 6.3 Boot reconciliation (base/system schema)
 
-Runs only single-tenant with a live data-layer connection. Multi-tenant tenant admins come
-from provisioning and the system founder is seeded out-of-band, so genesis is skipped there.
+Runs without tenants, with a live data-layer connection. With a `tenants` block the admins of a tenant
+come from its provisioning, and `ADMIN_EMAIL` is a platform administrator (§7).
 
 1. `ADMIN_EMAIL` **set** → look up the user with that email:
    - **not found →** create it as `admin`. Password: `ADMIN_PASSWORD` if provided, otherwise a
      strong random one **written to stdout only** (never the structured logger, which may be
-     shipped/retained); rotation on first login is a documented follow-up, not yet enforced (§10).
-     An `ADMIN_PASSWORD` that the password rule refuses stops the boot, and nobody is created. In
-     production so does one that the samples, scripts or tests of these packages publish.
+     shipped/retained). Nothing forces its rotation at the first login (§8).
+     An `ADMIN_PASSWORD` that the password rule refuses, or an `ADMIN_EMAIL` that is not an address,
+     stops the boot, and nobody is created. In production so does a password that the samples,
+     scripts or tests of these packages publish. The founder has no `username`.
    - **found but not admin →** promote it to `admin` only while nobody holds the role; otherwise log a
      warning and promote nobody.
    - **found and admin →** no-op.
@@ -248,57 +235,23 @@ The founder (the `is_founder` row) is protected against **everyone, admins inclu
 - **email is immutable via API**;
 - **sovereign credentials:** password, MFA and the links to an identity provider change **only by the
   founder's own hand**. No other admin can reset or link them, so a co-admin cannot take the apex over.
+  An operator impersonating the founder is not its hand (docs/AUTHORIZATION_V5.md §6).
 
 ## 7. Multi-tenant
 
-- **System founder = platform apex.** `ADMIN_EMAIL` seeds the **system/base** founder only. That
-  identity is sovereign over the whole platform.
+- **The platform apex is `system:admin`.** `ADMIN_EMAIL` seeds a system user that holds it, in the
+  control plane and in no tenant (docs/AUTHORIZATION_V5.md §3).
 - **Each tenant has a founder of its own.** The admin born from provisioning (`POST /tenants`) has
   `is_founder` in its own container and the protections of §6.4 there, and nowhere else. The tenant's
   other admins follow the standard rules (never-zero-admins guard, `allow_multiple_admin`).
-- **Cross-tenant authority = impersonation (already implemented).** There is no direct cross-tenant
-  table access. The system admin manages the tenant registry (`/tenants`, `tenantContext:false`,
-  public schema) and **impersonates** into a target tenant via `POST /tenants/impersonate`, which
-  mints a **tenant-bound** token (`tid` = target tenant, `impersonator` = audit). The `tid`
-  invariant (`onRequest` rejects `token.tid !== req.tenant.id`) plus schema isolation keep every
-  data operation single-schema and tenant-bound.
+- **Cross-tenant authority is impersonation.** Nobody reads the tables of a tenant from outside it. An
+  operator who holds `tenants:impersonate` opens `POST /tenants/:id/impersonate`, a route of the
+  control plane, and gets a token of **that** tenant: `tid` names it and `imp` the record that opened
+  the session, checked at every request. The operator acts with the roles of the impersonated user
+  and with the limits of docs/AUTHORIZATION_V5.md §6.
 
-## 8. Rough edges
+## 8. Limits
 
-Found while auditing the code. The first four were **closed** in this work; the capability model
-depends on them:
-
-1. ✅ **`allow_multiple_admin` symmetry** — now enforced on create, update **and** token creation
-   (Rule A). Previously create-only.
-2. ✅ **Last-admin protection** — delete/demote/block refuse to drop the admin count to zero.
-3. ✅ **Token role backdoor** — Rule A covers tokens: no capability holder can mint an `admin` token.
-4. ✅ **Public register-as-admin** — `POST /auth/register` no longer grants `admin`; the founder is
-   provisioned from `ADMIN_EMAIL` (§6).
-
-Still open (multi-tenant, out of scope for this release):
-
-5. **System-admin detection dead branch** — `lib/api/tenants/controller/tenants.ts` checks
-   `req.user?.tenantId === 'system'`, but the `User` entity has no `tenantId`; detection effectively
-   relies on `req.tenant?.slug === 'system'`. Consolidate.
-6. **`system` tenant provisioning/doc** — the `system` tenant is recognized by slug but never
-   created by the framework; document how it is provisioned.
-
-## 9. Breaking changes & migration
-
-| Change | Impact | Migration |
-|---|---|---|
-| `backoffice` removed from built-ins | Consumers referencing it | Re-declare in `config/roles.ts` with the needed `capabilities` |
-| `/auth/register` no longer creates `admin` | Bootstrap flow | Use the `ADMIN_EMAIL` genesis (§6) |
-| `ADMIN_EMAIL` now mandatory | Startup | Set it in the environment; boot fail-fast without it |
-| `/users`, `/token`, `/admin/manifest` re-gated to capabilities | Non-admin access | Grant `users` / `tokens` / `manifest` to the consumer role |
-
-Released as **`4.0.1`** (major). A route gated on a now-undeclared role fails fast at boot (§3.5) —
-this is intentional, so the removal of `backoffice` surfaces loudly in any consumer that forgot to
-re-declare it, instead of silently disabling routes.
-
-## 10. Out of scope (later)
-
-- `users` / `tokens` capability read/write split (kept coarse for now).
-- A `tenants` capability (tenant management stays hard `[admin]` / system).
-- Forced password + MFA rotation on the founder's first login (a genesis-created password is
-  logged once; rotation is not yet enforced).
+- The `users` and `tokens` capabilities are whole: neither has a read-only half.
+- Nothing forces the founder to change, at the first login, a password that the boot generated, nor to
+  set a second factor.

@@ -80,6 +80,7 @@ every rejection that happens before a successful password verification, on both 
 | blocked user | `User blocked` | `AUTH_INVALID_CREDENTIALS`, 401 |
 | account waiting for approval (§2.5) | did not exist | `AUTH_INVALID_CREDENTIALS`, 401 |
 | email already registered | `Email already registered` | 200 with the same body as a successful registration, and no account created; every answer of `/auth/register` leaves after `AUTH_REGISTER_MIN_TIME`, so the time does not tell the two apart either |
+| username already registered | 500 | 200 as above: the account is created **without** a username, which the answer does not say, and its owner picks another with `PUT /users/me` |
 | password expired | `Password is expired` | `PASSWORD_TO_BE_CHANGED`, 403 — **stays distinct**, because it happens *after* the password verified |
 
 The routes that take a secret outside the login (`change-password`, `confirm-email`,
@@ -95,8 +96,8 @@ special character, and at most 72 bytes in UTF-8, because bcrypt ignores what fo
 letters of any alphabet are accepted.
 
 The real cause is written to the log with a distinct internal code (`AUTH_UNKNOWN_EMAIL`,
-`AUTH_BAD_PASSWORD`, `AUTH_UNCONFIRMED`, `AUTH_BLOCKED`, `AUTH_PENDING_APPROVAL`). Verified that no backoffice of ours
-depends on the distinct client messages: `volcanic-admin` contains none of those strings.
+`AUTH_BAD_PASSWORD`, `AUTH_UNCONFIRMED`, `AUTH_BLOCKED`, `AUTH_PENDING_APPROVAL`) and the `id` of the
+account, when there is one. The address that was typed is never in the log.
 
 ### 2.2 Tenant resolution for these routes
 
@@ -330,26 +331,30 @@ The refusals of a flow, with `remaining` and `retryAt` in the body where they ap
 | GET | `/users` | capability `users` | Magic Query |
 | GET | `/users/count` | capability `users` | |
 | GET | `/users/:id` | capability `users` | |
-| POST | `/users` | capability `users` | the only route, with `PUT /users/:id`, that writes `attributes` (docs/SCHEMA_V5.md §2.1). `email` is required: 400 `Email not valid`, 409 `EMAIL_ALREADY_REGISTERED` when an account holds it in any case. `password` is optional: a supplied one follows the password rule (§2.1), a missing one becomes a random secret nobody knows and the person sets theirs through `forgot-password` |
-| PUT | `/users/:id` | capability `users` | optimistic lock on `version`: mismatch → 409. `attributes` replaces the whole map. A new `email` is checked as on a creation. `blocked`, `blockedReason` and `blockedAt` are ignored: the two routes below write them |
-| DELETE | `/users/:id` | capability `users` | soft delete. An unknown id answers 404 `NOT_FOUND`, as on update, block, unblock and approve |
+| POST | `/users` | capability `users` | the only route, with `PUT /users/:id`, that writes `attributes` (docs/SCHEMA_V5.md §2.1). `email` is required: 400 `Email not valid`, 409 `EMAIL_ALREADY_REGISTERED` when an account holds it in any case. `username` is optional, 409 `USERNAME_ALREADY_REGISTERED` when it is taken; an empty one is none. `password` is optional: a supplied one follows the password rule (§2.1), a missing one becomes a random secret nobody knows and the person sets theirs through `forgot-password` |
+| PUT | `/users/:id` | capability `users` | writes `username`, `email`, `confirmed`, `roles` and `attributes`, and ignores any other field: a block, an approval, a password and a second factor have routes of their own. `version`, when sent, is the one the row had when it was read: 409 `VERSION_CONFLICT` when somebody changed it meanwhile, and nothing is written. Without it the last write wins. `attributes` replaces the whole map. A new `email` and `username` are checked as on a creation; a new address keeps `confirmed` as it is, since an administrator vouches for it, and ends the codes mailed to the one before. `confirmedAt` follows `confirmed` |
+| DELETE | `/users/:id` | capability `users` | soft delete. An unknown id answers 404 `NOT_FOUND`, as on every route of this table that names one |
 | POST | `/users/:id/block` | capability `users` | rotates the `externalId`, so the tokens already issued stop at the next request |
 | POST | `/users/:id/unblock` | capability `users` | |
 | POST | `/users/:id/approve` | capability `users` | ends the wait of an account created under `approval` (§2.5); 409 `USER_NOT_PENDING` when it was not waiting |
-| POST | `/users/:id/mfa/reset` | capability `users` | |
-| POST | `/users/:id/password/reset` | capability `users` | |
+| POST | `/users/:id/mfa/reset` | capability `users`, `freshAuth` | an `admin` only, whatever the capability |
+| POST | `/users/:id/password/reset` | capability `users`, `freshAuth` | an `admin` only, and 404 unless `options.allow_admin_change_password_users` is on |
 | GET | `/users/:id/identities` | capability `users` | the provider accounts linked to a user (docs/AUTH_FLOW_V5.md §7) |
-| POST | `/users/:id/identities` | capability `users` | links one: `{ provider, issuer, subject }`, never an address alone |
+| POST | `/users/:id/identities` | capability `users`, `freshAuth` | links one: `{ provider, issuer, subject }`, never an address alone |
 | DELETE | `/users/:id/identities/:linkId` | capability `users` | |
 | GET | `/users/me` | authenticated | |
-| PUT | `/users/me` | authenticated | `username` only: roles and attributes are an administrator's to write |
+| PUT | `/users/me` | authenticated | `username` only, 409 `USERNAME_ALREADY_REGISTERED` when it is taken: roles and attributes are an administrator's to write |
 | GET | `/users/roles` | authenticated | the role catalogue of the **current scope** |
 | GET | `/users/is-admin` | authenticated | answers for the current scope: a tenant admin is not a platform admin |
 
-Every route that writes somebody's account, the identity links included, refuses with 403 three
-things: a caller who is not an admin acting on an admin, what the founder accepts from nobody or only
-from itself (docs/AUTHORIZATION_MODEL.md §6.4), and a change that would leave nobody who holds
-`admin` and can sign in.
+Every route that writes somebody's account, the identity links included, refuses four things. With 403,
+a caller who is not an admin acting on an admin, what the founder accepts from nobody or only from
+itself (docs/AUTHORIZATION_MODEL.md §6.4), and what nobody does while impersonating
+(`NOT_WHILE_IMPERSONATING`, docs/AUTHORIZATION_V5.md §6). With 409 `LAST_ADMIN`, a change that would
+leave nobody who holds `admin` and can sign in; `POST /auth/unregister` answers the same.
+
+**A write takes its values from the body.** A key of the query string never becomes one, on any route
+of the framework, so a link cannot carry a change.
 
 ---
 
@@ -361,7 +366,7 @@ from itself (docs/AUTHORIZATION_MODEL.md §6.4), and a change that would leave n
 | GET | `/token/count` | capability `tokens` | |
 | GET | `/token/:id` | capability `tokens` | |
 | POST | `/token` | capability `tokens`, `freshAuth` | `expiresAt` is required in the body: a future date, or an explicit `null` for no expiry; a past or unreadable date is 400 `TOKEN_EXPIRY_INVALID`. The bearer carries the same expiry as `exp`, and a `null` one has none, whatever `JWT_EXPIRES_IN` says. It carries `typ: 'integration'`, the label that has it looked up among the tokens and read from the `Authorization` header only (docs/AUTHORIZATION_V5.md §5). Under tenants it carries `tid`, the tenant it was created in: no header is needed, and one naming another tenant is 403 `TENANT_MISMATCH`. The `admin` role, asked by whoever does not hold it, is 403 `TOKEN_ROLE_FORBIDDEN`. Answers with the row and `token`, the bearer: shown here once and never stored (MIGRATION §33) |
-| PUT | `/token/:id` | capability `tokens`, `freshAuth` | 403 `TOKEN_ROLE_FORBIDDEN` on a token that carries `admin`, for a caller who is not one; the removal, the block and the unblock answer the same. It changes `name`, `description` and `roles`, and nothing else: any other field is dropped, since block, removal, expiry and the bearer have routes of their own. The roles follow the rule of a creation: a code the tenant catalogue does not hold is dropped and `public` is always kept |
+| PUT | `/token/:id` | capability `tokens`, `freshAuth` | 403 `TOKEN_ROLE_FORBIDDEN` on a token that carries `admin`, for a caller who is not one; the removal, the block and the unblock answer the same. It changes `name`, `description` and `roles`, and nothing else: any other field is dropped, since block, removal, expiry and the bearer have routes of their own. `version` is a condition, as on `PUT /users/:id`: 409 `VERSION_CONFLICT`. The roles follow the rule of a creation: a code the tenant catalogue does not hold is dropped and `public` is always kept |
 | DELETE | `/token/:id` | capability `tokens` | a token removed already answers `{ ok: true }` and changes nothing |
 | POST | `/token/:id/block` | capability `tokens` | **path changed**: v4 was `/token/block/:id`. 404 for an unknown token |
 | POST | `/token/:id/unblock` | capability `tokens`, `freshAuth` | **path changed**: v4 was `/token/unblock/:id`. 404 for an unknown token |
@@ -487,7 +492,7 @@ Platform administrators authenticate on their own routes and receive a token car
 | GET | `/system/users` | capability `system-users` | |
 | POST | `/system/users` | capability `system-users`, `freshAuth` | `system:admin` among the roles is 403 `SUPERUSER_ONLY` unless the caller is a superuser (docs/AUTHORIZATION_V5.md §3). `email` and `password` are both required and checked as on `/users`: 400, or 409 `EMAIL_ALREADY_REGISTERED` |
 | GET | `/system/users/:id` | capability `system-users` | |
-| PUT | `/system/users/:id` | capability `system-users`, `freshAuth` | 403 `SUPERUSER_ONLY` for a caller who is not a superuser, when the roles grant `system:admin` or the subject holds it; 409 `LAST_SUPERUSER` when the roles take `system:admin` from the last superuser who can sign in; 409 `EMAIL_ALREADY_REGISTERED`; 404 for an unknown id |
+| PUT | `/system/users/:id` | capability `system-users`, `freshAuth` | 403 `SUPERUSER_ONLY` for a caller who is not a superuser, when the roles grant `system:admin` or the subject holds it; 409 `LAST_SUPERUSER` when the roles take `system:admin` from the last superuser who can sign in; 409 `EMAIL_ALREADY_REGISTERED`; 409 `VERSION_CONFLICT` when it names a `version` the row no longer has, as on `PUT /users/:id`; 404 for an unknown id |
 | DELETE | `/system/users/:id` | capability `system-users` | 403 `SUPERUSER_ONLY` on a superuser, for a caller who is not one; 409 `LAST_SUPERUSER` on the last one who can sign in; 404 for an unknown id |
 | POST | `/system/users/:id/block` | capability `system-users` | as DELETE |
 | POST | `/system/users/:id/unblock` | capability `system-users`, `freshAuth` | 403 and 404 as DELETE |
@@ -1059,7 +1064,8 @@ Every error body is `{ statusCode, error, code, message }`, where `code` is stab
 machine-readable and `message` is for humans. One error handler builds every body of a thrown error:
 an `onError` hook of the project observes and does not answer. With `HIDE_ERROR_DETAILS` the
 `message` is left out, and a thrown 5xx carries `INTERNAL_ERROR` in place of its own code, which
-may be a database driver's; the log has both.
+may be a database driver's; the log has both. The error of a failed statement never shows the
+statement nor its values, with details allowed too: the message says that the log has them.
 
 | Status | When |
 |---|---|
@@ -1067,7 +1073,7 @@ may be a database driver's; the log has both.
 | 401 | missing or invalid credentials, uniformly (§2.1) |
 | 403 | valid identity, insufficient scope, role or capability; expired password; a `freshAuth` route with a stale session (`STEP_UP_REQUIRED`, `STEP_UP_NOT_AVAILABLE`, §2.6) |
 | 404 | the addressed resource does not exist **in the caller's container** |
-| 409 | optimistic lock conflict, or an operation already in progress (fleet migration lock, `EXPORT_IN_PROGRESS`, `TENANT_BUSY`) |
+| 409 | a row somebody else changed meanwhile (`VERSION_CONFLICT`), a value another account holds (`EMAIL_ALREADY_REGISTERED`, `USERNAME_ALREADY_REGISTERED`), the last administrator of a plane (`LAST_ADMIN`, `LAST_SUPERUSER`), or an operation already in progress (fleet migration lock, `EXPORT_IN_PROGRESS`, `TENANT_BUSY`) |
 | 429 | rate limit, or the export quota of a tenant (`EXPORT_QUOTA_EXCEEDED`, with `Retry-After`) |
 | 500 | unexpected. Message and code hidden when `HIDE_ERROR_DETAILS` is on (`INTERNAL_ERROR`) |
 

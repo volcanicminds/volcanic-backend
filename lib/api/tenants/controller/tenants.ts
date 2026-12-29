@@ -296,7 +296,6 @@ export async function create(req: FastifyRequest, reply: FastifyReply) {
       container as never,
       {
         email: admin.email,
-        username: admin.email,
         password: admin.password,
         roles: [global.roles?.admin?.code || 'admin'],
         // TRUE by default on this route: login refuses unconfirmed users, and a tenant whose

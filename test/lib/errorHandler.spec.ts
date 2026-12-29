@@ -91,6 +91,16 @@ describe('util/errorHandler · one place answers an error', () => {
     expect((await answer('a bare string', false)).body).toMatchObject({ statusCode: 500, message: 'a bare string' })
   })
 
+  it('never shows a statement nor its values, details allowed or not', async () => {
+    const query = 'update "user" set "reset_password_token" = $1'
+    const failed = () => thrown(`Failed query: ${query}\nparams: s3cret-token`, { query, params: ['s3cret-token'] })
+    for (const hidden of [false, true]) {
+      const { body } = await answer(failed(), hidden)
+      expect(body.statusCode).toBe(500)
+      expect(JSON.stringify(body)).not.toMatch(/s3cret-token|reset_password_token/)
+    }
+  })
+
   it('withholds the message of a hidden 4xx, and never its code', async () => {
     const refused = thrown('acme is not yours', { statusCode: 409, code: 'TENANT_MISMATCH' })
     expect((await answer(refused, true)).body).toEqual({ statusCode: 409, error: 'TENANT_MISMATCH', code: 'TENANT_MISMATCH' })

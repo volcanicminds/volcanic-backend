@@ -792,12 +792,20 @@ export interface UserManagement {
    * address as a free one. An account created unconfirmed comes back with the
    * `confirmationToken` to mail, good for `data.confirmationTokenTtl` seconds (a day by default):
    * the row keeps its deadline and its SHA-256, so no later read has it.
+   *
+   * A taken username throws `USERNAME_ALREADY_REGISTERED`, unless `data.usernameOptional` is true:
+   * the account is then created without one. A taken address is told before a taken username.
    */
   createUser(ctx: DataHandle, data: any, created?: (tx: DataHandle, user: any) => Promise<void>): Promise<any>
   /**
-   * An address held by another account throws `EMAIL_ALREADY_REGISTERED`, and nothing is written. An
-   * address that really changes, compared normalized in the `UPDATE` itself, clears the pending reset
-   * code and confirmation token, both mailed to the old one. `confirmed` stays as it is.
+   * An address held by another account throws `EMAIL_ALREADY_REGISTERED`, a username
+   * `USERNAME_ALREADY_REGISTERED`, and nothing is written. An address that really changes, compared
+   * normalized in the `UPDATE` itself, clears the pending reset code and confirmation token, both
+   * mailed to the old one. `confirmed` stays as it is.
+   *
+   * `data.version`, when given, is a condition and never a value: on a row whose version is another
+   * one the update throws `VERSION_CONFLICT`. `confirmedAt` follows `confirmed` and is not taken
+   * from `data`.
    */
   updateUserById(ctx: DataHandle, id: string, data: any): Promise<any | null>
   deleteUser(ctx: DataHandle, id: string): Promise<boolean>
@@ -893,6 +901,7 @@ export interface TokenManagement {
   isValidToken(data: any): boolean
 
   createToken(ctx: DataHandle, data: any): Promise<any>
+  /** `token.version` is a condition, as in `UserManagement.updateUserById`. */
   updateTokenById(ctx: DataHandle, id: string, token: any): Promise<any | null>
   removeTokenById(ctx: DataHandle, id: string): Promise<boolean>
   resetExternalId(ctx: DataHandle, id: string): Promise<string>
@@ -2061,6 +2070,7 @@ export interface TenantManagement {
 export interface SystemUserManagement {
   isImplemented(): boolean
   createSystemUser(ctx: ControlHandle, data: any): Promise<any>
+  /** `data.version` is a condition, as in `UserManagement.updateUserById`. */
   updateSystemUserById(ctx: ControlHandle, id: string, data: any): Promise<any | null>
   deleteSystemUser(ctx: ControlHandle, id: string): Promise<boolean>
   retrieveSystemUserById(ctx: ControlHandle, id: string): Promise<any | null>

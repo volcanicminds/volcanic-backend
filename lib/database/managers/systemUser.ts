@@ -1,8 +1,8 @@
-import { eq, ne, and, isNull, sql, type SQL } from 'drizzle-orm'
+import { eq, ne, and, isNull, type SQL } from 'drizzle-orm'
 import type { SystemUserManagement, ControlHandle, VQuery } from '../../../types/global.js'
 import { executeFind, executeCount } from '../query/index.js'
 import { decryptStored, encryptUntil, decryptUntil } from '../crypto.js'
-import { control, table, column, inTransaction, type UntypedDb } from './runtime.js'
+import { control, table, column, inTransaction } from './runtime.js'
 import { firstBy } from '../prepared.js'
 import { hashPassword, ownerOf } from '../password.js'
 import { hasEmail, normalizeEmail } from '../email.js'
@@ -10,7 +10,8 @@ import { forgetAttempts } from './flowAttempts.js'
 import { renewIdentifier } from './identifier.js'
 import { keepingLastHolder } from './lastHolder.js'
 import { whereStepUnspent } from './mfaStep.js'
-import { writeMfaSecret, writingEmail } from './user.js'
+import { emailTaken, writeMfaSecret, writingUnique } from './user.js'
+import { updateVersioned } from './versioned.js'
 
 //
 // Platform identities.
@@ -42,6 +43,12 @@ export function createSystemUserManager(): SystemUserManagement {
     return await one(ctx, what, eq(column(user, field), value as never))
   }
 
+  /** The operator an address belongs to, other than `id`. */
+  const holder = async (ctx: unknown, what: string, email: string, id?: string) => {
+    const { user } = users(ctx, what)
+    return await one(ctx, what, and(hasEmail(column(user, 'email'), email), id ? ne(column(user, 'id'), id as never) : undefined))
+  }
+
   return {
     isImplemented: () => true,
 
@@ -51,17 +58,17 @@ export function createSystemUserManager(): SystemUserManagement {
       if (!email || !data.password) throw new Error('A system user needs an email and a password')
       const password = await hashPassword(String(data.password))
 
-      return await writingEmail(
+      return await writingUnique(
         ctx,
         `${NAME}.createSystemUser`,
-        async (db) => {
-          const rows = await db
+        async (tx) => {
+          const rows = await tx.db
             .insert(user)
             .values({ email, password, roles: data.roles ?? [], mfaEnabled: data.mfaEnabled ?? false })
             .returning()
           return rows[0]
         },
-        async () => await one(ctx, 'createSystemUser', hasEmail(column(user, 'email'), email))
+        async () => (await holder(ctx, 'createSystemUser', email)) && emailTaken()
       )
     },
 
@@ -73,24 +80,16 @@ export function createSystemUserManager(): SystemUserManagement {
       delete values.id
       delete values.externalId
 
-      const write = async (db: UntypedDb) => {
-        const rows = await db
-          .update(user)
-          .set({ ...values, version: sql`${column(user, 'version')} + 1` })
-          .where(eq(column(user, 'id'), id as never))
-          .returning()
-        return rows[0] ?? null
-      }
-      if (!('email' in values)) return await write(handle.db)
+      if (!('email' in values)) return await updateVersioned(handle.db, user, id, values)
 
       const email = normalizeEmail(values.email)
       if (!email) throw new Error('A system user needs an email')
       values.email = email
-      return await writingEmail(
+      return await writingUnique(
         ctx,
         `${NAME}.updateSystemUserById`,
-        write,
-        async () => await one(ctx, 'updateSystemUserById', and(hasEmail(column(user, 'email'), email), ne(column(user, 'id'), id as never)))
+        async (tx) => await updateVersioned(tx.db, user, id, values),
+        async () => (await holder(ctx, 'updateSystemUserById', email, id)) && emailTaken()
       )
     },
 

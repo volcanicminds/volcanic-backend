@@ -26,7 +26,7 @@ const data = req.data()
 // Returns a merged object of query string params and JSON body
 ```
 
-This abstraction allows you to switch HTTP methods (e.g., from `GET` to `POST` for complex search queries) without changing the controller logic.
+This abstraction allows you to switch HTTP methods (e.g., from `GET` to `POST` for complex search queries) without changing the controller logic. It is for searches: a controller that writes takes `req.bodyData()`, or a key of the query string, which no schema closes, would become a value of the row.
 
 ## 2. Using `executeFindQuery`
 

@@ -2,7 +2,7 @@ import type { FastifyInstance } from 'fastify'
 import crypto from 'crypto'
 import type { ControlHandle, DataHandle, DataProvider } from '../../types/global.js'
 import { includesRole, isFounder } from '../util/authz.js'
-import { passwordRefusal } from '../util/regexp.js'
+import { isEmail, passwordRefusal } from '../util/regexp.js'
 import { isTenancyEnabled } from '../util/tenancy.js'
 import { createUserWith } from '../util/userCreation.js'
 
@@ -74,6 +74,9 @@ const promotesNobody = (id: string, code: string) => {
   if (log?.w) log.warn(`Startup: user ${id} does not hold ${code} and others do, so ADMIN_EMAIL promotes nobody. Grant it through the API.`)
 }
 
+// The value stays out of the line: it may be a password written in the wrong variable.
+const NOT_AN_ADDRESS = 'Startup: ADMIN_EMAIL is not an email address. No login would accept it, so no administrator is created.'
+
 export interface GenesisOptions {
   // Called instead of process.exit(1) on the fail-fast path (injected by tests).
   onFatal?: (message: string) => void
@@ -122,6 +125,7 @@ export async function ensureGenesisAdmin(server: FastifyInstance, opts: GenesisO
     }
     return
   }
+  if (!isEmail(email)) return onFatal(NOT_AN_ADDRESS)
 
   const existing = await um.retrieveUserByEmail(ctx, email)
   if (existing) {
@@ -157,7 +161,6 @@ export async function ensureGenesisAdmin(server: FastifyInstance, opts: GenesisO
     ctx,
     {
       email,
-      username: email,
       password,
       roles: [adminCode],
       // The first identity on an empty container is the sovereign one, and from here on the
@@ -216,6 +219,7 @@ async function ensureGenesisSystemAdmin(
     }
     return
   }
+  if (!isEmail(email)) return onFatal(NOT_AN_ADDRESS)
 
   const existing = await sm.retrieveSystemUserByEmail(ctx, email)
   if (existing) {

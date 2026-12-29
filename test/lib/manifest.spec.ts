@@ -227,6 +227,24 @@ describe('manifest · fields, and what never leaves the server (T-9.5)', () => {
     expect(fieldOf(m, 'id', 'things').writeOnly).toBeFalsy()
   })
 
+  // `version` travels back as the condition of a write: a form has nothing to ask about it.
+  it('keeps a field its body schema declares readOnly out of what a form may write', () => {
+    const properties = { name: { type: 'string' }, version: { type: 'integer' } }
+    const m = buildManifest({
+      routes: [
+        route({ method: 'GET', path: '/things/:id', doc: { response: { 200: { $ref: 'thingRow#' } } } }),
+        route({ method: 'PUT', path: '/things/:id', doc: { body: { $ref: 'thingBody#' } } })
+      ] as any,
+      schemas: {
+        thingRow: { $id: 'thingRow', type: 'object', properties },
+        thingBody: { $id: 'thingBody', type: 'object', properties: { ...properties, version: { type: 'integer', readOnly: true } } }
+      },
+      options: {}
+    })
+    expect(fieldOf(m, 'version', 'things').readOnly).toBe(true)
+    expect(fieldOf(m, 'name', 'things').readOnly).toBeFalsy()
+  })
+
   it('honours a caller who redefines what counts as sensitive', () => {
     // A consuming project has its own secrets, and the alternative to this option is forking
     // the generator.

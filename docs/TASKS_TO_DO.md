@@ -1,7 +1,7 @@
 # volcanic-backend, piano operativo
 
-Ultimo aggiornamento: 29 dicembre 2026, chiuse la 4.2, la 4.4 e la 4.6, fatta la 4.3 tranne un punto
-e la 4.5 tranne la prova su Postgres, riaperta la 4.1, scritta la 4.7 ma non integrata;
+Ultimo aggiornamento: 29 dicembre 2026, chiuse la 4.1, la 4.2, la 4.3, la 4.4 e la 4.6, fatta la 4.5
+tranne la prova su Postgres, scritta la 4.7 ma non integrata;
 28 dicembre 2026, fase 4 dalla revisione del codice; 2 dicembre 2026, piano creato.
 
 ## Contesto
@@ -67,7 +67,7 @@ Le sigle dopo ogni passo (`AUTH-1`, `CORE-5`) sono quelle del rapporto di revisi
 pacchetto e la documentazione descrive la regola. Le modifiche allo schema riscrivono la migrazione
 che possiede la tabella.
 
-- [~] **4.1 Utenti e operatori.** Creazione, modifica, blocco e cancellazione degli account seguono
+- [x] **4.1 Utenti e operatori.** Creazione, modifica, blocco e cancellazione degli account seguono
   le stesse regole da ogni rotta. Verifica: `npm run test:lib` e `npm run test:db` verdi con i casi
   nuovi.
   - [x] AUTH-1: la registrazione assegna solo il ruolo pubblico, qualunque cosa chieda il corpo.
@@ -84,28 +84,28 @@ che possiede la tabella.
   - [x] AUTH-12 (con DATA-7): l'e-mail modificata è normalizzata come in creazione.
   - [x] AUTH-20: password oltre 72 byte rifiutate, spazi e Unicode ammessi.
   - [x] CORE-31: bloccare un operatore inesistente risponde 404.
-  - [ ] Una scrittura legge solo il corpo della richiesta, mai la query, e accetta solo i campi che la
+  - [x] Una scrittura legge solo il corpo della richiesta, mai la query, e accetta solo i campi che la
     rotta dichiara, nei due piani.
-  - [ ] Chi impersona un utente non è trattato come l'utente stesso: non gli dà credenziali, non ne
+  - [x] Chi impersona un utente non è trattato come l'utente stesso: non gli dà credenziali, non ne
     cambia l'indirizzo e non assegna il ruolo amministratore.
-  - [ ] Il collegamento a un provider segue la riga dell'account, non l'identificativo che ruota.
+  - [x] Il collegamento a un provider segue l'account anche quando il suo identificativo ruota.
   - [x] Bloccare un account chiude le sue sessioni nei due piani, e lo sblocco non le riapre.
   - [x] Cambiare l'indirizzo annulla il codice di ripristino e il segreto di conferma già inviati.
-  - [ ] Un nome utente già preso risponde 409, e la registrazione pubblica non lo rivela.
-  - [ ] Un account che non esiste risponde 404 su ogni rotta di `/users/:id`.
-  - [ ] Una modifica può dichiarare la `version` letta: se la riga è cambiata, 409.
-  - [ ] L'indirizzo del primo amministratore è verificato prima di creare un tenant e all'avvio.
-  - [ ] Togliere l'ultimo amministratore di un tenant risponde 409 con un codice, come sulla
+  - [x] Un nome utente già preso risponde 409, e la registrazione pubblica non lo rivela.
+  - [x] Un account che non esiste risponde 404 su ogni rotta di `/users/:id`.
+  - [x] Una modifica può dichiarare la `version` letta: se la riga è cambiata, 409.
+  - [x] L'indirizzo del primo amministratore è verificato prima di creare un tenant e all'avvio.
+  - [x] Togliere l'ultimo amministratore di un tenant risponde 409 con un codice, come sulla
     piattaforma.
-  - [ ] `docs/AUTHORIZATION_MODEL.md` descrive le regole in vigore.
-  - [ ] Un errore del database non mostra la sua SQL al client.
-  - 29 dicembre 2026, riaperta: una revisione indipendente, con l'applicazione avviata, ha trovato i
-    dodici punti senza sigla qui sopra. I due sul blocco e sull'indirizzo sono fatti con la 4.2; gli
-    altri dieci sono appena cominciati, niente di loro è ancora provato.
-  - 29 dicembre 2026, insieme alla 4.6: `test:lib` 863 prove verdi, `test:db` 304 (24 saltate,
-    chiedono `DATABASE_URL`), `test:migrations` 22 (19 saltate), `check-all` verde. Gli script della
-    prova danno l'esito opposto, dieci difetti piantati nel codice sono tutti colti dalle prove. Non
-    eseguiti su Postgres: la corsa fra due rimozioni e `test:e2e:mt:pg`.
+  - [x] `docs/AUTHORIZATION_MODEL.md` descrive le regole in vigore.
+  - [x] Un errore del database non mostra la sua SQL al client.
+  - 29 dicembre 2026: i dodici punti senza sigla vengono da una revisione indipendente con
+    l'applicazione avviata. `test:lib` 1.058 prove verdi, `test:db` 531 (24 saltate, chiedono
+    `DATABASE_URL`), `test:migrations` 27 (22 saltate), `check-all` verde. Gli script della revisione
+    danno l'esito opposto, i 25 difetti piantati nel codice sono tutti colti dalle prove. Non eseguiti
+    su Postgres: la corsa fra due rimozioni e `test:e2e:mt:pg`.
+  - Le rotte con cui un amministratore dà una credenziale a un altro account (ripristino della
+    password, ripristino del secondo fattore, collegamento a un provider) chiedono un accesso recente.
   - L'indice unico sull'indirizzo sta nelle migrazioni iniziali: i database locali si ricreano. Un
     `ADMIN_PASSWORD` che la regola rifiuta ferma l'avvio quando il primo amministratore va creato. Un
     progetto con un `userManager` o `systemUserManager` proprio implementa `keepingLastHolder`.
@@ -137,7 +137,7 @@ che possiede la tabella.
   - In modalità bearer chi tenta password dallo stesso indirizzo del proprietario, o da molti
     indirizzi nuovi, ne ritarda l'accesso finché dura; chi chiede codici per posta a nome di un altro
     può chiudere quella via per un po', a difesa della casella.
-- [~] **4.3 Registro delle modifiche, hook, cache e log.** Il registro vede ogni cambio di privilegi
+- [x] **4.3 Registro delle modifiche, hook, cache e log.** Il registro vede ogni cambio di privilegi
   e non conserva segreti; hook e cache rispettano l'ordine dei controlli. Verifica: `npm run
   test:lib` e `npm run test:db` verdi con i casi nuovi.
   - [x] CORE-1: il registro vede i cambi di array e di oggetti JSON, ruoli compresi.
@@ -146,8 +146,7 @@ che possiede la tabella.
   - [x] CORE-9: gli hook `onError` dei progetti vengono eseguiti.
   - [x] CORE-12: la cache si legge dopo i middleware della rotta.
   - [x] CORE-13: la chiave di cache distingue gli operatori e l'impersonazione.
-  - [~] CORE-32: livelli di log corretti, nessuna e-mail nei log, codici interni nascosti al client.
-    Restano gli indirizzi in due righe di log, un login rifiutato e una registrazione rifiutata.
+  - [x] CORE-32: livelli di log corretti, nessuna e-mail nei log, codici interni nascosti al client.
   - [x] DATA-6 (con CORE-7): il registro non conserva hash, token e segreti, nemmeno quelli di una
     riga di un'altra tabella portata dentro un campo.
   - [x] DATA-20: un solo elenco di campi riservati, dichiarato accanto alla colonna, per query,

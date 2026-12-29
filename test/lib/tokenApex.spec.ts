@@ -63,7 +63,7 @@ function request(opts: any = {}) {
   const governance = fakeGovernanceLog()
 
   const req: any = {
-    data: () => opts.data ?? {},
+    bodyData: () => opts.data ?? {},
     parameters: () => ({ id: opts.targetId ?? EXISTING.id }),
     control: { kind: 'control' },
     ...(opts.systemUser ? { systemUser: opts.systemUser } : { user: { id: 'u-admin' } }),

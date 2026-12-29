@@ -815,9 +815,14 @@ boolean, not the row as in v4: the route answers `ok` with it and rotates the id
 **What a client has to do.**
 
 - `POST /auth/unregister` takes no body: it needs a signed in person with a fresh proof (403
-  `STEP_UP_REQUIRED` otherwise, §30) and acts on that account. The founder and the last admin who can
-  sign in get 403.
-- `PUT /users/:id` ignores `blocked`, `blockedReason` and `blockedAt`: call `/block` and `/unblock`.
+  `STEP_UP_REQUIRED` otherwise, §30) and acts on that account. The founder gets 403, the last admin who
+  can sign in 409 `LAST_ADMIN`, as on the routes of `/users` that would leave nobody.
+- `PUT /users/:id` ignores `blocked`, `blockedReason` and `blockedAt`: call `/block` and `/unblock`. It
+  and `POST /users` take their values from the body alone, never from the query string, and answer 409
+  `USERNAME_ALREADY_REGISTERED` for a taken username. A form that sends back the `version` it read is
+  told of somebody else's change with 409 `VERSION_CONFLICT`.
+- `POST /users/:id/password/reset`, `/users/:id/mfa/reset` and `/users/:id/identities` need a fresh
+  proof (§30).
 - `POST /auth/register` ignores every field about roles: the account holds `public`.
 - `change-password` answers `{ ok, token }` and ends every session but the caller's, who stores the
   new access token in bearer mode (`docs/API_V5.md` §2.3).

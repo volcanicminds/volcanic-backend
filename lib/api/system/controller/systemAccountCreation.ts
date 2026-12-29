@@ -30,7 +30,7 @@ export async function get(req: FastifyRequest, reply: FastifyReply) {
 
 export async function update(req: FastifyRequest, reply: FastifyReply) {
   if (unavailable(req, reply)) return
-  const verdict = checkRule(req.data())
+  const verdict = checkRule(req.bodyData())
   if (!verdict.ok)
     return reply
       .status(400)

@@ -47,9 +47,8 @@ function fakeReply() {
 
 function fakeRequest(data: any, userManager: any) {
   return {
-    data: () => data,
-    // The flow handlers read the body itself, never the merged `data()`: a method must not be
-    // handed a password from the query string.
+    // No merged `data()`: a password must not be read from the query string.
+    bodyData: () => data,
     body: data,
     headers: {},
     control: { kind: 'control' },
@@ -297,7 +296,7 @@ describe('auth · unregister acts on whoever asks', () => {
     expect([founder.code, founder.body.message, founder.calls]).toEqual([403, 'Cannot unregister the sovereign admin', []])
 
     const last = await unregisterAs({ ...MEMBER, roles: ['admin'] }, { last: true })
-    expect([last.code, last.body.message, last.calls]).toEqual([403, 'Cannot unregister the last admin', []])
+    expect([last.code, last.body.code, last.body.message, last.calls]).toEqual([409, 'LAST_ADMIN', 'Cannot unregister the last admin', []])
   })
 })
 

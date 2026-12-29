@@ -60,7 +60,7 @@ export async function register(req: FastifyRequest, reply: FastifyReply) {
 }
 
 async function registerOnce(req: FastifyRequest, reply: FastifyReply) {
-  const { password1: password, password2, ...data } = req.data()
+  const { password1: password, password2, ...data } = req.bodyData()
 
   if (!req.server['userManager'].isImplemented()) {
     throw new Error('Not implemented')
@@ -116,6 +116,9 @@ async function registerOnce(req: FastifyRequest, reply: FastifyReply) {
       dataContext(req),
       {
         username: data.username,
+        // A username somebody holds leaves the account without one: a refusal, or an answer that
+        // differs, would tell a visitor who is here. The person sets another one once signed in.
+        usernameOptional: true,
         email: data.email,
         password,
         roles: data.roles,
@@ -131,7 +134,7 @@ async function registerOnce(req: FastifyRequest, reply: FastifyReply) {
     // Anything else — a different status, a different body, a different latency — walks a
     // list of addresses and learns which of them have accounts here. Nothing is created: the
     // identifiers are the ones the account would have had, which the error carries.
-    if (log.w) log.warn(`Registration refused (AUTH_EMAIL_TAKEN) for ${data.email}`)
+    if (log.w) log.warn('Registration refused (AUTH_EMAIL_TAKEN)')
     // Under `approval` a real registration writes an access row; this one writes its refusal, so
     // the two paths still touch the database the same number of times.
     if (data.approved === false) {
@@ -158,7 +161,8 @@ async function registerOnce(req: FastifyRequest, reply: FastifyReply) {
   // `forgot-password` does with the reset token. The response schema never carries it.
   req.confirmationToken = user.confirmationToken ?? undefined
 
-  return user
+  // The username as it was asked for, whether or not the account got it.
+  return { ...user, username: data.username }
 }
 
 /**
@@ -175,9 +179,7 @@ export async function unregister(req: FastifyRequest, reply: FastifyReply) {
   }
 
   const refused = accountActRefusal(req, user, 'unregister')
-  if (refused) {
-    return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: refused })
-  }
+  if (refused) return reply.status(403).send(refused)
 
   const users = req.server['userManager']
   try {
@@ -188,7 +190,7 @@ export async function unregister(req: FastifyRequest, reply: FastifyReply) {
     })
   } catch (err: any) {
     if (err?.code !== LAST_ROLE_HOLDER) throw err
-    return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'Cannot unregister the last admin' })
+    return reply.status(409).send(httpError(409, 'Cannot unregister the last admin', 'LAST_ADMIN'))
   }
 
   clearSessionCookies(reply, 'tenant')
@@ -196,7 +198,7 @@ export async function unregister(req: FastifyRequest, reply: FastifyReply) {
 }
 
 export async function validatePassword(req: FastifyRequest, reply: FastifyReply) {
-  const { password } = req.data()
+  const { password } = req.bodyData()
 
   if (!password) {
     return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'Password cannot be null' })
@@ -227,7 +229,7 @@ export async function changePassword(req: FastifyRequest, reply: FastifyReply) {
     return reply.status(401).send({ statusCode: 401, error: 'Unauthorized', message: 'Unauthorized' })
   }
 
-  const { email, oldPassword, newPassword1, newPassword2 } = req.data()
+  const { email, oldPassword, newPassword1, newPassword2 } = req.bodyData()
 
   if (normalizeEmail(_user.email) !== normalizeEmail(email)) {
     return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'Email not valid' })
@@ -297,7 +299,7 @@ export async function changePassword(req: FastifyRequest, reply: FastifyReply) {
 }
 
 export async function forgotPassword(req: FastifyRequest, reply: FastifyReply) {
-  const { username, email } = req.data()
+  const { username, email } = req.bodyData()
 
   if (!req.server['userManager'].isImplemented()) {
     throw new Error('Not implemented')
@@ -337,7 +339,7 @@ export async function forgotPassword(req: FastifyRequest, reply: FastifyReply) {
 }
 
 export async function confirmEmail(req: FastifyRequest, reply: FastifyReply) {
-  const { code } = req.data()
+  const { code } = req.bodyData()
 
   if (!code) {
     return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'Missing the confirm email token' })
@@ -371,7 +373,7 @@ export async function confirmEmail(req: FastifyRequest, reply: FastifyReply) {
  * the account that gets a token costs one write more.
  */
 export async function resendConfirmation(req: FastifyRequest, reply: FastifyReply) {
-  const { email } = req.data()
+  const { email } = req.bodyData()
   const users = req.server['userManager']
 
   if (!users.isImplemented()) {
@@ -388,7 +390,7 @@ export async function resendConfirmation(req: FastifyRequest, reply: FastifyRepl
 }
 
 export async function resetPassword(req: FastifyRequest, reply: FastifyReply) {
-  const { code, newPassword1, newPassword2 } = req.data()
+  const { code, newPassword1, newPassword2 } = req.bodyData()
 
   if (!req.server['userManager'].isImplemented()) {
     throw new Error('Not implemented')
@@ -582,7 +584,7 @@ export async function mfaSetup(req: FastifyRequest, reply: FastifyReply) {
  */
 export async function mfaEnable(req: FastifyRequest, reply: FastifyReply) {
   const user = req.user
-  const { token } = req.data()
+  const { token } = req.bodyData()
   const mfa_policy = tenantPolicy(req.tenantInfo)
 
   if (!user || !token) return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'Missing parameters' })

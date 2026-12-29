@@ -247,6 +247,19 @@ describe('loader/genesis — ensureGenesisAdmin', () => {
     }
   })
 
+  it('stops the boot on an ADMIN_EMAIL that is no address, without repeating it, and creates nobody', async () => {
+    process.env.ADMIN_PASSWORD = 'Given-pw-123'
+    for (const value of ['founder', 'founder@', 'Given-pw-123']) {
+      process.env.ADMIN_EMAIL = value
+      const um = fakeManager({ existing: null })
+      let fatalMsg = ''
+      await ensureGenesisAdmin(serverWith(um), { onFatal: (m: string) => (fatalMsg = m) })
+      expect(fatalMsg).toContain('ADMIN_EMAIL is not an email address')
+      expect(fatalMsg).not.toContain(value === 'founder' ? '"founder"' : value)
+      expect(um.calls.created).toBeNull()
+    }
+  })
+
   it('takes a published ADMIN_PASSWORD outside production, and one of its own in production', async () => {
     process.env.ADMIN_EMAIL = 'founder@x.com'
     process.env.ADMIN_PASSWORD = PUBLISHED[0]
@@ -258,6 +271,15 @@ describe('loader/genesis — ensureGenesisAdmin', () => {
     const deployed = fakeManager({ existing: null })
     await inProduction(() => ensureGenesisAdmin(serverWith(deployed)))
     expect(deployed.calls.created).toMatchObject({ email: 'founder@x.com' })
+  })
+
+  it('gives the founder no username, which somebody may already hold', async () => {
+    process.env.ADMIN_EMAIL = 'founder@x.com'
+    process.env.ADMIN_PASSWORD = 'Given-pw-123'
+    const um = fakeManager({ existing: null, founders: 0 })
+    await ensureGenesisAdmin(serverWith(um))
+    expect(um.calls.created.email).toBe('founder@x.com')
+    expect(um.calls.created.username ?? null).toBeNull()
   })
 })
 
@@ -320,6 +342,17 @@ describe('loader/genesis · the first platform administrator', () => {
     let fatalMsg = ''
     await inProduction(() => ensureGenesisAdmin(platform(sm), { onFatal: (m: string) => (fatalMsg = m) }))
     expect(fatalMsg).toContain('ADMIN_PASSWORD not valid: it is a published example')
+    expect(sm.calls.created).toBeNull()
+  })
+
+  it('stops the boot on an ADMIN_EMAIL that is no address, and creates nobody', async () => {
+    process.env.ADMIN_EMAIL = 'root@'
+    process.env.ADMIN_PASSWORD = 'Given-pw-123'
+    const sm = fakeSystemUsers()
+    let fatalMsg = ''
+    await ensureGenesisAdmin(platform(sm), { onFatal: (m: string) => (fatalMsg = m) })
+    expect(fatalMsg).toContain('ADMIN_EMAIL is not an email address')
+    expect(fatalMsg).not.toContain('root@')
     expect(sm.calls.created).toBeNull()
   })
 

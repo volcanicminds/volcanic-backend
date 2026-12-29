@@ -41,6 +41,8 @@ export const systemUserBodySchema = {
   properties: {
     email: { type: 'string' },
     password: { type: 'string' },
-    roles: { type: 'array', items: { type: 'string' } }
+    roles: { type: 'array', items: { type: 'string' } },
+    // As in `userBodySchema`: the condition of the update, never a value.
+    version: { type: 'integer', readOnly: true }
   }
 }

@@ -457,6 +457,7 @@ function collectFields(
     for (const [fname, ps] of Object.entries<any>(props)) {
       if (sensitiveAlways.includes(fname)) continue
       if (side === 'read' && sensitiveWriteOnly.includes(fname)) continue // never readable
+      if (side === 'write' && ps?.readOnly === true) continue // sent back as it was read, never edited
       let f = byName.get(fname)
       if (!f) {
         f = { name: fname, type: mapType(ps) }

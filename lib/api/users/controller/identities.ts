@@ -43,7 +43,7 @@ async function writableTarget(req: FastifyRequest, reply: FastifyReply): Promise
   const user = await target(req, reply)
   const refused = user && accountActRefusal(req, user, 'change the identities of')
   if (!refused) return user
-  reply.status(403).send(httpError(403, refused, 'FORBIDDEN'))
+  reply.status(403).send(refused)
   return null
 }
 

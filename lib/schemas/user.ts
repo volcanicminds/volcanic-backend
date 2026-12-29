@@ -29,7 +29,10 @@ export const userBodySchema = {
     email: { type: 'string' },
     password: { type: 'string' },
     confirmed: { type: 'boolean' },
-    confirmedAt: { type: 'string', format: 'date-time' },
+    // The version the row had when it was read: with it an update is refused (409 `VERSION_CONFLICT`)
+    // when somebody changed the row meanwhile. Never a value to write, hence `readOnly`, which keeps
+    // it out of the forms of the console.
+    version: { type: 'integer', readOnly: true },
     roles: { type: 'array', items: { type: 'string' } },
     // Read by authorization policies, so set here under `users` and never by the person: not in
     // `currentUserBodySchema`. The whole map is replaced on update.

@@ -19,7 +19,9 @@ export const tokenUpdateBodySchema = {
   properties: {
     name: { type: 'string' },
     description: { type: 'string' },
-    roles: { type: 'array', items: { type: 'string' } }
+    roles: { type: 'array', items: { type: 'string' } },
+    // As in `userBodySchema`: the condition of the update, never a value.
+    version: { type: 'integer', readOnly: true }
   }
 }
 
@@ -33,7 +35,8 @@ export const tokenSchema = {
     name: { type: 'string' },
     description: { type: 'string' },
     expiresAt: { type: 'string', format: 'date-time', nullable: true },
-    roles: { type: 'array', items: { type: 'string' } }
+    roles: { type: 'array', items: { type: 'string' } },
+    version: { type: 'number' }
   }
 }
 

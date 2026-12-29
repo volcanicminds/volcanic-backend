@@ -22,11 +22,20 @@ function defined(obj: any): Record<string, unknown> {
  *
  * The body wins because it is the payload of the request, while the query string is
  * addressing: when a caller sends both, the one they meant to send is the body. Callers that
- * need one source without the other have `queryData()` and `bodyData()`.
+ * need one source without the other have `queryData()` and `bodyData()`. A handler that writes
+ * takes `bodyData()`: the body schema closes the body alone, so a key of the query string is one
+ * nobody checked.
  */
 export function getData(req: FastifyRequest): Data {
   if (!req) return {}
   return { ...defined(req.query), ...defined(req.body) } as Data
+}
+
+/** The `fields` present in `data` and nothing else: what a route writes is named, never what it was sent. */
+export function pickFields(data: Record<string, unknown> | null | undefined, fields: readonly string[]): Record<string, any> {
+  const out: Record<string, unknown> = {}
+  for (const field of fields) if (data?.[field] !== undefined) out[field] = data[field]
+  return out
 }
 
 /** Only the query string, for a route that must not read the body. */

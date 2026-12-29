@@ -1,6 +1,8 @@
 import { FastifyReply, FastifyRequest } from 'fastify'
 import type { DataHandle } from '../../../../types/global.js'
 import { includesRole, isAboveCaller } from '../../../util/authz.js'
+import { pickFields } from '../../../util/common.js'
+import { conflictOf } from '../../../util/conflicts.js'
 import { INTEGRATION_TYP } from '../../../util/credential.js'
 import { dataContext, isPlatformRoute } from '../../../util/tenancy.js'
 import { fieldNames, governed, type GovernanceEvent } from '../../../util/governance.js'
@@ -54,7 +56,10 @@ function planeRoles(req: FastifyRequest, codes: unknown): string[] {
   return platform || known.includes(publicRole) ? known : [...known, publicRole]
 }
 
-/** The fields an update may change. Block, removal, expiry and the bearer have routes of their own. */
+// The fields a creation and an update may write, whatever the body schema lets through: a project may
+// replace the schema, and the manager writes every key it is given. Block, removal, expiry and the
+// bearer have routes of their own.
+const CREATABLE = ['name', 'description', 'roles', 'expiresAt'] as const
 const UPDATABLE = ['name', 'description', 'roles'] as const
 
 export async function count(req: FastifyRequest, _reply: FastifyReply) {
@@ -77,7 +82,7 @@ export async function findOne(req: FastifyRequest, reply: FastifyReply) {
 }
 
 export async function create(req: FastifyRequest, reply: FastifyReply) {
-  const data = req.data()
+  const data = pickFields(req.bodyData(), CREATABLE)
 
   if (!data.name) {
     return reply.status(404).send({ statusCode: 404, error: 'Not Found', message: 'Token name not valid' })
@@ -213,13 +218,13 @@ export async function issuePairingCode(req: FastifyRequest, reply: FastifyReply)
  * expired, used, and ineligible all get one answer.
  */
 export async function pair(req: FastifyRequest, reply: FastifyReply) {
-  const jwk = publicJwkOf(req.data()?.jwk)
+  const jwk = publicJwkOf(req.bodyData().jwk)
   if (!jwk) {
     return reply
       .status(400)
       .send(httpError(400, 'jwk must be the public key of the pair this machine signs its requests with: Ed25519, or P-256', 'PAIRING_KEY_INVALID'))
   }
-  const code = normalizePairingCode(req.data()?.code)
+  const code = normalizePairingCode(req.bodyData().code)
   const tokens = req.server['tokenManager']
   const sovereign = isPlatformRoute(req) ? SUPERUSER : roles.admin.code
 
@@ -275,31 +280,35 @@ export async function update(req: FastifyRequest, reply: FastifyReply) {
   }
   if (isAboveCaller(req, token)) return sovereignRefused(reply, 'Cannot modify a token with the admin role')
 
-  // A field outside the list is dropped, whatever the body schema lets through: a project may
-  // replace the schema, and the manager writes every key it is given.
-  const body = req.data() || {}
-  const data: Record<string, unknown> = {}
-  for (const field of UPDATABLE) if (body[field] !== undefined) data[field] = body[field]
+  const body = req.bodyData()
+  const data = pickFields(body, UPDATABLE)
   if (data.roles !== undefined) data.roles = planeRoles(req, data.roles)
   if (grantsSovereignty(req, data.roles)) {
     return sovereignRefused(reply, isPlatformRoute(req) ? 'A token never carries system:admin' : 'Cannot assign the admin role to a token')
   }
   // The roles are kept as they became: a grant is the change an auditor looks for first.
-  return await governedToken(
-    req,
-    (tx) => req.server['tokenManager'].updateTokenById(tx, token.id, data),
-    (row) =>
-      row && {
-        action: 'token.updated',
-        targetId: token.id,
-        detail: { requested: fieldNames(data), ...(data.roles !== undefined ? { roles: row.roles } : {}) }
-      }
-  )
+  try {
+    return await governedToken(
+      req,
+      // `version` is the condition of the write and never a value of it.
+      (tx) => req.server['tokenManager'].updateTokenById(tx, token.id, { ...data, ...pickFields(body, ['version']) }),
+      (row) =>
+        row && {
+          action: 'token.updated',
+          targetId: token.id,
+          detail: { requested: fieldNames(data), ...(data.roles !== undefined ? { roles: row.roles } : {}) }
+        }
+    )
+  } catch (err) {
+    const conflict = conflictOf(err)
+    if (!conflict) throw err
+    return reply.status(409).send(conflict)
+  }
 }
 
 export async function block(req: FastifyRequest, reply: FastifyReply) {
   const { id } = req.parameters()
-  const { reason } = req.data()
+  const { reason } = req.bodyData()
 
   const token = await req.server['tokenManager'].retrieveTokenById(dataContext(req), id)
   if (!token?.id) return reply.status(404).send()

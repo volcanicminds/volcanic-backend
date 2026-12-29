@@ -3,7 +3,7 @@ import { eq, ne, and, gte, isNull, lte, or, sql, type SQL, type Table } from 'dr
 import type { UserManagement, DataHandle, VQuery } from '../../../types/global.js'
 import { executeFind, executeCount } from '../query/index.js'
 import { encrypt, decryptStored, encryptUntil, decryptUntil } from '../crypto.js'
-import { runtime, table, column, inTransaction, type UntypedDb } from './runtime.js'
+import { runtime, table, column, inTransaction, type TransactionalHandle, type UntypedDb } from './runtime.js'
 import { firstBy } from '../prepared.js'
 import { hashPassword, ownerOf } from '../password.js'
 import { hasEmail, normalizeEmail } from '../email.js'
@@ -13,6 +13,7 @@ import { renewIdentifier } from './identifier.js'
 import { keepingLastHolder } from './lastHolder.js'
 import { whereStepUnspent } from './mfaStep.js'
 import { hashSecret } from './session.js'
+import { updateVersioned } from './versioned.js'
 
 //
 // The user manager, over Drizzle.
@@ -57,9 +58,13 @@ const justMinted = (kept: string, ttlSeconds: number): boolean =>
 // documented. It cannot be imported from there: the boundary checked in CI forbids the data
 // layer from pulling a runtime value out of the core.
 const EMAIL_TAKEN_CODE = 'EMAIL_ALREADY_REGISTERED'
+const USERNAME_TAKEN_CODE = 'USERNAME_ALREADY_REGISTERED'
 
 /** The error of a write that would give one address to two accounts, on either plane. */
 export const emailTaken = () => Object.assign(new Error('Email already registered'), { code: EMAIL_TAKEN_CODE })
+
+const usernameTaken = () => Object.assign(new Error('Username already registered'), { code: USERNAME_TAKEN_CODE })
+const isUsernameTaken = (err: unknown) => (err as { code?: unknown } | null)?.code === USERNAME_TAKEN_CODE
 
 // Postgres names a unique violation with the code 23505, and in the message. Drizzle wraps what
 // the driver throws in its own "Failed query" error, so the answer is searched down the cause
@@ -76,22 +81,26 @@ export function isUniqueViolation(err: unknown): boolean {
 }
 
 /**
- * A write that changes an address, with the collision reported as the code the callers know.
+ * A write that gives an account a value only one may hold, with the collision reported as the error
+ * `taken` returns.
+ *
+ * Which value collided is answered by asking the table and not by parsing the error, and a violation
+ * `taken` knows nothing of is rethrown as it is: a caller that reads a taken address into a broken
+ * migration is worse off than one that sees the real error.
  *
  * It has a transaction of its own because it may run inside another: nested, that is a savepoint,
- * so the violation undoes the write alone and `holder` can still ask the table who has the address.
+ * so the violation undoes the write alone and `taken`, which runs after it, still gets an answer.
  */
-export async function writingEmail<T>(
+export async function writingUnique<T>(
   ctx: unknown,
   what: string,
-  write: (db: UntypedDb) => Promise<T>,
-  holder: () => Promise<unknown>
+  write: (tx: TransactionalHandle) => Promise<T>,
+  taken: () => Promise<Error | null>
 ): Promise<T> {
   try {
-    return await inTransaction(ctx, what, async (tx) => await write(tx.db))
+    return await inTransaction(ctx, what, write)
   } catch (err) {
-    if (isUniqueViolation(err) && (await holder())) throw emailTaken()
-    throw err
+    throw (isUniqueViolation(err) && (await taken())) || err
   }
 }
 
@@ -157,6 +166,16 @@ export function createUserManager(): UserManagement {
   const spending = (user: Table, id: unknown, field: keyof typeof keptToken, token?: string) =>
     and(eq(column(user, 'id'), id as never), token === undefined ? undefined : eq(column(user, field), keptToken[field](token) as never))
 
+  /** What of `values` an account other than `id` holds already. The address is told before the username. */
+  const takenOf = async (ctx: unknown, what: string, values: Record<string, unknown>, id: string): Promise<Error | null> => {
+    const { user } = users(ctx, what)
+    const another = ne(column(user, 'id'), id as never)
+    const { email, username } = values
+    if (email && (await one(ctx, what, and(hasEmail(column(user, 'email'), email), another)))) return emailTaken()
+    if (username && (await one(ctx, what, and(eq(column(user, 'username'), username as never), another)))) return usernameTaken()
+    return null
+  }
+
   return {
     isImplemented: () => true,
 
@@ -202,9 +221,13 @@ export function createUserManager(): UserManagement {
      * carrying `EMAIL_ALREADY_REGISTERED`, which the caller turns into the same 200 a real
      * registration gets.
      *
-     * With `created`, the insert and `created` share one transaction. The lookup after a
-     * collision runs once the transaction is over: on Postgres an aborted transaction answers
-     * nothing more, and on PGlite a call on the outer handle would wait for the transaction.
+     * A username that is taken comes back as `USERNAME_ALREADY_REGISTERED`, or with
+     * `usernameOptional` the account is created without one: whoever registers alone must not
+     * learn who is here from the username either.
+     *
+     * The insert and `created` share one transaction, and the lookup after a collision runs once it
+     * is over: on Postgres an aborted transaction answers nothing more, and on PGlite a call on the
+     * outer handle would wait for the transaction.
      */
     async createUser(ctx: DataHandle, data: Record<string, unknown>, created?: (tx: DataHandle, user: unknown) => Promise<void>) {
       const { user } = users(ctx, 'createUser')
@@ -221,13 +244,13 @@ export function createUserManager(): UserManagement {
       // have had, and a registration answers with them as it does with real ones.
       const identifiers = { id: uuidv7(), externalId: uuidv7() }
 
-      const insert = async (on: unknown) => {
-        const rows = await runtime(on, 'userManager.createUser')
-          .db.insert(user)
+      const insert = async (tx: TransactionalHandle, username: unknown) => {
+        const rows = await tx.db
+          .insert(user)
           .values({
             ...identifiers,
             email,
-            username: data.username ?? null,
+            username,
             password,
             confirmed: data.confirmed ?? false,
             confirmedAt: data.confirmed ? new Date() : null,
@@ -240,25 +263,28 @@ export function createUserManager(): UserManagement {
             passwordChangedAt: new Date()
           })
           .returning()
-        return { ...rows[0], confirmationToken }
+        const row = { ...rows[0], confirmationToken }
+        await created?.(tx as unknown as DataHandle, row)
+        return row
       }
+      // An empty username is no username, or the second account without one would find it taken.
+      const username = data.username || null
+      const creating = async (name: unknown) =>
+        await writingUnique(
+          ctx,
+          `${NAME}.createUser`,
+          async (tx) => await insert(tx, name),
+          async () => {
+            const taken = await takenOf(ctx, 'createUser', { email, username: name }, identifiers.id)
+            return taken && Object.assign(taken, identifiers)
+          }
+        )
 
       try {
-        if (!created) return await insert(ctx)
-        return await inTransaction(ctx, `${NAME}.createUser`, async (tx) => {
-          const row = await insert(tx)
-          await created(tx as unknown as DataHandle, row)
-          return row
-        })
+        return await creating(username)
       } catch (err) {
-        // Which constraint fired is answered by asking the table rather than by parsing the
-        // error: if a row now holds that address, the address is why the insert failed.
-        // Anything else is rethrown as it is, because a caller that reads a taken address into
-        // a broken migration is worse off than one that sees the real error.
-        if (isUniqueViolation(err) && (await one(ctx, 'createUser', hasEmail(column(user, 'email'), email)))) {
-          throw Object.assign(emailTaken(), identifiers)
-        }
-        throw err
+        if (!data.usernameOptional || !isUsernameTaken(err)) throw err
+        return await creating(null)
       }
     },
 
@@ -268,31 +294,34 @@ export function createUserManager(): UserManagement {
       // A password never travels through a generic update: it would land unhashed.
       delete values.password
       delete values.id
+      // The date follows the state it dates.
+      delete values.confirmedAt
       if ('attributes' in values) values.attributes = attributesOf(values.attributes)
+      if ('username' in values) values.username ||= null
 
-      const write = async (db: UntypedDb) => {
-        const rows = await db
-          .update(user)
-          .set({ ...values, version: sql`${column(user, 'version')} + 1` })
-          .where(eq(column(user, 'id'), id as never))
-          .returning()
-        return rows[0] ?? null
+      if ('email' in values) {
+        const email = normalizeEmail(values.email)
+        if (!email) throw new Error('A user needs an email')
+        values.email = email
+        // What was mailed to the address the account leaves ends with it. The statement compares, so the
+        // same address saved again ends nothing, and no address read before decides.
+        for (const field of ['resetPasswordToken', 'resetPasswordTokenAt', 'confirmationToken']) {
+          values[field] = sql`case when ${hasEmail(column(user, 'email'), email)} then ${column(user, field)} end`
+        }
       }
-      if (!('email' in values)) return await write(handle.db)
+      if (values.confirmed === true) {
+        const now = new Date()
+        values.confirmedAt = sql`case when ${column(user, 'confirmed')} then ${column(user, 'confirmedAt')} else ${now.toISOString()}::timestamptz end`
+        // Spent with the wait it ends: kept, it would confirm again an account unconfirmed later.
+        values.confirmationToken = null
+      } else if (values.confirmed === false) values.confirmedAt = null
 
-      const email = normalizeEmail(values.email)
-      if (!email) throw new Error('A user needs an email')
-      values.email = email
-      // What was mailed to the address the account leaves ends with it. The statement compares, so the
-      // same address saved again ends nothing, and no address read before decides.
-      for (const field of ['resetPasswordToken', 'resetPasswordTokenAt', 'confirmationToken']) {
-        values[field] = sql`case when ${hasEmail(column(user, 'email'), email)} then ${column(user, field)} end`
-      }
-      return await writingEmail(
+      if (!values.email && !values.username) return await updateVersioned(handle.db, user, id, values)
+      return await writingUnique(
         ctx,
         `${NAME}.updateUserById`,
-        write,
-        async () => await one(ctx, 'updateUserById', and(hasEmail(column(user, 'email'), email), ne(column(user, 'id'), id as never)))
+        async (tx) => await updateVersioned(tx.db, user, id, values),
+        async () => await takenOf(ctx, 'updateUserById', values, id)
       )
     },
 

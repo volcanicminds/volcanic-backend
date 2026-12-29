@@ -21,6 +21,15 @@ export enum MfaPolicy {
  */
 export const EMAIL_ALREADY_REGISTERED = 'EMAIL_ALREADY_REGISTERED'
 
+/** The same for a username another account of the container has. A literal in the same file. */
+export const USERNAME_ALREADY_REGISTERED = 'USERNAME_ALREADY_REGISTERED'
+
+/**
+ * Code of the error an update raises when the row no longer has the `version` it was asked with. A
+ * literal for the reason above, repeated in `lib/database/managers/versioned.ts`.
+ */
+export const VERSION_CONFLICT = 'VERSION_CONFLICT'
+
 /**
  * Code of the error `keepingLastHolder` raises when a change would leave a container with nobody
  * who holds the role and can sign in. A literal for the reason above, repeated in

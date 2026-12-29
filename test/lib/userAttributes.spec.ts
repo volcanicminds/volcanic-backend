@@ -61,7 +61,7 @@ describe('users · attributes (7.4 of volcanic-rag)', () => {
     const written: any[] = []
     const req: any = {
       user: { id: 'u1' },
-      data: () => ({ username: 'me', attributes: { department: ['management'] } }),
+      bodyData: () => ({ username: 'me', attributes: { department: ['management'] } }),
       server: { userManager: { updateUserById: async (_c: any, id: string, data: any) => written.push({ id, data }) } },
       control: { kind: 'control' },
       routeOptions: { config: { tenantContext: false } }

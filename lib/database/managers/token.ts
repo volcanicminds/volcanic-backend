@@ -1,9 +1,10 @@
-import { and, eq, gt, isNull, sql } from 'drizzle-orm'
+import { and, eq, gt, isNull } from 'drizzle-orm'
 import type { TokenManagement, DataHandle, VQuery } from '../../../types/global.js'
 import { executeFind, executeCount } from '../query/index.js'
 import { runtime, table, column } from './runtime.js'
 import { firstBy } from '../prepared.js'
 import { hashToken } from './destruction.js'
+import { updateVersioned } from './versioned.js'
 
 //
 // Machine credentials. Same shape as the user manager, one difference that matters:
@@ -57,12 +58,7 @@ export function createTokenManager(): TokenManagement {
       delete values.id
       if (values.expiresAt) values.expiresAt = new Date(values.expiresAt as string)
 
-      const rows = await handle.db
-        .update(token)
-        .set({ ...values, version: sql`${column(token, 'version')} + 1` })
-        .where(eq(column(token, 'id'), id as never))
-        .returning()
-      return rows[0] ?? null
+      return await updateVersioned(handle.db, token, id, values)
     },
 
     async removeTokenById(ctx: DataHandle, id: string) {

@@ -163,7 +163,7 @@ export async function mfaSetup(req: FastifyRequest, reply: FastifyReply) {
 export async function mfaEnable(req: FastifyRequest, reply: FastifyReply) {
   if (unavailable(req, reply)) return
   const actor = req.systemUser
-  const { token } = req.data()
+  const { token } = req.bodyData()
   if (!actor) return reply.status(401).send(httpError(401, 'Unauthorized', 'UNAUTHORIZED'))
   // Same reason as the tenant plane: enrolling over an existing factor would let the session
   // alone replace the second factor it was supposed to stand behind.

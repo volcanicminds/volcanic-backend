@@ -82,7 +82,8 @@ const TENANT_METHODS = [
 const SYSTEM_USER_METHODS = [
   'createSystemUser', 'updateSystemUserById', 'deleteSystemUser', 'retrieveSystemUserById',
   'retrieveSystemUserByEmail', 'retrieveSystemUserByExternalId', 'retrieveSystemUserByPassword',
-  'resetExternalId', 'blockSystemUserById', 'unblockSystemUserById', 'keepingLastHolder', 'countQuery', 'findQuery',
+  'resetExternalId', 'blockSystemUserById', 'unblockSystemUserById', 'keepingLastHolder', 'within',
+  'countQuery', 'findQuery',
   'saveMfaEnrolment', 'retrieveMfaEnrolment', 'saveMfaSecret', 'retrieveMfaSecret', 'enableMfa', 'disableMfa', 'recordMfaCounter'
 ] as const
 

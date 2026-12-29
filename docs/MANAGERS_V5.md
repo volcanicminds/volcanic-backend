@@ -98,12 +98,16 @@ Operates on the `user` table, in the **application data** container.
 export interface UserManagement {
   isImplemented(): boolean
   isValidUser(data: unknown): boolean
+  /** Whether the password is older than `PASSWORD_EXPIRATION_DAYS`. Reads the row, asks nothing. */
+  isPasswordToBeChanged(user: User): boolean
 
   // `created`, when given, runs in the transaction that inserts the user, with that transaction as
   // its handle: a throw undoes both. Not run when the address is taken (EMAIL_ALREADY_REGISTERED).
-  // Without a password the account gets a random secret nobody knows.
+  // Without a password the account gets a random secret nobody knows. A taken username throws
+  // USERNAME_ALREADY_REGISTERED; with `usernameOptional` the account is created without one.
   createUser(ctx: DataHandle, data: NewUser, created?: (tx: DataHandle, user: User) => Promise<void>): Promise<User>
-  // An address another account holds throws EMAIL_ALREADY_REGISTERED, as on a creation.
+  // An address or a username another account holds throws as on a creation. `version` is a condition:
+  // a row that has another one throws VERSION_CONFLICT, and null still means that nobody has `id`.
   updateUserById(ctx: DataHandle, id: string, data: Partial<User>): Promise<User | null>
   deleteUser(ctx: DataHandle, id: string): Promise<boolean>            // soft delete: sets deleted_at
   /** Invalidates every token of the user, and a pending reset code. Null when nobody has `id`, or when
@@ -160,6 +164,11 @@ export interface UserManagement {
 }
 ```
 
+`updateUserById` writes the keys it is given, so the routes choose them: `username`, `email`,
+`confirmed`, `roles` and `attributes`, plus the `version`, which is compared in the `UPDATE` itself and
+never written. `confirmedAt` is derived from `confirmed`. `updateTokenById` and `updateSystemUserById`
+treat `version` the same way.
+
 `isValidUser` is asked with the row at every request and at every renewal of a session: it must
 refuse a removed user (`deletedAt`), or `deleteUser` changes nothing for the sessions already open.
 The core itself refuses a row that carries `blocked`, whatever this method answers.
@@ -199,7 +208,9 @@ resealed under a new key is written only over the value that was read.
 
 **A taken address must not be told from a free one.** The identifiers of `createUser` come from one
 generator for both outcomes: the error of a taken address carries the `id` and `externalId` the row would
-have had, and the registration answers with those. A manager of your own attaches them too.
+have had, and the registration answers with those. A manager of your own attaches them too. A taken
+username is hidden the other way: the registration passes `usernameOptional`, and the account is created
+without one.
 
 ---
 
@@ -214,6 +225,10 @@ export interface TokenManagement {
   updateTokenById(ctx: DataHandle, id: string, data: Partial<Token>): Promise<Token | null>
   removeTokenById(ctx: DataHandle, id: string): Promise<boolean>
   resetExternalId(ctx: DataHandle, id: string): Promise<string>
+  /** Keeps the hash of the code and its end on the row, in place of any code before it. */
+  setPairingCode(ctx: DataHandle, id: string, code: string, expiresAt: Date): Promise<void>
+  /** Spends a live code of a live token and returns the row of that token, or null. */
+  claimPairingCode(ctx: DataHandle, code: string): Promise<Token | null>
 
   retrieveTokenById(ctx: DataHandle, id: string): Promise<Token | null>
   retrieveTokenByExternalId(ctx: DataHandle, externalId: string): Promise<Token | null>
@@ -231,7 +246,7 @@ the manager: `POST /token` signs `expires_at` into the bearer as `exp`. `isValid
 every request with the row and is the only check on it: it must refuse a blocked token and a
 removed one (`deletedAt`), or blocking and removing change nothing for the bearer.
 
-`updateTokenById` is called with `name`, `description` and `roles` at most, the roles already
+`updateTokenById` is called with `name`, `description`, `roles` and `version` at most, the roles already
 filtered through the catalogue of the token's plane; the core drops every other field of the
 request, so a manager that writes the keys it is given writes only those.
 
@@ -316,7 +331,8 @@ export interface SystemUserManagement {
   within?<T>(ctx: ControlHandle, change: (tx: ControlHandle) => Promise<T>): Promise<T>
   countQuery(ctx: ControlHandle, data: VQuery): Promise<number>
   findQuery(ctx: ControlHandle, data: VQuery): Promise<VFindResult<SystemUser>>
-  // MFA, same four methods as UserManagement
+  // The second factor, as in UserManagement: `saveMfaEnrolment`, `retrieveMfaEnrolment`,
+  // `saveMfaSecret`, `retrieveMfaSecret`, `enableMfa`, `disableMfa` and `recordMfaCounter`.
 }
 ```
 

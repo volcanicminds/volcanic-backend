@@ -2,6 +2,8 @@ import { FastifyReply, FastifyRequest } from 'fastify'
 import type { ControlHandle, SystemUserManagement } from '../../../../types/global.js'
 import { httpError } from '../../../util/httpError.js'
 import { EMAIL_ALREADY_REGISTERED, LAST_ROLE_HOLDER } from '../../../config/constants.js'
+import { pickFields } from '../../../util/common.js'
+import { conflictOf } from '../../../util/conflicts.js'
 import { normalizeEmail } from '../../../util/email.js'
 import { isEmail, passwordRefusal } from '../../../util/regexp.js'
 import { isSystemRoleCode } from '../../../loader/roles.js'
@@ -63,10 +65,17 @@ const emailRegistered = (reply: FastifyReply) =>
 
 const errorCode = (err: unknown) => (err as { code?: unknown } | null)?.code
 
+// The fields a creation and an update may write, whatever the body schema lets through: a project may
+// replace the schema, and the manager writes every key it is given. A block, a password and a second
+// factor have routes of their own.
+const CREATABLE = ['email', 'password', 'roles'] as const
+const UPDATABLE = ['email', 'roles'] as const
+
 /**
- * Runs a write on the platform identity `id` with its governance row, and answers for the two rules
- * the data layer enforces inside it: the plane always keeps a superuser who can sign in, since only
- * a superuser could bring one back, and an address belongs to one identity. Every write on `change`
+ * Runs a write on the platform identity `id` with its governance row, and answers for the rules the
+ * data layer enforces inside it: the plane always keeps a superuser who can sign in, since only a
+ * superuser could bring one back, an address belongs to one identity, and a change made on a row
+ * somebody else changed meanwhile is refused when it names a `version`. Every write on `change`
  * goes through the handle it receives. `last` is what the refusal says of the last superuser.
  */
 async function changingAccount<T>(
@@ -82,7 +91,11 @@ async function changingAccount<T>(
   } catch (err) {
     if (errorCode(err) === LAST_ROLE_HOLDER) reply.status(409).send(httpError(409, last, 'LAST_SUPERUSER'))
     else if (errorCode(err) === EMAIL_ALREADY_REGISTERED) emailRegistered(reply)
-    else throw err
+    else {
+      const conflict = conflictOf(err)
+      if (!conflict) throw err
+      reply.status(409).send(conflict)
+    }
     return null
   }
 }
@@ -136,7 +149,7 @@ export async function findOne(req: FastifyRequest, reply: FastifyReply) {
 export async function create(req: FastifyRequest, reply: FastifyReply) {
   if (unavailable(req, reply)) return
 
-  const data = req.data()
+  const data = pickFields(req.bodyData(), CREATABLE)
   if (!isEmail(data.email)) return reply.status(400).send(httpError(400, 'Email not valid'))
   // Required here, unlike a tenant user's: the plane has no reset for its holder to set a first one.
   const refused = passwordRefusal(data.password)
@@ -165,7 +178,8 @@ export async function update(req: FastifyRequest, reply: FastifyReply) {
   if (unavailable(req, reply)) return
 
   const { id } = req.parameters()
-  const data = req.data()
+  const body = req.bodyData()
+  const data = pickFields(body, UPDATABLE)
 
   const unknown = invalidRoles(data.roles)
   if (unknown.length) {
@@ -186,7 +200,8 @@ export async function update(req: FastifyRequest, reply: FastifyReply) {
     reply,
     target.id,
     'The last superuser cannot give system:admin away',
-    (tx) => manager(req).updateSystemUserById(tx, target.id, data),
+    // `version` is the condition of the write and never a value of it.
+    (tx) => manager(req).updateSystemUserById(tx, target.id, { ...data, ...pickFields(body, ['version']) }),
     (row) =>
       row && {
         action: 'system_user.updated',
@@ -227,7 +242,7 @@ export async function block(req: FastifyRequest, reply: FastifyReply) {
   if (unavailable(req, reply)) return
 
   const { id } = req.parameters()
-  const { reason } = req.data()
+  const { reason } = req.bodyData()
   if (req.systemUser?.id === id) {
     return reply.status(409).send(httpError(409, 'A platform administrator cannot block itself', 'SELF_BLOCK'))
   }

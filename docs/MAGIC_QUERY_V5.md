@@ -344,7 +344,10 @@ string had a single non-null value, the body was discarded entirely, so a v4 log
 ending in `?x=1`, with the credentials in the body, failed with "Email not valid".
 
 Two explicit accessors exist for code that must not guess: `req.queryData()` and
-`req.bodyData()`. `req.data()` stays the default for controllers.
+`req.bodyData()`. `req.data()` is for the handlers that search; one that writes takes
+`req.bodyData()`, because a body schema closes the body alone: a key of the query string would reach the
+row without anybody having checked it. The framework's own routes follow this
+(`test/lib/writeSources.spec.ts`).
 
 ---
 

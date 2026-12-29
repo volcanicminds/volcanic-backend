@@ -12,7 +12,7 @@ import fastify from 'fastify'
 import { create, update, remove, block, unblock, resetMfa } from '../../lib/api/system/controller/systemUser.js'
 import { loadSystem } from '../../lib/loader/roles.js'
 import { EMAIL_ALREADY_REGISTERED, LAST_ROLE_HOLDER } from '../../lib/config/constants.js'
-import { getData, getParams } from '../../lib/util/common.js'
+import { getBodyData, getParams } from '../../lib/util/common.js'
 import { fakeGovernanceLog } from './fixtures/governanceLog.js'
 
 ;(global as any).log = {}
@@ -92,7 +92,7 @@ async function build(over: any = {}) {
   })
 
   server.addHook('onRequest', async (req: any) => {
-    req.data = () => getData(req)
+    req.bodyData = () => getBodyData(req)
     req.parameters = () => getParams(req)
     req.control = { kind: 'control' }
     req.systemUser = caller
@@ -316,6 +316,24 @@ describe('system users · what it refuses (T-9.5)', () => {
       [409, 'EMAIL_ALREADY_REGISTERED'],
       [409, 'EMAIL_ALREADY_REGISTERED']
     ])
+    await server.close()
+  })
+
+  it('writes the fields of the route alone, from the body alone', async () => {
+    const { server, created, updated } = await build()
+    const closed = { externalId: 'mine', blocked: false, blockedReason: 'x', mfaEnabled: false, isFounder: true }
+    const inTheUrl = 'externalId=mine&blockedReason=x&roles=system:auditor'
+
+    const email = 'new@system.test'
+    const password = 'Str0ng-passw0rd!'
+    const made = await server.inject({ method: 'POST', url: `/system/users?${inTheUrl}`, payload: { ...closed, email, password, version: 2 } })
+    expect(made.statusCode).toBe(201)
+    expect(created).toEqual([{ email, password }])
+
+    const changed = await server.inject({ method: 'PUT', url: `/system/users/${OTHER.id}?${inTheUrl}`, payload: { ...closed, email, password, version: 2 } })
+    expect(changed.statusCode).toBe(200)
+    // `version` is the condition of the write, for the manager to hold.
+    expect(updated).toEqual([{ id: OTHER.id, data: { email, version: 2 } }])
     await server.close()
   })
 

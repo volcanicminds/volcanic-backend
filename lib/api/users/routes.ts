@@ -241,9 +241,10 @@ export default {
       requireCapability: 'users',
       handler: 'user.resetMfaByAdmin',
       middlewares: ['global.isAuthenticated'],
+      freshAuth: true,
       config: {
         title: 'Reset MFA for specific user',
-        description: 'Disable MFA for a specific user (Admin only)',
+        description: 'Disable MFA for a specific user (Admin only). Needs a fresh step-up.',
         params: { $ref: 'globalParamsSchema#' },
         response: {
           200: { $ref: 'defaultResponse#' }
@@ -256,10 +257,11 @@ export default {
       requireCapability: 'users',
       handler: 'user.resetPasswordByAdmin',
       middlewares: ['global.isAuthenticated'],
+      freshAuth: true,
       config: {
         title: 'Reset password for specific user',
         description:
-          'Admin can reset password for a specific user. Requires config option allow_admin_change_password_users to be enabled.',
+          'Admin can reset password for a specific user. Requires config option allow_admin_change_password_users to be enabled, and a fresh step-up.',
         params: { $ref: 'globalParamsSchema#' },
         body: {
           type: 'object',
@@ -293,9 +295,10 @@ export default {
       requireCapability: 'users',
       handler: 'identities.create',
       middlewares: ['global.isAuthenticated'],
+      freshAuth: true,
       config: {
         title: 'Link an external identity to a user',
-        description: 'Provider, issuer and subject: never an address alone',
+        description: 'Provider, issuer and subject: never an address alone. Needs a fresh step-up.',
         params: { $ref: 'globalParamsSchema#' },
         body: { $ref: 'externalIdentityBodySchema#' },
         response: { 201: { $ref: 'externalIdentitySchema#' } }

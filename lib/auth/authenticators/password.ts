@@ -19,8 +19,9 @@ import { tenantRefusal, toSubject } from '../subjects.js'
 /** Upper bounds, not policies: a cheap guard against oversized payloads, per plane as before. */
 const MAX_PASSWORD_LENGTH = { tenant: 256, control: 128 } as const
 
-const refused = (cause: string, email: string): AuthResult => {
-  if (log.w) log.warn(`Login refused (${cause}) for ${email}`)
+/** The account is named by its id, and the address that was typed never: a log is shipped and kept. */
+const refused = (cause: string, account?: { id?: unknown } | null): AuthResult => {
+  if (log.w) log.warn(`Login refused (${cause})${account?.id ? ` for account ${account.id}` : ''}`)
   return { outcome: 'fail', reason: 'AUTH_INVALID_CREDENTIALS' }
 }
 
@@ -31,19 +32,19 @@ async function verifyTenant(ctx: AuthContext, email: string, password: string): 
     // The manager compares against a dummy hash for an unknown address, so the answer costs the
     // same either way; the lookup that tells the two apart runs on the failure path, for the log.
     const known = await users.retrieveUserByEmail(ctx.handle, email)
-    return refused(known ? 'AUTH_BAD_PASSWORD' : 'AUTH_UNKNOWN_EMAIL', email)
+    return refused(known ? 'AUTH_BAD_PASSWORD' : 'AUTH_UNKNOWN_EMAIL', known)
   }
   // Before the expiry, so a blocked or waiting account never learns that its password aged out.
   const cause = await tenantRefusal(users, user)
-  if (cause) return refused(cause, email)
+  if (cause) return refused(cause, user)
   if (users.isPasswordToBeChanged(user)) return { outcome: 'fail', reason: 'PASSWORD_TO_BE_CHANGED' }
   return { outcome: 'success', subject: toSubject('tenant', user) }
 }
 
 async function verifyControl(ctx: AuthContext, email: string, password: string): Promise<AuthResult> {
   const user = await ctx.managers.systemUserManager.retrieveSystemUserByPassword(ctx.handle as ControlHandle, email, password)
-  if (!user) return refused('AUTH_BAD_CREDENTIALS', email)
-  if (user.blocked) return refused('AUTH_BLOCKED', email)
+  if (!user) return refused('AUTH_BAD_CREDENTIALS')
+  if (user.blocked) return refused('AUTH_BLOCKED', user)
   return { outcome: 'success', subject: toSubject('control', user) }
 }
 
@@ -65,7 +66,7 @@ export const passwordAuthenticator: Authenticator = {
       (result) => result.outcome === 'fail' && result.reason === 'AUTH_INVALID_CREDENTIALS'
     )
     if (!answer.paced) return answer.result
-    if (log.w) log.warn(`Login refused (AUTH_TOO_MANY_ATTEMPTS) for ${email}`)
+    if (log.w) log.warn(`Login refused (AUTH_TOO_MANY_ATTEMPTS) on the ${ctx.plane} plane`)
     return { outcome: 'fail', reason: 'AUTH_TOO_MANY_ATTEMPTS', retryAt: answer.retryAt.toISOString() }
   }
 }

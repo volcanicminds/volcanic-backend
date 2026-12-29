@@ -67,7 +67,6 @@ function fakeReply() {
 
 function fakeRequest(input: { data?: any; params?: any; server?: any; tenantInfo?: any; user?: any }) {
   return {
-    data: () => input.data ?? {},
     bodyData: () => input.data ?? {},
     parameters: () => input.params ?? {},
     params: input.params ?? {},
@@ -347,8 +346,9 @@ describe('auth · account creation, the registration and the wait (F49, T-12.48)
       requiredRoles: ['admin', 'member']
     }
     await register(fakeRequest({ server, data: { ...body, ...forged } }), fakeReply())
-    // The lifetime of the confirmation token is the framework's own, from its configuration.
-    expect(Object.keys(created[0]).sort()).toEqual(['approved', 'confirmationTokenTtl', 'email', 'password', 'roles', 'username'])
+    // The lifetime of the confirmation token is the framework's own, from its configuration, and so is
+    // what happens when somebody holds the username.
+    expect(Object.keys(created[0]).sort()).toEqual(['approved', 'confirmationTokenTtl', 'email', 'password', 'roles', 'username', 'usernameOptional'])
     expect(created[0].confirmationTokenTtl).toBe(86_400)
     expect(created[0].roles).toEqual(['public'])
     expect(Object.keys(authRegisterBodySchema.properties)).toEqual(['username', 'email', 'password1', 'password2'])

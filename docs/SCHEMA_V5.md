@@ -72,8 +72,9 @@ version, 74 bits of `crypto.randomBytes`, variant bits set); do not add a depend
 **Timestamps carry a zone.** Postgres columns are `timestamptz`, never naive `timestamp`. This
 closes a decision that had been taken before and never migrated.
 
-**Optimistic locking.** `user` and `token` keep a `version` integer, incremented by the data
-layer on every update. An update whose `version` does not match responds `409`.
+**Optimistic locking.** `user`, `system_user` and `token` keep a `version` integer, incremented by the
+data layer on every update. An update that names another `version` than the row's writes nothing and
+responds `409 VERSION_CONFLICT`; one that names none is unconditional.
 
 ---
 
@@ -85,11 +86,11 @@ layer on every update. An update whose `version` does not match responds `409`.
 |---|---|:---:|---|---|
 | `id` | uuid | no | generated | primary key |
 | `external_id` | text | no | generated | **public** identifier: it is the JWT subject. Rotating it invalidates every token of that user (`resetExternalId`), and the rows of `external_identity` follow it |
-| `username` | text | yes | | unique per container when present |
+| `username` | text | yes | | unique per container when present; an empty one is stored as null |
 | `email` | text | no | | unique per container whatever its case, stored lowercase, trimmed |
 | `password` | text | no | | bcrypt hash at the cost of `BCRYPT_COST`, made again at the first login after that cost changes. Never selected by default (see §5) |
 | `confirmed` | boolean | no | `false` | `POST /auth/register` always creates `false`; tenant provisioning may create `true` |
-| `confirmed_at` | timestamp | yes | | |
+| `confirmed_at` | timestamp | yes | | when `confirmed` became true, null while it is false: written with it, never by a caller |
 | `approved` | boolean | no | `true` | `false` while an account created under the `approval` mode waits for an administrator (docs/API_V5.md §2.5). True by default, so existing rows and accounts an administrator creates wait for nobody |
 | `approved_at` | timestamp | yes | | when an administrator approved it; null for an account that never waited |
 | `password_changed_at` | timestamp | yes | | drives password expiry |

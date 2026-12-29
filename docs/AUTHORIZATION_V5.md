@@ -226,6 +226,16 @@ In v4 impersonation left only a claim in a token, lasted 24 hours, and its
 6. `POST /tenants/impersonate/end` revokes the record (`revoked_at`); a token whose `imp` record
    is revoked or expired is rejected even if the JWT itself is still valid.
 
+**An impersonation leaves no way back in.** It does the user's own work, with the user's roles, and
+nothing that would open an account once it has ended:
+
+- it does not change the address of any account, since an address receives the reset link, and does
+  not grant `admin`: 403 `NOT_WHILE_IMPERSONATING`;
+- it does not set a password, reset a second factor nor link an identity at a provider: those routes
+  are `freshAuth` (§10), and an impersonation token is never fresh;
+- it is never the founder itself, when the founder is who it impersonates: what the founder accepts
+  only from its own hand is refused.
+
 ---
 
 ## 7. Founder
@@ -472,8 +482,9 @@ framework marks impersonation, the factor management routes, the export and down
 both planes (§4) and the token routes of both planes that give, widen or bring back a credential
 (create, update, reissue, unblock, at `/token` and at `/system/tokens`; block and removal stay
 unmarked, so an access is taken away at once), and by the same rule the routes that create a
-system user, change one, unblock one or reset its second factor (`/system/users`), so no token
-reaches them; the flow
+system user, change one, unblock one or reset its second factor (`/system/users`), and those that give
+somebody else's account a credential (`/users/:id/password/reset`, `/users/:id/mfa/reset`, `POST
+/users/:id/identities`), so no token reaches them; the flow
 that makes a session fresh again is docs/AUTH_FLOW_V5.md §8.5.
 
 ```typescript

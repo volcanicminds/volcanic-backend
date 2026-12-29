@@ -33,7 +33,7 @@ export async function getAccountCreation(req: FastifyRequest, reply: FastifyRepl
  */
 export async function setAccountCreation(req: FastifyRequest, reply: FastifyReply) {
   if (unavailable(req, reply)) return
-  const { mode } = req.data()
+  const { mode } = req.bodyData()
   if (!isMode(mode))
     return reply.status(400).send(httpError(400, 'Write one of invite, approval, open', 'ACCOUNT_CREATION_INVALID'))
   const state = await accountCreation(req)

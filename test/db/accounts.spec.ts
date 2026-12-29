@@ -9,10 +9,11 @@
 //
 import { expect } from 'expect'
 import { eq } from 'drizzle-orm'
-import { changePassword, confirmEmail, resetPassword } from '../../lib/api/auth/controller/auth.js'
-import { create, update } from '../../lib/api/users/controller/user.js'
+import { changePassword, confirmEmail, register, resetPassword } from '../../lib/api/auth/controller/auth.js'
+import { create, update, updateCurrentUser } from '../../lib/api/users/controller/user.js'
 import { LAST_ROLE_HOLDER } from '../../lib/config/constants.js'
 import { createSystemUserManager } from '../../lib/database/managers/systemUser.js'
+import { createTokenManager } from '../../lib/database/managers/token.js'
 import { createUserManager } from '../../lib/database/managers/user.js'
 import { column, table } from '../../lib/database/managers/runtime.js'
 import { DATABASE_URL, migratedPglite, migratedPostgres, type Migrated } from './fixtures/migrated.js'
@@ -33,6 +34,7 @@ function behaviours(name: string, open: () => Promise<Migrated>) {
     this.timeout(60000)
     const users = createUserManager()
     const operators = createSystemUserManager()
+    const tokens = createTokenManager()
     let db: Migrated
     let tenant: any
     let control: any
@@ -69,7 +71,7 @@ function behaviours(name: string, open: () => Promise<Migrated>) {
         raw: { closed: false, once: () => undefined }
       }
       const req: any = (reply.request = {
-        data: () => data,
+        bodyData: () => data,
         parameters: () => ({ id: over.id }),
         user: over.user,
         hasRole: () => true,
@@ -141,6 +143,105 @@ function behaviours(name: string, open: () => Promise<Migrated>) {
       })
     })
 
+    describe('one username, one account', () => {
+      it('answers 409 through the routes that write one, and leaves the row as it is', async () => {
+        await users.createUser(tenant, { email: 'anna@acme.test', password: PASSWORD, username: 'anna' })
+        const bruno: any = await users.createUser(tenant, { email: 'bruno@acme.test', password: PASSWORD, username: 'bruno' })
+        const answers = [
+          await call(create, { email: 'carla@acme.test', username: 'anna' }),
+          await call(update, { username: 'anna' }, { id: bruno.id }),
+          await call(updateCurrentUser, { username: 'anna' }, { user: bruno })
+        ]
+        expect(answers.map(({ code, body }) => [code, body.code])).toEqual(answers.map(() => [409, 'USERNAME_ALREADY_REGISTERED']))
+        expect((await reload(bruno.id)).username).toBe('bruno')
+        expect(await users.retrieveUserByEmail(tenant, 'carla@acme.test')).toBeNull()
+        // Its own username saved again is nobody else's.
+        expect((await call(update, { username: 'bruno' }, { id: bruno.id })).code).toBe(200)
+      })
+
+      it('reads an empty one as none, so two accounts may go without', async () => {
+        const [one, two]: any[] = [
+          await users.createUser(tenant, { email: 'anna@acme.test', password: PASSWORD, username: '' }),
+          await users.createUser(tenant, { email: 'bruno@acme.test', password: PASSWORD, username: 'bruno' })
+        ]
+        await users.updateUserById(tenant, two.id, { username: '' })
+        expect([(await reload(one.id)).username, (await reload(two.id)).username]).toEqual([null, null])
+      })
+
+      it('tells a visitor nothing: the account is made without it, and the answer is the one of any registration', async () => {
+        bag.config.options.accountCreation = { allowed: ['open'], default: 'open' }
+        try {
+          await users.createUser(tenant, { email: 'anna@acme.test', password: PASSWORD, username: 'anna' })
+          const asking = (email: string, username: string) => call(register, { username, email, password1: PASSWORD, password2: PASSWORD })
+          const [taken, free, both] = [
+            await asking('new@acme.test', 'anna'),
+            await asking('other@acme.test', 'other'),
+            await asking('anna@acme.test', 'anna')
+          ]
+          // What the response schema of the route lets out.
+          const shown = ({ code, body }: any) => [code, body.username, body.email, body.roles, typeof body.id, typeof body.externalId]
+          expect(shown(taken)).toEqual([200, 'anna', 'new@acme.test', ['public'], 'string', 'string'])
+          expect(shown(free)).toEqual([200, 'other', 'other@acme.test', ['public'], 'string', 'string'])
+          expect(shown(both)).toEqual([200, 'anna', 'anna@acme.test', ['public'], 'string', 'string'])
+          expect([(await reload(taken.body.id)).username, (await reload(free.body.id)).username]).toEqual([null, 'other'])
+        } finally {
+          delete bag.config.options.accountCreation
+        }
+      })
+    })
+
+    describe('two changes of one row', () => {
+      it('refuse the one made on a version somebody changed meanwhile, on a request that names it', async () => {
+        const anna: any = await users.createUser(tenant, { email: 'anna@acme.test', password: PASSWORD, username: 'anna' })
+        const first = await call(update, { username: 'anna1', version: anna.version }, { id: anna.id })
+        expect([first.code, first.body.version]).toEqual([200, anna.version + 1])
+        for (const values of [{ username: 'anna2' }, { email: 'anna2@acme.test' }, { roles: ['public'] }]) {
+          const late = await call(update, { ...values, version: anna.version }, { id: anna.id })
+          expect([values, late.code, late.body.code]).toEqual([values, 409, 'VERSION_CONFLICT'])
+        }
+        expect(await reload(anna.id)).toMatchObject({ username: 'anna1', email: 'anna@acme.test', version: anna.version + 1 })
+
+        // Without one, the last word wins.
+        expect((await call(update, { username: 'anna3' }, { id: anna.id })).body.version).toBe(anna.version + 2)
+      })
+
+      it('are told apart from a row that is not there, on accounts, operators and tokens', async () => {
+        const nobody = '01890000-0000-7000-8000-000000000000'
+        const ops: any = await operators.createSystemUser(control, { email: 'ops@system.test', password: PASSWORD, roles: [] })
+        const ci: any = await tokens.createToken(tenant, { name: 'ci' })
+        const platform: any = await tokens.createToken(control, { name: 'platform' })
+        const anna: any = await users.createUser(tenant, { email: 'anna@acme.test', password: PASSWORD })
+        const updates: Array<[string, any, (id: string, values: any) => Promise<any>]> = [
+          ['users', anna, (id, values) => users.updateUserById(tenant, id, { username: 'x', ...values })],
+          ['operators', ops, (id, values) => operators.updateSystemUserById(control, id, { roles: ['system:auditor'], ...values })],
+          ['tokens', ci, (id, values) => tokens.updateTokenById(tenant, id, { description: 'x', ...values })],
+          ['tokens of the platform', platform, (id, values) => tokens.updateTokenById(control, id, { description: 'x', ...values })]
+        ]
+        for (const [what, row, change] of updates) {
+          expect([what, (await change(row.id, { version: row.version }))?.version]).toEqual([what, row.version + 1])
+          expect([what, await codeOf(change(row.id, { version: row.version }))]).toEqual([what, 'VERSION_CONFLICT'])
+          expect([what, (await change(nobody, { version: 1 })) ?? null]).toEqual([what, null])
+          // Compared as it came, a text would be a condition nobody asked for.
+          await expect(change(row.id, { version: String(row.version + 1) })).rejects.toThrow('The version of a row is an integer')
+        }
+      })
+    })
+
+    it('dates a confirmation when it happens, and undates it with it', async () => {
+      const anna: any = await users.createUser(tenant, { email: 'anna@acme.test', password: PASSWORD })
+      const forged = '2001-01-01T00:00:00Z'
+      const change = async (values: any) => (await users.updateUserById(tenant, anna.id, values), await reload(anna.id))
+
+      const asked = Date.now()
+      const confirmed = await change({ confirmed: true, confirmedAt: forged })
+      expect(new Date(confirmed.confirmedAt).getTime()).toBeGreaterThanOrEqual(asked)
+      expect(confirmed.confirmationToken).toBeNull()
+      // Saving a form that sends it back dates nothing again.
+      expect((await change({ confirmed: true })).confirmedAt).toEqual(confirmed.confirmedAt)
+      expect((await change({ confirmedAt: forged })).confirmedAt).toEqual(confirmed.confirmedAt)
+      expect(await change({ confirmed: false })).toMatchObject({ confirmed: false, confirmedAt: null })
+    })
+
     describe('an account created without a password', () => {
       it('gets a secret nobody knows, and never the text of a missing one', async () => {
         const { code, body } = await call(create, { email: 'anna@acme.test' })
@@ -164,9 +265,9 @@ function behaviours(name: string, open: () => Promise<Migrated>) {
         expect(await codeOf(remove(last))).toBe(LAST_ROLE_HOLDER)
         expect(await codeOf(users.keepingLastHolder(tenant, last, 'admin', async (tx) => await users.blockUserById(tx, last, 'x')))).toBe(LAST_ROLE_HOLDER)
         const demoted = await call(update, { roles: ['public'] }, { id: last })
-        expect([demoted.code, demoted.body.message]).toEqual([403, 'Cannot demote the last admin'])
+        expect([demoted.code, demoted.body.code, demoted.body.message]).toEqual([409, 'LAST_ADMIN', 'Cannot demote the last admin'])
         const unconfirmed = await call(update, { confirmed: false }, { id: last })
-        expect([unconfirmed.code, unconfirmed.body.message]).toEqual([403, 'Cannot unconfirm the last admin'])
+        expect([unconfirmed.code, unconfirmed.body.code, unconfirmed.body.message]).toEqual([409, 'LAST_ADMIN', 'Cannot unconfirm the last admin'])
 
         // Every refusal undid its change.
         expect(await reload(last)).toMatchObject({ roles: ['admin'], blocked: false, confirmed: true })

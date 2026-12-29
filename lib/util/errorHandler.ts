@@ -5,7 +5,14 @@ import { levelOf, withoutQuery } from './logger.js'
 import yn from './yn.js'
 
 type Described = { statusCode?: number; status?: number; error?: string }
-type Thrown = Described & { code?: unknown; name?: string; message?: string; err?: Described }
+type Thrown = Described & { code?: unknown; name?: string; message?: string; query?: unknown; err?: Described }
+
+/**
+ * What the client may read of the message, when details are not hidden. The error of a failed
+ * statement (it carries the `query`) has the SQL and its parameters for a message, a password hash
+ * or somebody else's address among them, and no environment is a reason to answer with those.
+ */
+const readable = (thrown: Thrown) => (typeof thrown.query === 'string' ? 'A database statement failed: the log says which' : thrown.message)
 
 /**
  * Turns what a request threw into its answer. The one place that does: an `onError` hook observes
@@ -33,6 +40,6 @@ export function errorHandler(error: unknown, req: FastifyRequest, reply: Fastify
   const body: HttpErrorBody =
     hide && statusCode >= 500
       ? { ...httpError(statusCode, undefined, 'INTERNAL_ERROR'), error: STATUS_CODES[statusCode] ?? 'Error' }
-      : { statusCode, error: name, ...(code ? { code } : {}), ...(!hide && thrown.message ? { message: thrown.message } : {}) }
+      : { statusCode, error: name, ...(code ? { code } : {}), ...(!hide && thrown.message ? { message: readable(thrown) } : {}) }
   return reply.code(statusCode).send(body)
 }

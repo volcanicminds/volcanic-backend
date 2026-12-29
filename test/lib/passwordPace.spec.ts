@@ -316,7 +316,7 @@ describe('auth · the password method keeps the pace', () => {
   function world(known: boolean) {
     const email = `p${Math.random().toString(36).slice(2)}@x.test`
     let reads = 0
-    const user = { externalId: 'x-1', email, password: 'hash', roles: [], blocked: false }
+    const user = { id: 'row-1', externalId: 'x-1', email, password: 'hash', roles: [], blocked: false }
     const userManager = {
       retrieveUserByPassword: async (_c: unknown, _e: string, password: string) => (reads++, known && password === 'Right1!x' ? user : null),
       retrieveUserByEmail: async () => (known ? user : null),
@@ -324,8 +324,29 @@ describe('auth · the password method keeps the pace', () => {
       isPasswordToBeChanged: () => false
     }
     const ctx = { plane: 'tenant', handle: {}, tenant: null, managers: { userManager } } as any
-    return { login: (password: string) => passwordAuthenticator.verify(ctx, { email, password }), reads: () => reads }
+    return { email, login: (password: string) => passwordAuthenticator.verify(ctx, { email, password }), reads: () => reads }
   }
+
+  // People type a password in the wrong box, and the log outlives the account.
+  it('writes in the log the account that was refused, and never the address that was typed', async () => {
+    const saved = (global as any).log
+    const lines: string[] = []
+    const write = (...args: unknown[]) => lines.push(JSON.stringify(args))
+    ;(global as any).log = new Proxy({}, { get: () => write })
+    try {
+      for (const known of [true, false]) {
+        const { email, login } = world(known)
+        lines.length = 0
+        await login('Wrong1!x')
+        expect(lines).toHaveLength(1)
+        expect(lines[0]).not.toContain(email)
+        expect(lines[0]).not.toContain('Wrong1!x')
+        expect(lines[0].includes('row-1')).toBe(known)
+      }
+    } finally {
+      ;(global as any).log = saved
+    }
+  })
 
   for (const known of [true, false]) {
     it(`waits before it reads any row, for an address that ${known ? 'exists' : 'does not exist'}`, async () => {
