@@ -1,8 +1,7 @@
 # volcanic-backend, piano operativo
 
-Ultimo aggiornamento: 29 dicembre 2026, chiuse la 4.1, la 4.2, la 4.3, la 4.4 e la 4.6, fatta la 4.5
-tranne la prova su Postgres, scritta la 4.7 ma non integrata;
-28 dicembre 2026, fase 4 dalla revisione del codice; 2 dicembre 2026, piano creato.
+Ultimo aggiornamento: 30 dicembre 2026, fatte la 4.5 e la 4.7 tranne le prove su Postgres;
+29 dicembre 2026, chiuse la 4.1, la 4.2, la 4.3, la 4.4 e la 4.6; 28 dicembre 2026, fase 4 dalla revisione del codice; 2 dicembre 2026, piano creato.
 
 ## Contesto
 
@@ -229,20 +228,25 @@ che possiede la tabella.
 - [~] **4.7 Pool, migrazioni e connessioni.** Un pool in uso non si chiude, una migrazione mancante
   si vede, nessuna attesa è infinita. Verifica: `npm run test:lib`, `npm run test:db` e `npm run
   test:migrations` verdi con i casi nuovi; pool e lock su Postgres 18 in Docker.
-  - [ ] DATA-1 (con DATA-2): migrazioni di progetto mancanti segnalate all'avvio, file del framework
+  - [x] DATA-1 (con DATA-2): migrazioni di progetto mancanti segnalate all'avvio, file del framework
     applicati per primi.
-  - [ ] DATA-5: un pool in uso non si chiude e il numero massimo di pool è rispettato.
-  - [ ] DATA-9: file di migrazione letti una volta per processo.
-  - [ ] DATA-10: tempi massimi su connessioni, istruzioni e lock.
-  - [ ] DATA-13: password del database con caratteri riservati.
-  - [ ] DATA-17: `npm run db:migrate` funziona.
-  - [ ] DATA-18: `search_path` riportato al valore iniziale prima del rilascio di una connessione.
-  - [ ] DATA-21: due migrazioni del piano di controllo insieme si mettono in fila.
-  - 29 dicembre 2026: tutti i passi sono scritti in una copia di lavoro, non integrati. Lì `test:lib`
-    1.023 prove verdi, `test:db` 388 (30 saltate, chiedono `DATABASE_URL`), `test:migrations` 46 (22
-    saltate). La seconda revisione indipendente, interrotta a metà, chiede sette correzioni, nessuna
-    grave; la prima: un `commit` scritto a mano dentro la transazione di un tenant passa, e il resto
-    legge il piano di controllo.
+  - [x] DATA-5: un pool in uso non si chiude e il numero massimo di pool è rispettato.
+  - [x] DATA-9: file di migrazione letti una volta per processo.
+  - [x] DATA-10: tempi massimi su connessioni, istruzioni e lock.
+  - [x] DATA-13: password del database con caratteri riservati.
+  - [x] DATA-17: `npm run db:migrate` funziona.
+  - [x] DATA-18: `search_path` riportato al valore iniziale prima del rilascio di una connessione.
+  - [x] DATA-21: due migrazioni del piano di controllo insieme si mettono in fila.
+  - [ ] Pool, limiti, lock e ripristino della connessione provati su Postgres 18 in Docker, con i test
+    che chiedono `DATABASE_URL`.
+  - 30 dicembre 2026: `test:lib` 1.109 prove verdi, `test:db` 576 (31 saltate, chiedono
+    `DATABASE_URL`), `test:migrations` 47 (22 saltate), `check-all` verde. Una connessione tagliata in
+    99 modi risponde sempre 503, 7.500 testi SQL generati a caso non nascondono mai un comando di
+    transazione né un `search_path`, e i 29 difetti piantati nel codice sono tutti colti dalle prove.
+  - Un `begin`, `commit` o `rollback` scritto a mano è rifiutato, anche dentro `transaction()`. Lock,
+    `listen`, cursori e tabelle temporanee durano quanto una transazione. Con PgBouncer serve
+    `ignore_startup_parameters`, o i limiti di tempo a 0. I pacchetti dei tenant esportati prima di
+    questa versione vanno esportati di nuovo.
 - [ ] **4.8 Dipendenze, tipi e pacchetto.** Solo le dipendenze che servono, tipi al posto di `any`
   nei contratti pubblici, un pacchetto senza doppioni. Verifica: `npm run check-all`, `npm audit
   --omit=dev` senza segnalazioni, `npm pack --dry-run`.
