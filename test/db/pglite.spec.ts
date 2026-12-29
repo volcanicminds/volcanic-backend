@@ -43,9 +43,16 @@ describe('database/adapters/postgres · PGlite (T-14.1)', function () {
       // the answer must still be the domain one.
       const taken = users.createUser(control, { email: 'anna@acme.test', password: 'other-pw-1234' })
       await expect(taken).rejects.toThrow('Email already registered')
+      // What readiness asks, and the lock a scheduled job takes: a name taken twice is skipped.
+      await layer.provider.ping(2000)
+      const inside = await layer.provider.withLock('job:nightly', () => layer.provider.withLock('job:nightly', async () => 'ran'))
+      expect(inside).toBe(null)
+      expect(await layer.provider.withLock('job:nightly', async () => 'ran')).toBe('ran')
     } finally {
-      await layer.shutdown()
+      // Twice, as a server given the layer and the application that opened it both do.
+      await Promise.all([layer.shutdown(), layer.shutdown()])
     }
+    await expect(layer.provider.ping(2000)).rejects.toThrow()
   })
 
   it('serves schema tenants from the same instance outside production', async () => {

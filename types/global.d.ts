@@ -335,6 +335,15 @@ export interface DataProvider {
    * mid-flight: a connection given back after an abort must be destroyed, not reused.
    */
   releaseRequestScope(scope: DataRequestScope, error?: Error): Promise<void>
+  /**
+   * Runs `fn` holding a lock named `name` on the control database, or answers `null` at once when
+   * another holder has it. What keeps a scheduled job on one instance; a provider without it runs
+   * every job on every instance.
+   */
+  withLock?<T>(name: string, fn: () => Promise<T>): Promise<T | null>
+  /** Resolves when the control database answers a trivial query within `timeoutMs` (`GET /health/ready`). */
+  ping?(timeoutMs: number): Promise<void>
+  /** Closes the pools. Called by the server when it closes; a second call changes nothing. */
   shutdown(): Promise<void>
 }
 
@@ -633,13 +642,19 @@ export interface JobRun {
   signal: AbortSignal
 }
 
+/** `ctx` is `undefined` at runtime in one case: a job of scope 'control' on a server with no data layer. */
 export type JobFunction = (ctx: DataHandle, run: JobRun) => unknown | Promise<unknown>
 
 export interface JobSchedule {
   active: boolean // boolean (required)
   type?: string // cron|interval, default: interval
-  async?: boolean // boolean, default: true
-  preventOverrun?: boolean // boolean, default: true
+  preventOverrun?: boolean // boolean, default: true. A run still going skips the next tick of its own instance
+  /**
+   * Default true: of all the instances on one control database, one runs each tick. `false` for
+   * work every instance has to do for itself (its own memory, its own disk). Without a data layer
+   * there is no lock to share, and every instance runs the job.
+   */
+  singleton?: boolean
 
   /** Which plane the job runs on. Default 'control'. */
   scope?: JobScope
@@ -1800,8 +1815,12 @@ export interface TransferManagement {
    * Serves a tus request as `owner` (the request's subject, `undefined` when anonymous): an upload
    * it creates is bound to the owner, kept in the upload's metadata as `owner`, and an upload bound
    * to another answers 404.
+   *
+   * With `cors: 'host'`, as the framework calls it, the CORS headers are already on `res` and the
+   * manager writes none of its own: an origin the application does not allow has none there either,
+   * and the answer must stay without.
    */
-  handle(req: any, res: any, owner?: string): Promise<void>
+  handle(req: any, res: any, owner?: string, options?: { cors?: 'host' }): Promise<void>
   /**
    * Deletes every upload, finished or not, whose `owner` `owns` answers true for, and answers how
    * many went; an upload with no owner stays. The destruction of a tenant calls it for the tenant's.
@@ -2042,6 +2061,8 @@ export interface global {}
 
 declare global {
   var log: any
+  /** Whether `@volcanicminds/tools` writes on `log`: false with `LOG_LEVEL=silent`, else true. */
+  var isLoggingEnabled: boolean
   var server: any
   var config: GeneralConfig
   var transferConfig: TransferConfig

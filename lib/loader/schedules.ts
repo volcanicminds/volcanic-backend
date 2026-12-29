@@ -2,10 +2,11 @@
 import _ from 'lodash'
 import type { DataHandle, DataProvider, JobFunction, JobRun, JobSchedule, Tenant, TenantManagement } from '../../types/global.js'
 import { normalizePatterns } from '../util/path.js'
-import { CronJob, SimpleIntervalJob, Task, AsyncTask } from 'toad-scheduler'
+import { CronJob, SimpleIntervalJob, AsyncTask } from 'toad-scheduler'
 import { Cron } from 'croner'
 import { globSync } from 'glob'
 import path from 'path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'url'
 import { isTenancyEnabled } from '../util/tenancy.js'
 import { activeTenant, lendTenant } from '../util/withTenant.js'
@@ -26,7 +27,15 @@ import { activeTenant, lendTenant } from '../util/withTenant.js'
 // others. It reports them all at the end instead, because a run that half worked and said
 // nothing is worse than a run that failed.
 //
+// Every instance carries every job, and one instance runs each tick: the run takes an advisory
+// lock of the control database, and an instance that finds it taken skips. A job whose schedule
+// says `singleton: false` runs on every instance.
+//
 const MAX_CONCURRENCY = 16
+/** The scheduler's timers hold no longer interval. */
+const MAX_INTERVAL_MS = 2 ** 31 - 1
+/** How long a cron tick stays taken: the clocks of two instances are never this far apart. */
+const CRON_SKEW_MS = 30_000
 /** The name of one job in a file's `jobs`, which follows the file's own in `<file>:<name>`. */
 const JOB_KEY = /^[A-Za-z0-9_-]+$/
 
@@ -52,8 +61,8 @@ export async function load(): Promise<any[]> {
   const jobScheduleDefaults: JobSchedule = {
     active: false,
     type: 'interval',
-    async: true,
     preventOverrun: true,
+    singleton: true,
     scope: 'control',
     concurrency: 1,
 
@@ -137,11 +146,11 @@ export async function load(): Promise<any[]> {
       }
 
       if (schedule.type === 'interval') {
-        const { days = 0, hours = 0, minutes = 0, seconds = 0, milliseconds = 0 } = schedule.interval || {}
-        const totalIntervalMs = milliseconds + 1000 * (seconds + 60 * (minutes + 60 * (hours + 24 * days)))
-
-        if (totalIntervalMs < 1000) {
+        const totalIntervalMs = intervalMs(schedule)
+        if (!(totalIntervalMs >= 1000)) {
           reject('schedule.interval must have a total greater or equal to 1s')
+        } else if (totalIntervalMs >= MAX_INTERVAL_MS) {
+          reject("schedule.interval must be shorter than 24 days: use `type: 'cron'`")
         }
       }
 
@@ -171,20 +180,124 @@ export async function load(): Promise<any[]> {
   return jobs
 }
 
+function intervalMs(schedule: JobSchedule): number {
+  const { days = 0, hours = 0, minutes = 0, seconds = 0, milliseconds = 0 } = schedule.interval || {}
+  return milliseconds + 1000 * (seconds + 60 * (minutes + 60 * (hours + 24 * days)))
+}
+
+/**
+ * Until when the tick that began at `began` stays taken, once its work is done.
+ *
+ * The lock alone excludes two runs at the same moment, not two runs of the same tick: a job that
+ * takes a second has let go before an instance started later, or whose clock is behind, gets to
+ * it. An interval counts from each instance's own start, so its tick lasts the whole interval, less
+ * the margin in which the holder lets go before its next one. A cron tick is the same moment
+ * everywhere, so it lasts the skew of the clocks, never past half the way to the next.
+ */
+function tickEnds(schedule: JobSchedule, began: number): number {
+  if (schedule.type === 'cron') {
+    const probe = new Cron(String(schedule.cron?.expression), { timezone: schedule.cron?.timezone, paused: true })
+    const next = probe.nextRun(new Date(began))?.getTime() ?? Infinity
+    probe.stop()
+    return began + Math.min(CRON_SKEW_MS, (next - began) / 2)
+  }
+  const period = intervalMs(schedule)
+  return began + period - Math.min(1000, period / 10)
+}
+
+/**
+ * Runs `body` as the only instance on this tick, or not at all. Settles with `body`; the lock
+ * outlives it to the end of the tick, or to the server's closing. A lock on Postgres is one
+ * connection of its own (`withLock`), so an interval job keeps one open in the whole cluster.
+ */
+function onOneInstance(
+  provider: DataProvider,
+  name: string,
+  schedule: JobSchedule,
+  signal: AbortSignal,
+  track: JobRuns['track'],
+  body: () => Promise<void>
+): Promise<void> {
+  const began = Date.now()
+  return new Promise<void>((resolve, reject) => {
+    const held = provider.withLock!(name, async () => {
+      try {
+        await body()
+        resolve()
+      } catch (e) {
+        reject(e)
+      }
+      const left = tickEnds(schedule, began) - Date.now()
+      if (left > 0 && !signal.aborted) await delay(left, undefined, { signal, ref: false }).catch(() => undefined)
+      return true
+    }).then((ran) => {
+      if (ran === null && log.d) log.debug(`Job ${name} runs on another instance: skipped here`)
+      resolve()
+    }, reject)
+    track(held)
+  })
+}
+
+/** What one server has running for its jobs. */
+export interface JobRuns {
+  /** Aborted when the server closes: a fan-out in progress stops rather than walking the rest of the fleet. */
+  readonly signal: AbortSignal
+  track(run: Promise<unknown>): void
+  /** Aborts the signal, and resolves when no run is left. */
+  stop(): Promise<void>
+}
+
+export function jobRuns(): JobRuns {
+  const closing = new AbortController()
+  const running = new Set<Promise<unknown>>()
+  return {
+    signal: closing.signal,
+    track(run) {
+      const settled = run.catch(() => undefined).finally(() => running.delete(settled))
+      running.add(settled)
+    },
+    async stop() {
+      closing.abort()
+      while (running.size) await Promise.all(running)
+    }
+  }
+}
+
 /**
  * Wraps a job into the function the scheduler calls, which is where the handle is chosen.
  *
  * Exported so the decision can be tested without a scheduler and without a clock: what
  * matters is which container each invocation received, not when it fired.
+ *
+ * Without a data layer there is no lock and no handle: a job of the control scope runs on every
+ * instance with `ctx` undefined, and one that names a tenant is refused.
  */
-export function runnerFor(server: any, jobName: string, schedule: JobSchedule, fn: JobFunction, signal: AbortSignal) {
+export function runnerFor(
+  server: any,
+  jobName: string,
+  schedule: JobSchedule,
+  fn: JobFunction,
+  signal: AbortSignal,
+  track: JobRuns['track'] = () => {}
+) {
   const scope = schedule.scope || 'control'
 
   return async function run(): Promise<void> {
     const provider = server?.['provider'] as DataProvider | undefined
-    if (!provider) throw new Error(`Job ${jobName}: no data layer is loaded, so there is no context to run in`)
+    if (!provider) {
+      if (scope !== 'control') throw new Error(`Job ${jobName}: no data layer is loaded, so there is no tenant to run on`)
+      await fn(undefined as never, { jobName, signal })
+      return
+    }
 
     const control = (await provider.control()) as DataHandle
+    if (schedule.singleton === false || !provider.withLock) return work(provider, control)
+    // An advisory lock belongs to the database, which may carry one control plane per schema.
+    const name = `job:${(control as { locator?: string }).locator ?? 'public'}:${jobName}`
+    await onOneInstance(provider, name, schedule, signal, track, () => work(provider, control))
+  }
+
+  async function work(provider: DataProvider, control: DataHandle): Promise<void> {
     if (scope === 'control') {
       await fn(control, { jobName, signal })
       return
@@ -278,46 +391,27 @@ async function everyTenant(
 }
 
 /**
- * One signal for the whole scheduler: closing the server stops a fan-out in progress rather
- * than letting it walk the rest of the fleet against a shutting-down pool.
- *
- * Separate from `start` because Fastify refuses `addHook` once the server is ready or
- * listening, and the jobs are attached only after `listen()`: a failed listen must not leave
- * timers behind. Call this before `ready()`, `start` after `listen()`.
+ * Attaches the jobs to the scheduler, after `listen()`: a failed listen must not leave timers
+ * behind. `runs` is stopped by the server's closing (lib/loader/shutdown.ts).
  */
-export function closingSignal(server: any): AbortSignal {
-  const closing = new AbortController()
-  server.addHook('onClose', async () => closing.abort())
-  return closing.signal
-}
-
-export function start(server: any, jobs: any[], closing: AbortSignal) {
+export function start(server: any, jobs: any[], runs: JobRuns) {
   if (!jobs || jobs.length === 0) return
 
   log.trace('* Job schedule attach all tasks')
 
   jobs.forEach((job) => {
     const { schedule, job: fn, jobName } = job
-    const run = runnerFor(server, jobName, schedule, fn, closing)
-
-    let task: Task | AsyncTask | null = null
-
-    if (schedule.async) {
-      task = new AsyncTask(jobName, run, (err) => {
-        log.error(`Job ${jobName} throws an error`)
-        log.error(err)
-      })
-    } else {
-      // A synchronous task still gets the asynchronous runner: choosing a container is an
-      // async operation, so the scheduler is handed a promise it does not wait for and the
-      // errors come back through the same handler.
-      task = new Task(jobName, () => {
-        run().catch((err) => {
-          log.error(`Job ${jobName} throws an error`)
-          log.error(err)
-        })
-      })
+    const run = runnerFor(server, jobName, schedule, fn, runs.signal, runs.track)
+    const tracked = () => {
+      const running = run()
+      runs.track(running)
+      return running
     }
+    // Always the task the scheduler waits for: it is the only one `preventOverrun` holds for.
+    const task = new AsyncTask(jobName, tracked, (err) => {
+      log.error(`Job ${jobName} throws an error`)
+      log.error(err)
+    })
 
     if (schedule.type === 'cron') {
       const taskJob = new CronJob(

@@ -14,7 +14,7 @@ import type { Authenticator } from '../../types/global.js'
 import type { VolcanicLogger } from '../../lib/util/logger.js'
 import { loadAuthMode } from '../../lib/util/credential.js'
 
-const GLOBAL_KEYS = ['log', 'config', 'roles', 'systemRoles', 't', 'server', 'tracking', 'trackingConfig', 'cache', 'transferPath', 'authFlows']
+const GLOBAL_KEYS = ['log', 'config', 'roles', 'systemRoles', 't', 'server', 'tracking', 'trackingConfig', 'cache', 'transferPath', 'authFlows', 'isLoggingEnabled']
 const ENV_KEYS = ['JWT_SECRET', 'MANIFEST_DUMP', 'MANIFEST_DUMP_EXIT', 'AUTH_MODE', 'TRUSTED_PROXIES']
 
 const bag = globalThis as unknown as Record<string, unknown>
@@ -119,6 +119,20 @@ describe('auth · booting with the default flows and no data layer (T-12.3, T-12
     expect((await boot({ onUserCreated })).onUserCreated).toBe(onUserCreated)
     expect((await boot()).onUserCreated).toBeNull()
     await expect(boot({ onUserCreated: 'profile' })).rejects.toThrow('start({ onUserCreated }): expected a function')
+  })
+
+  it('refuses every name it does not know, and says which there are', async () => {
+    const boots = boot({ tokenManger: {}, userManager: { isImplemented: () => false }, mailer: {} })
+    await expect(boots).rejects.toThrow(/^start\(\): unknown tokenManger, mailer\. The managers are .*\btokenManager\b.*; beside them: .*\bshutdown\b/)
+  })
+
+  it('takes what a data layer brings beside its managers, and closes it with the server', async () => {
+    let closed = 0
+    // Without the `provider`, which the genesis would ask for its tables.
+    const layer = { migrations: {}, migrateTenants: async () => {}, shutdown: async () => void closed++ }
+    // The dump that ends the boot closes the server.
+    await boot(layer)
+    expect(closed).toBe(1)
   })
 
   it('keeps an injected manager over its default', async () => {

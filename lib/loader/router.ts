@@ -6,7 +6,9 @@ import { normalizePatterns } from '../util/path.js'
 import { normalizeRouteCache, buildCacheHooks, cacheEnabled } from '../util/cache.js'
 import { isSystemRoleCode, SHARED_CAPABILITIES, SYSTEM_CAPABILITIES, SYSTEM_PREFIX } from './roles.js'
 import { isTenancyEnabled } from '../util/tenancy.js'
+import { problemIn, relative } from './problems.js'
 import { globSync } from 'glob'
+import { existsSync } from 'node:fs'
 import path from 'path'
 import { fileURLToPath, pathToFileURL } from 'url'
 
@@ -15,58 +17,47 @@ const __dirname = path.dirname(__filename)
 
 const methods = ['GET', 'POST', 'PUT', 'DELETE', 'HEAD', 'PATCH', 'OPTIONS']
 
-async function tryToLoadFile(fileName: string) {
-  try {
-    const module = await import(fileName)
-    return module.default || module
-  } catch (_err) {
-    return null
-  }
+/**
+ * Imports the first of `names` (paths without extension) that is a file, compiled or not. Looked
+ * for before it is imported: a file that throws while loading is a mistake to report, and not to
+ * be confused with one that is missing.
+ *
+ * By URL: a bare path and a file URL are two module keys for the same file, which would be loaded
+ * twice, with its own module-level state. The URL form is also the only one Windows accepts.
+ */
+async function importFirst(names: string[]): Promise<any> {
+  const found = names.flatMap((name) => [`${name}.js`, `${name}.ts`]).find((file) => existsSync(file))
+  if (!found) throw new Error(`no such file: ${relative(names[0])}.{ts,js}`)
+  return import(pathToFileURL(found).href)
 }
 
-async function loadMiddleware(base: string, middleware: string = '') {
+async function loadMiddleware(base: string, middleware: string) {
   const key = 'global.'
-  const isGlobal = middleware.indexOf(key) > -1
-  let loadedModule: any = null
-
-  if (isGlobal) {
-    const name = middleware.substring(key.length)
-    const localPath = path.resolve(process.cwd() + '/src/middleware/' + name + '.ts')
-    const localPathJs = path.resolve(process.cwd() + '/src/middleware/' + name + '.js')
-
-    loadedModule = await tryToLoadFile(localPath)
-    if (!loadedModule) loadedModule = await tryToLoadFile(localPathJs)
-
-    if (!loadedModule) {
-      const libPath = path.resolve(__dirname + '/../middleware/' + name + '.js')
-      loadedModule = await tryToLoadFile(libPath)
-    }
-  } else {
-    const routeMiddPath = path.resolve(base + '/middleware/' + middleware)
-    loadedModule = await tryToLoadFile(routeMiddPath + '.ts')
-    if (!loadedModule) loadedModule = await tryToLoadFile(routeMiddPath + '.js')
-    if (!loadedModule) loadedModule = await tryToLoadFile(routeMiddPath)
-  }
-
-  if (!loadedModule) {
-    log.error(`Middleware ${middleware} not loaded`)
-    throw new Error(`Middleware ${middleware} not loaded`)
-  }
-  return loadedModule
+  const names = middleware.startsWith(key)
+    ? // The project's own first, then the framework's.
+      [path.resolve('src', 'middleware'), path.resolve(__dirname, '..', 'middleware')].map((dir) =>
+        path.join(dir, middleware.substring(key.length))
+      )
+    : [path.resolve(base, 'middleware', middleware)]
+  const module = await importFirst(names)
+  return module.default || module
 }
 
-async function loadMiddlewares(base: string, middlewares: string[] = []) {
+async function loadMiddlewares(base: string, middlewares: string[], refuse: (why: string) => void) {
   const midds: { [key: string]: any[] } = {}
   for (const m of middlewares) {
-    const middleware = await loadMiddleware(base, m)
-    for (const name in middleware) {
-      if (!midds[name]) midds[name] = []
-      midds[name].push(middleware[name])
+    try {
+      const middleware = await loadMiddleware(base, m)
+      for (const name in middleware) {
+        if (!midds[name]) midds[name] = []
+        midds[name].push(middleware[name])
+      }
+    } catch (e) {
+      refuse(`middleware '${m}': ${(e as Error).message}`)
     }
   }
   return midds
 }
-
 
 // Resolve a route's declared roles (Role objects or string codes) plus its optional
 // capability into the final allowed-role set. Object refs are trusted; string codes and
@@ -197,6 +188,16 @@ export function processRoute(
   integrityErrors: string[] = [],
   framework = false
 ): ConfiguredRoute | null {
+  // Disabled on purpose: nothing is read of a route nobody can call.
+  if (!(route?.config?.enable ?? yn(defaultConfig.enable, true))) {
+    if (log.d) log.debug(`* Route n. ${index + 1} of ${file} disabled. Skip.`)
+    return null
+  }
+  if (typeof route?.method !== 'string' || typeof route.handler !== 'string') {
+    integrityErrors.push(`Error in [${file}] route n. ${index + 1} needs a \`method\` and a \`handler\``)
+    return null
+  }
+
   const errors: string[] = []
   const {
     method: methodCase,
@@ -225,7 +226,7 @@ export function processRoute(
   const requiredRoles = resolveRequiredRoles(
     rs,
     requireCapability,
-    `${methodCase} ${pathName} (${handler})`,
+    `${methodCase} ${pathName} (${handler}) in ${file}`,
     integrityErrors,
     scope === 'control' ? 'control' : 'tenant'
   )
@@ -307,37 +308,21 @@ export function processRoute(
   const num = index + 1
   const handlerParts = handler.split('.')
 
-  if (enable) {
-    if (!pathName.startsWith('/')) errors.push(`Error in [${file}] bad path [${pathName}] at route n. ${num}`)
-    if (!methods.includes(method)) errors.push(`Error in [${file}] bad method [${method}] at route n. ${num}`)
-    if (handlerParts.length !== 2) errors.push(`Error in [${file}] bad handler [${handler}] at route n. ${num}`)
+  if (!pathName.startsWith('/')) errors.push(`Error in [${file}] bad path [${pathName}] at route n. ${num}`)
+  if (!methods.includes(method)) errors.push(`Error in [${file}] bad method [${method}] at route n. ${num}`)
+  if (handlerParts.length !== 2) errors.push(`Error in [${file}] bad handler [${handler}] at route n. ${num}`)
 
-    // Stored routes keep a leading slash in `path` ('/' + endpoint), so the key
-    // must include it too — otherwise 'GETusers' never equals 'GET/users' and the
-    // duplicate check silently never fires.
-    const key = `${method}/${endpoint}${version}`
-    if (validRoutes.some((r) => `${r.method}${r.path}${r.doc?.version}` === key)) {
-      errors.push(`Error in [${file}] duplicated path [${pathName}] at route n. ${num}`)
-    }
-
-    if (errors.length > 0) {
-      if (log.e) errors.forEach((error) => log.error(error))
-    }
+  // Stored routes keep a leading slash in `path` ('/' + endpoint), so the key must include it too.
+  // Without the version: it documents the route, and Fastify serves one route per method and path.
+  const taken = validRoutes.find((r) => r.method === method && r.path === `/${endpoint}`)
+  if (taken) {
+    errors.push(`Error in [${file}] duplicated path [${method} ${pathName}] at route n. ${num}: ${taken.handler} has it`)
   }
+  integrityErrors.push(...errors)
 
-  const toAdd = enable && errors.length === 0
-  if (toAdd) {
-    if (log.t)
-      log.trace(
-        `* Method [${method}] path ${endpoint} handler ${handler} enabled with ${
-          middlewares?.length || 0
-        } middlewares`
-      )
-  } else {
-    if (log.w) log.warn(`* Method [${method}] path ${endpoint} handler ${handler} disabled. Skip.`)
-  }
+  if (errors.length === 0) {
+    if (log.t) log.trace(`* Method [${method}] path ${endpoint} handler ${handler} enabled with ${middlewares.length} middlewares`)
 
-  if (toAdd) {
     const doc = {
       summary: title,
       description,
@@ -387,9 +372,9 @@ export function processRoute(
   return null
 }
 
-async function load(): Promise<ConfiguredRoute[]> {
+/** Every route of the framework and of the project; what is wrong with them goes to `problems`. */
+async function load(problems: string[]): Promise<ConfiguredRoute[]> {
   const validRoutes: ConfiguredRoute[] = []
-  const integrityErrors: string[] = []
   const patterns = normalizePatterns(['..', 'api', '**', 'routes.{ts,js}'], ['src', 'api', '**', 'routes.{ts,js}'])
   const authMiddlewares = ['global.isAuthenticated', 'global.isAdmin']
 
@@ -406,93 +391,63 @@ async function load(): Promise<ConfiguredRoute[]> {
       const dir = path.basename(base)
       const file = path.join(dir, path.basename(f))
 
-      const module = await import(f)
-      const routesjs = module.default || module
-      const { routes = [], config: defaultConfig = {} } = routesjs || {}
+      try {
+        const module = await import(f)
+        const routesjs = module.default || module
+        const { routes = [], config: defaultConfig = {} } = routesjs || {}
+        if (!Array.isArray(routes)) throw new Error('`routes` must be an array')
 
-      if (log.t) log.trace(`* Add ${routes.length} routes from ${file}`)
+        if (log.t) log.trace(`* Add ${routes.length} routes from ${file}`)
 
-      routes.forEach((route: Route, index: number) => {
-        const configuredRoute = processRoute(
-          route,
-          index,
-          file,
-          dir,
-          base,
-          defaultConfig,
-          authMiddlewares,
-          validRoutes,
-          integrityErrors,
-          framework
-        )
-        if (configuredRoute) {
-          validRoutes.push(configuredRoute)
-        }
-      })
+        routes.forEach((route: Route, index: number) => {
+          const configuredRoute = processRoute(
+            route,
+            index,
+            file,
+            dir,
+            base,
+            defaultConfig,
+            authMiddlewares,
+            validRoutes,
+            problems,
+            framework
+          )
+          if (configuredRoute) {
+            validRoutes.push(configuredRoute)
+          }
+        })
+      } catch (e) {
+        problems.push(problemIn(f, e))
+      }
     }
-  }
-
-  if (integrityErrors.length) {
-    const message = `Route integrity check failed. Every route role must be declared in config/roles.ts, and every route must name a plane it acts on:\n  - ${integrityErrors.join(
-      '\n  - '
-    )}`
-    if (log?.f) log.fatal(message)
-    throw new Error(message)
   }
 
   return validRoutes
 }
 
-async function importController(file: string): Promise<any> {
-  // A bare path and a file URL are two module keys for the same file: the loader
-  // would compile the handler (and everything it imports) a second time, with its
-  // own module-level state. The URL form is also the only one Windows accepts.
-  try {
-    return await import(pathToFileURL(file + '.js').href)
-  } catch {
-    try {
-      return await import(pathToFileURL(file + '.ts').href)
-    } catch {
-      return await import(pathToFileURL(file).href)
-    }
-  }
-}
-
-export function controllerHandler(file: string, func: string, handler: string) {
-  // The module is imported on the first request and kept. Node caches it either way, but every
-  // import() still pays the URL conversion and the loader's resolution, a large share of the CPU
-  // of a route that does no I/O. A failed import is not kept, so the next request tries again.
-  // The namespace is kept rather than the function, so a reassigned export is still seen.
-  let module: any = null
+/**
+ * The handler of a route: the function `func` of the controller `file` (a path without extension),
+ * imported here, at boot. Throws when the file does not load or has no such function.
+ */
+export async function controllerHandler(file: string, func: string) {
+  const module = await importFirst([file])
+  if (typeof module[func] !== 'function') throw new Error(`the controller exports no function '${func}'`)
 
   return async function (req: FastifyRequest, reply: FastifyReply) {
-    if (!module) {
-      try {
-        module = await importController(file)
-      } catch (err) {
-        if (log.e) log.error(`Cannot load module ${file}: ${err}`)
-        return reply.code(500).send(`Invalid handler module ${handler}`)
-      }
-    }
-
-    if (!module || typeof module[func] !== 'function') {
-      if (log.e) log.error(`Method ${func} not found in ${file}`)
-      return reply.code(500).send(`Invalid handler method ${handler}`)
-    }
-
     // Fastify reads a sync handler returning undefined as "the handler answers through
     // reply.send()", and waits. This wrapper is async, so the same undefined would arrive as a
     // resolved promise, which Fastify reads as "send nothing now": that second send overtakes
     // the first while async preSerialization hooks are still running, and every request logs
     // ERR_HTTP_HEADERS_SENT. Handing back the reply, a thenable settled when the response
     // ends, keeps the sync contract. An async controller that sends must still `return reply`.
+    // Read off the module at each call, so a reassigned export is seen.
     const result = module[func](req, reply)
     if (result === undefined) return reply
     return await result
   }
 }
 
-async function applyRoutes(server: any, routes: ConfiguredRoute[]): Promise<void> {
+async function applyRoutes(server: any, routes: ConfiguredRoute[], problems: string[]): Promise<void> {
   if (!routes || routes.length === 0) {
     if (log.w) log.warn('No routes to apply to server')
     return
@@ -507,7 +462,13 @@ async function applyRoutes(server: any, routes: ConfiguredRoute[]): Promise<void
         route
 
       if (log.d) log.debug(`* Add path ${method} ${path} on handle ${handler}`)
-      const midds = await loadMiddlewares(base, middlewares)
+      const refuse = (why: string) => problems.push(`${method} ${path} in ${relative(base)}: ${why}`)
+      const midds = await loadMiddlewares(base, middlewares, refuse)
+      const run = await controllerHandler(file, func).catch((e: Error) => {
+        if (log.e) log.error({ err: e }, `Cannot load the handler ${handler}`)
+        refuse(`handler '${handler}': ${e.message}`)
+      })
+      if (!run) continue
 
       // Attach the cache read (preHandler, runs after auth) and write (onSend)
       // hooks only when the route opts in — no overhead on uncached routes.
@@ -544,7 +505,7 @@ async function applyRoutes(server: any, routes: ConfiguredRoute[]): Promise<void
           cache: cache || undefined,
           tracking: tracking || undefined
         },
-        handler: controllerHandler(file, func, handler)
+        handler: run
       }
 
       if (cacheHooks?.preHandler) {
@@ -554,19 +515,29 @@ async function applyRoutes(server: any, routes: ConfiguredRoute[]): Promise<void
       }
       if (cacheHooks?.onSend) routeDef.onSend = cacheHooks.onSend
 
-      server.route(routeDef)
-
-      countRoutes++
+      try {
+        server.route(routeDef)
+        countRoutes++
+      } catch (e) {
+        refuse((e as Error).message)
+      }
     }
   }
 
   if (log.i) log.info(`Routes loaded: ${countRoutes}`)
 }
 
-export async function apply(server: any): Promise<void> {
-  const routes = await load()
-  // Expose the mounted routes (enabled + valid) for introspection — e.g. the admin
-  // manifest generator. Read-only by convention; rebuilt on every apply().
+/**
+ * Mounts every route, its controller imported here and not at the first request. Answers what is
+ * wrong with the files: a route that cannot be served stops the boot, one with `enable: false` is
+ * left out.
+ */
+export async function apply(server: any): Promise<string[]> {
+  const problems: string[] = []
+  const routes = await load(problems)
+  // Expose the mounted routes (enabled + valid) for introspection, by the admin manifest
+  // generator for one. Read-only by convention; rebuilt on every apply().
   global.routes = routes
-  return await applyRoutes(server, routes)
+  await applyRoutes(server, routes, problems)
+  return problems
 }

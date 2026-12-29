@@ -596,8 +596,9 @@ delivery was moved out of.
 `system:auditor`, implicit for `system:admin`). Magic Query over a closed list of fields; read-only.
 
 **Retention**: 90 days on the tenant plane, 180 on the control plane (`ACCESS_LOG_RETENTION_DAYS`,
-`ACCESS_LOG_CONTROL_RETENTION_DAYS`), purged opportunistically on one write in fifty and by
-`npx volcanic access-log --purge [--tenants]` (docs/CONFIGURATION_V5.md §4).
+`ACCESS_LOG_CONTROL_RETENTION_DAYS`), purged every hour by the built-in `retention` job where the
+scheduler is on, by `npx volcanic access-log --purge [--tenants]`, and opportunistically on one write
+in fifty (docs/CONFIGURATION_V5.md §4).
 
 ---
 

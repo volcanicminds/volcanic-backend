@@ -11,9 +11,12 @@
 // customer's console the platform's route map and role codes, and every screen it drew would be
 // refused with SCOPE_MISMATCH.
 //
+import { setTimeout as delay } from 'node:timers/promises'
 import { expect } from 'expect'
 import fastify from 'fastify'
-import { check as healthCheck } from '../../lib/api/health/controller/health.js'
+import { isClosing, stopJobsFirst } from '../../lib/loader/shutdown.js'
+import { jobRuns } from '../../lib/loader/schedules.js'
+import { check as healthCheck, ready as healthReady } from '../../lib/api/health/controller/health.js'
 import { get as adminManifest } from '../../lib/api/admin/controller/manifest.js'
 import { get as systemManifest } from '../../lib/api/system/controller/systemManifest.js'
 
@@ -81,6 +84,75 @@ async function serve() {
 }
 
 const TENANTS = { strategy: 'schema', resolver: 'header', headerKey: 'x-tenant-id' }
+
+describe('GET /health/ready · whether the instance can take traffic', () => {
+  let server: any
+  afterEach(() => server.close())
+
+  async function serveReady(ping?: () => Promise<void>) {
+    server = fastify()
+    if (ping) server.decorate('provider', { ping })
+    stopJobsFirst(server, jobRuns())
+    server.get('/health/ready', healthReady as any)
+    await server.ready()
+  }
+  const ask = () => server.inject({ method: 'GET', url: '/health/ready' })
+
+  it('answers 200 where there is no database to ask, and where it answers', async () => {
+    await serveReady()
+    expect((await ask()).json()).toEqual({ ok: true })
+    await server.close()
+    await serveReady(async () => {})
+    expect((await ask()).statusCode).toBe(200)
+  })
+
+  it('answers 503 NOT_READY when the query fails, says nothing of why, and recovers by itself', async () => {
+    let down = true
+    await serveReady(async () => {
+      if (down) throw new Error('connect ECONNREFUSED 10.1.2.3:5432')
+    })
+    const res = await ask()
+    expect(res.statusCode).toBe(503)
+    expect(res.json()).toMatchObject({ statusCode: 503, code: 'NOT_READY', message: 'Not ready' })
+    expect(res.body).not.toContain('10.1.2.3')
+    down = false
+    expect((await ask()).statusCode).toBe(200)
+  })
+
+  it('answers 503 within the limit when the query hangs, and asks once for all who are waiting', async () => {
+    let asked = 0
+    let release = () => {}
+    await serveReady(() => {
+      asked++
+      return new Promise((resolve) => (release = resolve))
+    })
+    const begin = Date.now()
+    const answers = await Promise.all(Array.from({ length: 50 }, ask))
+    expect(new Set(answers.map((res) => res.statusCode))).toEqual(new Set([503]))
+    expect(Date.now() - begin).toBeLessThan(4000)
+    await ask()
+    expect(asked).toBe(1)
+    release()
+  })
+
+  it('answers 503 to a request the closing overtakes, though the database answers', async () => {
+    let answers = () => {}
+    let asked = () => {}
+    const waiting = new Promise<void>((resolve) => (asked = resolve))
+    await serveReady(() => {
+      asked()
+      return new Promise((resolve) => (answers = resolve))
+    })
+    const inFlight = ask()
+    await waiting
+    const closed = server.close()
+    while (!isClosing(server)) await delay(1)
+    answers()
+    const res = await inFlight
+    expect([res.statusCode, res.json().code]).toEqual([503, 'NOT_READY'])
+    await closed
+  })
+})
 
 const paths = (manifest: any) =>
   [...(manifest.resources || []).flatMap((r: any) => (r.capabilities || []).map((c: any) => c.path))].sort()

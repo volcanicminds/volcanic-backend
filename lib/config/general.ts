@@ -1,3 +1,5 @@
+import { envInt } from '../util/env.js'
+
 export default {
   name: 'general',
   options: {
@@ -17,7 +19,7 @@ export default {
     system_mfa_policy: process.env.SYSTEM_MFA_POLICY || undefined,
     // How long a /auth/forgot-password reset token stays usable, in seconds.
     // Checked against `user.resetPasswordTokenAt` by /auth/reset-password.
-    reset_password_token_ttl: Number(process.env.RESET_PASSWORD_TOKEN_TTL) || 3600,
+    reset_password_token_ttl: envInt('RESET_PASSWORD_TOKEN_TTL', 3600),
     // The emergency MFA reset of the admin is NOT configured here. It is a break-glass
     // action bounded to ten minutes, so it lives in the environment of one deploy
     // (`MFA_ADMIN_FORCED_RESET_EMAIL`, `MFA_ADMIN_FORCED_RESET_UNTIL`, read in `index.ts`) and
@@ -25,7 +27,7 @@ export default {
     // How long an impersonation session lasts, in seconds. Thirty minutes: the duration is the
     // only thing that bounds a session nobody revokes by hand. The absolute maximum is four hours
     // and it is enforced in code.
-    impersonation_ttl: Number(process.env.IMPERSONATION_TTL) || 1800,
+    impersonation_ttl: envInt('IMPERSONATION_TTL', 1800),
     // Where container exports end up. It is configuration and not a request field: a route
     // reachable over HTTP does not choose where it writes on disk.
     export_directory: process.env.EXPORT_DIRECTORY || './data/exports',
@@ -36,8 +38,9 @@ export default {
       url: process.env.DATABASE_URL || undefined,
       schema: process.env.DB_SCHEMA || 'public',
       pool: {
-        max: Number(process.env.DB_POOL_MAX) || 10,
-        idleTimeoutMs: Number(process.env.DB_POOL_IDLE_MS) || 30000
+        max: envInt('DB_POOL_MAX', 10),
+        // 0 keeps an idle connection open.
+        idleTimeoutMs: envInt('DB_POOL_IDLE_MS', 30000, { min: 0 })
       },
       // pglite only: unset, the database lives in memory and ends with the process.
       dataDir: process.env.PGLITE_DATA_DIR || undefined
@@ -66,9 +69,10 @@ export default {
     // session that renews forever, `graceSeconds` is the tolerance that keeps two tabs renewing
     // together from being mistaken for a theft.
     sessions: {
-      idleTtl: Number(process.env.SESSION_IDLE_TTL) || 2592000,
-      absoluteTtl: Number(process.env.SESSION_ABSOLUTE_TTL) || 15552000,
-      graceSeconds: Number(process.env.SESSION_GRACE_SECONDS) || 10
+      idleTtl: envInt('SESSION_IDLE_TTL', 2592000),
+      absoluteTtl: envInt('SESSION_ABSOLUTE_TTL', 15552000),
+      // 0 leaves no tolerance: the second of two tabs renewing together closes the session.
+      graceSeconds: envInt('SESSION_GRACE_SECONDS', 10, { min: 0 })
     },
     // The access log. The two retentions differ because they answer to different readers:
     // 90 days cover a quarterly review and the usual time an incident takes to be noticed, 180
@@ -85,8 +89,8 @@ export default {
     },
     accessLog: {
       ip: process.env.ACCESS_LOG_IP === 'none' ? 'none' : 'truncate',
-      retentionDays: Number(process.env.ACCESS_LOG_RETENTION_DAYS) || 90,
-      controlRetentionDays: Number(process.env.ACCESS_LOG_CONTROL_RETENTION_DAYS) || 180
+      retentionDays: envInt('ACCESS_LOG_RETENTION_DAYS', 90),
+      controlRetentionDays: envInt('ACCESS_LOG_CONTROL_RETENTION_DAYS', 180)
     }
   }
 }

@@ -167,6 +167,7 @@ export class PostgresProvider {
   //
   private readonly openContainers = new Map<string, { pool: pg.Pool; db: NodePgDatabase; tables: AppTables; usedAt: number }>()
   private sweeper: ReturnType<typeof setInterval> | null = null
+  private closed: Promise<void> | null = null
 
   constructor(options: PostgresProviderOptions = {}) {
     this.controlSchema = options.schema || DEFAULT_SCHEMA
@@ -731,7 +732,9 @@ export class PostgresProvider {
       }
     }
 
-    const client = new pg.Client({ connectionString: this.url ?? undefined })
+    // A lock may be held for hours by work that never uses this connection: without the keep-alive
+    // a firewall that drops idle connections would take the lock away unseen.
+    const client = new pg.Client({ connectionString: this.url ?? undefined, keepAlive: true })
     // An `error` event nobody listens to ends the process; the lock is gone with the connection.
     client.on('error', (e) => {
       if (globalThis.log?.w) globalThis.log.warn(`Postgres: the connection holding the lock '${name}' was closed: ${e?.message}`)
@@ -744,14 +747,38 @@ export class PostgresProvider {
       try {
         return await fn()
       } finally {
-        await client.query('select pg_advisory_unlock($1)', [key])
+        // Refused only by a connection already closed, which has released the lock (the listener
+        // above has said so): that is no reason to report the work as failed.
+        await client.query('select pg_advisory_unlock($1)', [key]).catch(() => undefined)
       }
     } finally {
       await client.end()
     }
   }
 
-  async shutdown(): Promise<void> {
+  /**
+   * Whether the control database answers a trivial query within `timeoutMs`: what
+   * `GET /health/ready` asks. The driver destroys a connection whose query runs out of time, so a
+   * stuck one never goes back to the pool.
+   */
+  async ping(timeoutMs: number): Promise<void> {
+    if (!this.pool) {
+      await this.pglite!.query('select 1')
+      return
+    }
+    await this.pool.query({ text: 'select 1', query_timeout: timeoutMs } as pg.QueryConfig)
+  }
+
+  /**
+   * Closes every pool, once: the server closes the data layer it was given, and a caller that
+   * closes it as well gets the same promise.
+   */
+  shutdown(): Promise<void> {
+    this.closed ??= this.closeAll()
+    return this.closed
+  }
+
+  private async closeAll(): Promise<void> {
     if (this.sweeper) clearInterval(this.sweeper)
     this.sweeper = null
     for (const locator of [...this.openContainers.keys()]) await this.closeContainer_(locator)

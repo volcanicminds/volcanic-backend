@@ -150,7 +150,11 @@ where it is used without passing through the configuration at all.
 | `CORS_ORIGINS` | — | **required in production**: comma-separated allowlist | `origin` of the `cors` entry in `config/plugins.ts` |
 | `HIDE_ERROR_DETAILS` | `true` in production | keeps the `message` out of every error body, and from a 5xx its code too: the body says `INTERNAL_ERROR`, the log says the rest (API_V5 §8) | no key |
 | `BODY_LIMIT` | `1048576` | bytes of the largest request body Fastify parses; also the default `fileSize` of a multipart upload, which additionally caps `files` at 10, `fields` at 50 and `parts` at 60 unless `options.limits` of the `multipart` entry says otherwise | no key |
-| `TRUSTED_PROXIES` | unset, off | comma-separated IP addresses and CIDR ranges of the reverse proxies in front of the server (`127.0.0.1`, `172.16.0.0/12`); from them, and only from them, `X-Forwarded-For` gives `req.ip`, which the rate limits, the access log and the logs read. Unset, `req.ip` is the connection's address, so behind a proxy every client shares one rate limit. An entry that is not an address or a range refuses the boot; `true` is not accepted, since trusting every sender lets a client pick the address its limit counts | no key |
+| `HTTP_REQUEST_TIMEOUT_MS` | `120000` | milliseconds a client may take to send a whole request; past them it gets a 408 and the connection closes. `0` is no limit. An upload to the transfer endpoint is held to the same number in another way: it is cut when nothing at all arrives for that long, so a large chunk on a slow line goes through (with `0`, never) | no key |
+| `HTTP_KEEP_ALIVE_TIMEOUT_MS` | `72000` | milliseconds an idle connection stays open. Longer than the idle timeout of the load balancer in front (§4.1) | no key |
+| `SHUTDOWN_TIMEOUT_MS` | `30000` | milliseconds a signal gives the instance to close before the process ends with 1 (§4.1) | no key |
+| `RETENTION_PURGE` | `true` | `false` turns off the built-in `retention` job, which runs where `scheduler: true` | no key |
+| `TRUSTED_PROXIES` | unset, off | comma-separated IP addresses and CIDR ranges of the reverse proxies in front of the server (`127.0.0.1`, `172.16.0.0/12`); from them, and only from them, `X-Forwarded-For` gives `req.ip`, which the rate limits, the access log and the logs read, and `X-Forwarded-Host` the host the `subdomain` resolver takes the tenant from. Unset, `req.ip` is the connection's address, so behind a proxy every client shares one rate limit. An entry that is not an address or a range refuses the boot; `true` is not accepted, since trusting every sender lets a client pick the address its limit counts | no key |
 | `JWT_SECRET` `MFA_DB_SECRET` | none | minimum 32 characters; a weak or missing secret refuses the boot | no key |
 | `PACKAGE_SIGNING_KEY` | unset | signs the envelope of a tenant package and verifies it on restore; unset, a package is written unsigned and no restore runs. Same strength check as `JWT_SECRET` when set | no key |
 | `PACKAGE_VERIFY_KEYS` | unset | comma-separated keys that only verify a package: a rotated signing key, or the one of the instance a tenant moves from | no key |
@@ -201,22 +205,30 @@ means what it says.
 
 **The lifetimes decide when a session stops working, not when its row goes away.** Nothing is
 deleted at the instant it expires: a dead session is refused by comparison, and the rows are
-cleared afterwards. `npx volcanic sessions --purge` clears the ones no renewal can use from the
-control plane, and `npx volcanic sessions --purge --tenants` from every active container too. It
-is a deliberate command, refusing to run without `--purge`, because removing rows is all it does.
-The renewal also purges opportunistically on about one call in fifty, so a deployment that never
-schedules the command still does not grow the table for ever. A revoked session is not removed by
-its revocation: it goes when its own clocks run out, so the reason it ended survives it.
+cleared afterwards. A revoked session is not removed by its revocation: it goes when its own
+clocks run out, so the reason it ended survives it.
+
+**The built-in `retention` job removes what is past its time.** It is on wherever the scheduler is
+(`scheduler: true`), and `RETENTION_PURGE=false` turns it off. Every hour it removes from the control
+plane, and ten minutes later from every active tenant, the access log rows past the days configured
+below, the sessions no renewal can use and the login flows that are over. One instance does it. A
+container or a table that fails does not stop the others: the run reports them all in the error log.
+
+The same work by hand, for a deployment without the scheduler: `npx volcanic sessions --purge`,
+`npx volcanic auth-flows --purge` and `npx volcanic access-log --purge` on the control plane, with
+`--tenants` on every active container too. Each refuses to run without `--purge`, because removing rows
+is all it does, goes on past a container that fails, names it, and exits 1 at the end. A renewal, a
+login and an access log write also purge on about one call in fifty: that keeps a table from growing
+for ever where nothing else runs, and promises no date.
 
 **The access log keeps its rows for a time, then removes them.** A tenant row lives 90 days, a
 platform row 180: the first covers a quarterly review and the usual time an incident takes to be
 noticed, the second follows the Italian DPA's rule on system administrators (27 November 2008),
 which asks for at least six months of their logical accesses. That is a reading for the
 consumer's privacy adviser to confirm, not legal advice. Without tenants both kinds of row share
-one container and each keeps its own threshold. `npx volcanic access-log --purge` removes the rows
-past retention from the control plane, `--tenants` from every active container too; a write purges
-opportunistically on about one in fifty, as the renewal does for sessions. A value that is not a
-positive number falls back to the default rather than meaning "keep nothing".
+one container and each keeps its own threshold. The number of days is kept only where the `retention`
+job or the command above runs. A value that is not a positive number falls back to the default rather
+than meaning "keep nothing".
 
 **Two variables that are now read only to be refused.** `JWT_REFRESH_SECRET` and
 `JWT_REFRESH_EXPIRES_IN` do nothing since 5.0: the refresh credential is opaque, so there is no
@@ -251,6 +263,30 @@ raise from three layers down.
 `VOLCANIC_CUSTOM_QUERY_OPERATORS` (the `:raw` operator is gone),
 `VOLCANIC_CASE_INSENSITIVE_DEFAULT` (case sensitivity is now a property of the operator, so the
 same URL cannot mean two things on two servers).
+
+### 4.1 Stopping and restarting an instance
+
+`start()` answers `SIGTERM` and `SIGINT`, and closes in this order: no new connection, and the requests
+in flight are answered; the scheduler stops, each running job sees its `signal` aborted and is waited
+for; the `onClose` hooks run, the project's and the plugins'; the data layer closes its pools. Then the
+process ends with 0. It ends with 1 on a second signal, when closing fails, and after
+`SHUTDOWN_TIMEOUT_MS`. `server.close()` closes in the same order and does not end the process.
+`start({ handleSignals: false })` leaves the signals to a host that has its own handling.
+
+The order of the last step holds when the whole data layer reaches `start()`: `start({ ...layer })`
+hands over its `shutdown`. Closing the layer again afterwards is harmless.
+
+| Where | Setting | Value |
+|---|---|---|
+| container runtime | time between `SIGTERM` and `SIGKILL` (`docker stop --time`, `stop_grace_period`, `terminationGracePeriodSeconds`) | more than `SHUTDOWN_TIMEOUT_MS`: 35 seconds for the default. Docker's own default of 10 cuts the drain short |
+| container runtime | the process that gets the signal | Node itself: `CMD ["node", "dist/index.js"]`. A shell or `npm start` in front may keep the signal to itself |
+| container runtime | liveness probe | `GET /health` |
+| load balancer, container runtime | readiness probe | `GET /health/ready`, every few seconds, with a timeout over 2 seconds |
+| load balancer | idle timeout towards the instance | less than `HTTP_KEEP_ALIVE_TIMEOUT_MS`, or it sends a request on a connection the instance is closing |
+| load balancer | a 503 or a refused connection | try another instance: during a close every new request gets one or the other |
+
+An orchestrator that takes the instance out of rotation only after the signal needs a moment before the
+close begins, which belongs to it (a `preStop` pause in Kubernetes): the instance stops accepting at once.
 
 ---
 

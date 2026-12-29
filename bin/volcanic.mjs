@@ -92,9 +92,10 @@ async function main() {
     if (command in purges) {
       // The paging over the registry lives in `purgeContainers` (lib/database/purge.ts), where
       // it is tested past the first thousand tenants.
-      const { removed, containers } = await dataLayer.purgeContainers(layer, layer[purges[command]], { tenants: flag('tenants') })
+      const { removed, containers, failed } = await dataLayer.purgeContainers(layer, layer[purges[command]], { tenants: flag('tenants') })
       console.log(`${command}: ${removed} expired row(s) removed from ${containers} container(s)`)
-      return 0
+      for (const { container, error } of failed) console.error(`${command}: ${container} not purged: ${error.message}`)
+      return failed.length > 0 ? 1 : 0
     }
 
     if (flag('control')) {

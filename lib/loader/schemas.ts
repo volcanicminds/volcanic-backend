@@ -3,14 +3,17 @@ import _ from 'lodash'
 import { normalizePatterns } from '../util/path.js'
 import { globSync } from 'glob'
 import path from 'path'
+import { problemIn } from './problems.js'
 
-export async function apply(server: any): Promise<void> {
+/** Adds the schemas of the framework and of the project; answers what is wrong with their files. */
+export async function apply(server: any): Promise<string[]> {
+  const problems: string[] = []
   const [baseSchemaPath, customSchemaPath] = normalizePatterns(
     ['..', 'schemas', '*.{ts,js}'],
     ['src', 'schemas', '*.{ts,js}']
   )
 
-  const customSchemas: any[] = []
+  const customSchemas: { schema: any; file: string }[] = []
   const customSchemaIds = new Set()
   let schemaCount = 0
 
@@ -26,13 +29,15 @@ export async function apply(server: any): Promise<void> {
 
       schemaNames.forEach((name) => {
         const schema = schemaModule[name]
-        if (schema && typeof schema === 'object' && schema.$id) {
-          customSchemas.push(schema)
+        // One object under two names, `export const` and `export default`, is one schema.
+        const known = customSchemas.some((custom) => custom.schema === schema)
+        if (schema && typeof schema === 'object' && schema.$id && !known) {
+          customSchemas.push({ schema, file: f })
           customSchemaIds.add(schema.$id)
         }
       })
     } catch (e) {
-      if (log.w) log.warn(`Could not load custom schema file: ${f}`, e)
+      problems.push(problemIn(f, e))
     }
   }
 
@@ -53,7 +58,7 @@ export async function apply(server: any): Promise<void> {
         if (baseSchema && typeof baseSchema === 'object' && baseSchema.$id) {
           if (customSchemaIds.has(baseSchema.$id)) {
             // SMART DEEP MERGE
-            const customSchema = customSchemas.find((s) => s.$id === baseSchema.$id)
+            const customSchema = customSchemas.find(({ schema }) => schema.$id === baseSchema.$id)?.schema
 
             if (customSchema) {
               const customRequired = Array.isArray(customSchema.required) ? customSchema.required : []
@@ -79,19 +84,20 @@ export async function apply(server: any): Promise<void> {
         }
       })
     } catch (e) {
-      if (log.w) log.warn(`Could not load base schema file: ${f}`, e)
+      problems.push(problemIn(f, e))
     }
   }
 
-  customSchemas.forEach((schema) => {
+  customSchemas.forEach(({ schema, file }) => {
     if (log.d) log.debug(`* Custom schema [${schema.$id}] registered`)
     try {
       server.addSchema(schema)
       schemaCount++
-    } catch (e: any) {
-      if (log.e) log.error(`Error registering schema ${schema.$id}: ${e.message}`)
+    } catch (e) {
+      problems.push(problemIn(file, e))
     }
   })
 
   if (log.i) log.info(`Schemas loaded: ${schemaCount} referenceable by $ref`)
+  return problems
 }

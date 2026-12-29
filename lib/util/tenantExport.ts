@@ -142,7 +142,7 @@ export const exportRateLimit = () => ({ max: 10 * exportQuota().max, timeWindow:
  * on, where there are tenants. `off` says why not, for the warning at the start.
  */
 export function exportRetention(): { days: number; off: string | null } {
-  const days = envInt('TENANT_EXPORT_RETENTION_DAYS', 0)
+  const days = envInt('TENANT_EXPORT_RETENTION_DAYS', 0, { min: 0 })
   if (!isTenancyEnabled()) return { days, off: 'this deployment has no tenants' }
   if (days <= 0) return { days, off: 'TENANT_EXPORT_RETENTION_DAYS is not set' }
   if (!global.config?.options?.scheduler) return { days, off: 'the scheduler is off' }

@@ -19,7 +19,7 @@ export type CorsOrigin = boolean | string | string[]
 export type CorsCheck = { ok: boolean; fatal: boolean; reason?: string }
 
 /** The @fastify/cors options these helpers read. Every other key passes through untouched. */
-export type CorsOptionsLike = { origin?: unknown; credentials?: unknown; allowedHeaders?: unknown }
+export type CorsOptionsLike = { origin?: unknown; credentials?: unknown; allowedHeaders?: unknown; exposedHeaders?: unknown }
 
 /** True for every spelling of "any origin" that @fastify/cors accepts. */
 export function isWildcardOrigin(origin: unknown): boolean {
@@ -63,15 +63,59 @@ export function withTenantHeader<T extends CorsOptionsLike | null | undefined>(
   tenants: { strategy?: string; resolver?: string; headerKey?: string } | null
 ): T {
   if (!options || !tenants?.strategy || (tenants.resolver ?? 'header') !== 'header') return options
-  const key = tenants.headerKey || 'x-tenant-id'
-  const listed = (list: string[]) => list.some((h) => h.trim().toLowerCase() === key.toLowerCase())
+  const allowedHeaders = listing(options.allowedHeaders, [tenants.headerKey || 'x-tenant-id'])
+  return allowedHeaders === options.allowedHeaders ? options : ({ ...options, allowedHeaders } as T)
+}
 
-  const headers = options.allowedHeaders
-  if (typeof headers === 'string') {
-    return listed(headers.split(',')) ? options : ({ ...options, allowedHeaders: `${headers}, ${key}` } as T)
-  }
-  if (!Array.isArray(headers) || listed(headers.map(String))) return options
-  return { ...options, allowedHeaders: [...headers, key] } as T
+/** `list`, a string or an array as @fastify/cors takes it, with the `names` it lacks. Unset stays unset. */
+function listing(list: unknown, names: readonly string[]): unknown {
+  const written = typeof list === 'string' ? list.split(',') : list
+  if (!Array.isArray(written)) return list
+  const present = new Set(written.map((h) => String(h).trim().toLowerCase()))
+  const missing = names.filter((name) => !present.has(name.toLowerCase()))
+  if (!missing.length) return list
+  return typeof list === 'string' ? [list, ...missing].join(', ') : [...written, ...missing]
+}
+
+/** What a tus client sends: a preflight that does not list them stops the upload before it starts. */
+const UPLOAD_REQUEST_HEADERS = [
+  'Tus-Resumable',
+  'Upload-Length',
+  'Upload-Offset',
+  'Upload-Metadata',
+  'Upload-Defer-Length',
+  'Upload-Concat',
+  'X-HTTP-Method-Override',
+  'X-Requested-With'
+] as const
+
+/** What it reads from the answers: unexposed, a browser hides them, and the client cannot resume. */
+const UPLOAD_RESPONSE_HEADERS = [
+  'Location',
+  'Tus-Resumable',
+  'Tus-Version',
+  'Tus-Extension',
+  'Tus-Max-Size',
+  'Upload-Length',
+  'Upload-Offset',
+  'Upload-Metadata',
+  'Upload-Defer-Length',
+  'Upload-Concat',
+  'Upload-Expires'
+] as const
+
+/**
+ * The headers of the upload protocol in both lists, where a transfer manager is mounted: the
+ * uploads follow the policy of every other route, origins included. An unset request list is not
+ * touched, as above; an unset response list exposes nothing, so it is written.
+ */
+export function withTransferHeaders<T extends CorsOptionsLike | null | undefined>(options: T, mounted: boolean): T {
+  if (!options || !mounted) return options
+  return {
+    ...options,
+    allowedHeaders: listing(options.allowedHeaders, UPLOAD_REQUEST_HEADERS),
+    exposedHeaders: listing(options.exposedHeaders ?? [], UPLOAD_RESPONSE_HEADERS)
+  } as T
 }
 
 /** Whether credentials may be granted for this allowlist. Never against a wildcard. */

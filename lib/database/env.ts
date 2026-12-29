@@ -17,20 +17,25 @@
 // both sides may reach. Forty lines of a rule with no state is the cheaper of the two prices.
 //
 
-/** A positive integer from the environment, or the default. Never zero, never NaN. */
+/**
+ * A positive integer from the environment, or the default. Zero is read only where the caller
+ * declares `min: 0`, because there it means something (no limit, no tolerance): anywhere else it
+ * is a mistake, and the default holds.
+ */
 export function envInt(name: string, fallback: number, opts: { min?: number; max?: number } = {}): number {
   const raw = process.env[name]
   if (raw === undefined || String(raw).trim() === '') return fallback
 
+  const { min, max } = opts
   const value = Number(raw)
-  if (!Number.isFinite(value) || !Number.isInteger(value) || value <= 0) {
-    if (globalThis.log?.w) globalThis.log.warn(`${name}='${raw}' is not a positive integer: using ${fallback}`)
+  if (!Number.isInteger(value) || value < (min === 0 ? 0 : 1)) {
+    const accepted = min === 0 ? 'zero or a positive integer' : 'a positive integer'
+    if (globalThis.log?.w) globalThis.log.warn(`${name}='${raw}' is not ${accepted}: using ${fallback}`)
     return fallback
   }
 
   // Clamped rather than refused, and reported: a limit typed one digit too long should not
   // stop an instance from starting, and should not silently become what was typed either.
-  const { min, max } = opts
   if (min !== undefined && value < min) {
     if (globalThis.log?.w) globalThis.log.warn(`${name}=${value} is below the minimum ${min}: using ${min}`)
     return min

@@ -343,8 +343,11 @@ export interface TransferManagement {
   onUploadCreate(callback: TransferCallback): void
   onUploadFinish(callback: TransferCallback): void
   onUploadTerminate(callback: TransferCallback): void
-  /** Serves a tus request as `owner`; an upload bound to another owner answers 404. */
-  handle(req: any, res: any, owner?: string): Promise<void>
+  /**
+   * Serves a tus request as `owner`; an upload bound to another owner answers 404. With
+   * `cors: 'host'` the CORS headers are already on `res`, and it adds none of its own.
+   */
+  handle(req: any, res: any, owner?: string, options?: { cors?: 'host' }): Promise<void>
   /** Deletes every upload whose `owner` `owns` answers true for, finished or not; answers how many went. */
   removeOwned(owns: (owner: string) => boolean): Promise<number>
   /** Asked only for a request that authenticated no subject: `true` serves it anyway. */
@@ -370,6 +373,12 @@ metadata as `owner` and answers 404 to every other subject, as for an upload tha
 A route that reads an upload from the manager's store (rag's claim of an original) compares that
 `owner` with `req.transferOwner()`, which the framework decorates every request with once the
 endpoint is mounted.
+
+**From which pages.** The `cors` entry of `config/plugins.ts` decides, as for every other route. With a
+manager mounted, the headers a tus client sends join `allowedHeaders` and the ones it reads join
+`exposedHeaders`, whatever the project wrote there. The framework copies the headers of the reply (CORS,
+Helmet, the request id) to the raw response and calls `handle` with `cors: 'host'`: the manager must add
+no `Access-Control-*` header, not even for an origin the policy refuses, which has none on `res`.
 
 With tenants the endpoint is a tenant route, like every route without `scope: 'control'`: the
 tenant comes from the token, and the subject is looked up in that tenant's container. An anonymous
@@ -400,6 +409,14 @@ export interface ConnectionProvider {
   tenant(tenant: Tenant, scope?: RequestScope): Promise<TenantHandle>
   /** Called once per request, after the response: releases what the request borrowed. */
   releaseRequestScope(scope: RequestScope): Promise<void>
+  /**
+   * Runs `work` under a lock every instance shares, or answers `null` at once when it is taken.
+   * Without it a scheduled job runs on every instance.
+   */
+  withLock?<T>(name: string, work: () => Promise<T>): Promise<T | null>
+  /** Asks the control database a trivial query; rejects past `timeoutMs`. Readiness calls it. */
+  ping?(timeoutMs: number): Promise<void>
+  /** Closes the pools. The server and the application may both call it: the second call changes nothing. */
   shutdown(): Promise<void>
 }
 

@@ -27,6 +27,8 @@ import { emergencyMfaReset } from './lib/loader/mfaReset.js'
 import { ensureGenesisAdmin } from './lib/loader/genesis.js'
 import { assertControlSchemaCurrent } from './lib/loader/schemaVersion.js'
 import * as loaderSchedules from './lib/loader/schedules.js'
+import { refuseProblems } from './lib/loader/problems.js'
+import { closeDataLayerLast, handleSignals as closeOnSignals, stopJobsFirst } from './lib/loader/shutdown.js'
 import * as loaderTenant from './lib/loader/tenant.js'
 import { registerTelemetry, startTelemetry } from './lib/loader/telemetry.js'
 import { mountTransfer } from './lib/loader/transfer.js'
@@ -48,7 +50,7 @@ import cookie from '@fastify/cookie'
 import require from './lib/util/require.js'
 import { assertSecretStrength } from './lib/util/secret.js'
 import { packageKeys } from './lib/util/tenantPackage.js'
-import { assertCorsOptions, withTenantHeader } from './lib/util/cors.js'
+import { assertCorsOptions, withTenantHeader, withTransferHeaders } from './lib/util/cors.js'
 import { tenantsConfig } from './lib/util/tenancy.js'
 import { assertPolicies, controlPolicy, floorPolicy, mfaAvailable } from './lib/util/mfaPolicy.js'
 import { assertAccountCreation } from './lib/auth/accountCreation.js'
@@ -60,6 +62,7 @@ import type {
   AuthFlowManagement,
   Authenticator,
   ChallengeDeliveryManagement,
+  DataProvider,
   DestructionManagement,
   ExternalIdentityManagement,
   IdentityProviderManagement,
@@ -113,14 +116,18 @@ import { captureDeploymentSecrets } from './lib/auth/providers.js'
 // logger has to see the `LOG_*` and `NODE_ENV` that live in `.env`.
 const logger = createLogger()
 global.log = logger
+// What the tools package asks before it writes on `global.log`, whose level then decides line by line.
+global.isLoggingEnabled = logger.isLevelEnabled('fatal')
 
 async function addFastifyRouting(server: FastifyInstance) {
   log.trace('Add server routes')
 
   await loaderTenant.apply(server)
-  await loaderHooks.apply(server)
-  await loaderSchemas.apply(server)
-  await loaderRouter.apply(server)
+  refuseProblems([
+    ...(await loaderHooks.apply(server)),
+    ...(await loaderSchemas.apply(server)),
+    ...(await loaderRouter.apply(server))
+  ])
 }
 
 async function addFastifySwagger(server: FastifyInstance) {
@@ -222,8 +229,8 @@ const preload = async () => {
 /**
  * What `start()` takes: the managers to inject, each optional, plus the authenticators that feed
  * the registry. A manager left out, or passed as `undefined`, is the Null Object. The
- * data layer's `start()` result is accepted as it is, with the keys that are not managers
- * (`provider`, `migrations`, ...), which is why the type stays open.
+ * data layer's `start()` result is accepted as it is. Any other key is refused: a manager under a
+ * misspelt name would leave the Null Object in its place, and nothing would say so.
  */
 export interface StartOptions {
   userManager?: UserManagement
@@ -251,15 +258,75 @@ export interface StartOptions {
   noticeSources?: readonly NoticeSource[]
   /** The project's part in the creation of every user, in the transaction that creates it. */
   onUserCreated?: OnUserCreated
-  [key: string]: unknown
+  /**
+   * `false` leaves `SIGTERM` and `SIGINT` to the host, which then calls `server.close()` itself.
+   * Default true: the first signal closes the server and ends the process.
+   */
+  handleSignals?: boolean
+  /** The data layer's: what opens a request's handles. Decorated on the server, like the three below. */
+  provider?: DataProvider
+  migrations?: object
+  migrateTenants?: (...args: never[]) => Promise<unknown>
+  /** The data layer's: closing the server calls it, last. */
+  shutdown?: () => Promise<void>
+}
+
+/** The managers a server has when nothing is injected (Null Object pattern). */
+const defaultManagers = {
+  userManager: defaultUserManager,
+  tokenManager: defaultTokenManager,
+  trackingManager: defaultTrackingManager,
+  mfaManager: defaultMfaManager,
+  transferManager: defaultTransferManager,
+  tenantManager: defaultTenantManager,
+  systemUserManager: defaultSystemUserManager,
+  impersonationManager: defaultImpersonationManager,
+  destructionManager: defaultDestructionManager,
+  sessionManager: defaultSessionManager,
+  authFlowManager: defaultAuthFlowManager,
+  externalIdentityManager: defaultExternalIdentityManager,
+  identityProviderManager: defaultIdentityProviderManager,
+  challengeDeliveryManager: defaultChallengeDeliveryManager,
+  accessLogManager: defaultAccessLogManager,
+  governanceLogManager: defaultGovernanceLogManager,
+  settingManager: defaultSettingManager,
+  noticeManager: defaultNoticeManager
+}
+
+/** What `start()` takes besides the managers. */
+const OTHER_OPTIONS: Record<Exclude<keyof StartOptions, keyof typeof defaultManagers>, true> = {
+  authenticators: true,
+  tenantLifecycles: true,
+  noticeSources: true,
+  onUserCreated: true,
+  handleSignals: true,
+  provider: true,
+  migrations: true,
+  migrateTenants: true,
+  shutdown: true
+}
+
+function assertStartOptions(options: StartOptions): void {
+  const unknown = Object.keys(options).filter((key) => !(key in defaultManagers) && !(key in OTHER_OPTIONS))
+  if (!unknown.length) return
+  const managers = Object.keys(defaultManagers).join(', ')
+  throw new Error(`start(): unknown ${unknown.join(', ')}. The managers are ${managers}; beside them: ${Object.keys(OTHER_OPTIONS).join(', ')}`)
 }
 
 const start = async (decorators: StartOptions = {}) => {
+  // Everything that can refuse a configuration does it before `listen()`: an instance that is
+  // going to stop must not have answered a request, nor its health check.
+  assertStartOptions(decorators)
   if (!global.config) await preload()
   if (!global.authFlows) global.authFlows = await loaderAuthFlows.load()
 
   const begin = new Date().getTime()
   mark.print(logger)
+
+  // A value that is written and is not a policy stops the boot, as a bad `AUTH_MODE` does:
+  // reading it as "the default" is how a setting comes to mean the opposite of what it says.
+  assertPolicies()
+  assertAccountCreation()
 
   // Configure the in-memory per-route cache and expose it (`global.cache` + the
   // `invalidateCache`/`cache` package exports). Logs the effective config.
@@ -275,17 +342,36 @@ const start = async (decorators: StartOptions = {}) => {
   // Written out rather than left to Fastify's default, so the ceiling on a JSON body is a
   // number the deployment can read and change. Transfers do not go through it: they stream.
   const bodyLimit = envInt('BODY_LIMIT', 1048576)
+  // How long a client may take to send a whole request, 0 for no limit. Uploads are held to an
+  // idle limit instead (lib/loader/transfer.ts).
+  const requestTimeout = envInt('HTTP_REQUEST_TIMEOUT_MS', 120_000, { min: 0 })
+  const port = envInt('PORT', 2230, { min: 0, max: 65_535 })
   const server: FastifyInstance = fastify({
     loggerInstance: logger as FastifyBaseLogger,
     childLoggerFactory: requestLogger,
     logController: new LogController({ disableRequestLogging: !yn(process.env.LOG_FASTIFY, false) }),
     bodyLimit,
+    requestTimeout,
+    // Longer than the idle timeout of the load balancer in front, or it reuses a connection this
+    // side has just closed.
+    keepAliveTimeout: envInt('HTTP_KEEP_ALIVE_TIMEOUT_MS', 72_000),
+    http: {
+      // Node looks for expired requests at this interval, 30 s unless told: a shorter limit needs a
+      // shorter one.
+      connectionsCheckingInterval: Math.min(30_000, Math.ceil(requestTimeout / 4) || 30_000),
+      // The limit on the head alone, 60 s unless told. Node applies the longer of the two to the whole
+      // request, so a shorter `requestTimeout` counts only when this one is no longer than it.
+      headersTimeout: Math.min(60_000, requestTimeout || 60_000)
+    },
+    forceCloseConnections: 'idle',
+    return503OnClosing: true,
     trustProxy: trustedProxies(process.env.TRUSTED_PROXIES)
   })
   global.server = server
   await registerTelemetry(server)
+  closeDataLayerLast(server, decorators.shutdown)
 
-  const { HOST: host = '0.0.0.0', PORT: port = '2230' } = process.env
+  const { HOST: host = '0.0.0.0' } = process.env
   // One hour: the browser session renews itself from the refresh token, so the access token only
   // has to outlive a request, and a stolen one is worth an hour. It holds because renewal exists
   // in both modes; without it the default would be a logout.
@@ -351,8 +437,10 @@ const start = async (decorators: StartOptions = {}) => {
     // that writes its own `config/plugins.ts` replaces that default whole, and the one
     // combination that must never reach production has to be caught wherever it was written.
     // The tenant header joins the allowlist where the backend reads it: without it a
-    // browser console on another origin cannot even send its login.
-    const corsOptions = withTenantHeader(plugins.cors, tenantsConfig())
+    // browser console on another origin cannot even send its login. The same for the headers of
+    // the upload protocol, where uploads are served.
+    const uploads = decorators.transferManager?.isImplemented() === true
+    const corsOptions = withTransferHeaders(withTenantHeader(plugins.cors, tenantsConfig()), uploads)
     assertCorsOptions(corsOptions, { prod: process.env.NODE_ENV === 'production' })
     await server.register(cors, corsOptions || {})
   }
@@ -406,15 +494,14 @@ const start = async (decorators: StartOptions = {}) => {
 
   const schedules = await loaderSchedules.load()
   warnExportCleanupOff()
-  // Before `ready()` and `listen()`, the only moments Fastify accepts a hook.
-  const closing = loaderSchedules.closingSignal(server)
 
   // `authenticators` is not a manager and is not decorated: it feeds the registry, which is.
   // `tenantLifecycles` and `noticeSources` are not managers either: each is checked here and
-  // decorated as a list, and `onUserCreated` as a function or null.
+  // decorated as a list, and `onUserCreated` as a function or null. `handleSignals` is for the
+  // end of this function.
   // An `undefined` value keeps the default: `{ ...layer, challengeDeliveryManager: maybe() }` must not
   // replace a Null Object with nothing, which every caller asks `isImplemented()` of.
-  const { authenticators, tenantLifecycles, noticeSources, onUserCreated, ...given } = decorators
+  const { authenticators, tenantLifecycles, noticeSources, onUserCreated, handleSignals = true, ...given } = decorators
   const lifecycles = tenantLifecyclesOf(tenantLifecycles)
   const sources = noticeSourcesOf(noticeSources)
   if (global.config?.options?.manifest?.enabled) manifestI18n()
@@ -424,27 +511,7 @@ const start = async (decorators: StartOptions = {}) => {
   const injected = Object.fromEntries(Object.entries(given).filter(([, value]) => value !== undefined))
 
   // Decorators with Defaults (Null Object Pattern)
-  const managers: Record<string, unknown> = {
-    userManager: defaultUserManager,
-    tokenManager: defaultTokenManager,
-    trackingManager: defaultTrackingManager,
-    mfaManager: defaultMfaManager,
-    transferManager: defaultTransferManager,
-    tenantManager: defaultTenantManager,
-    systemUserManager: defaultSystemUserManager,
-    impersonationManager: defaultImpersonationManager,
-    destructionManager: defaultDestructionManager,
-    sessionManager: defaultSessionManager,
-    authFlowManager: defaultAuthFlowManager,
-    externalIdentityManager: defaultExternalIdentityManager,
-    identityProviderManager: defaultIdentityProviderManager,
-    challengeDeliveryManager: defaultChallengeDeliveryManager,
-    accessLogManager: defaultAccessLogManager,
-    governanceLogManager: defaultGovernanceLogManager,
-    settingManager: defaultSettingManager,
-    noticeManager: defaultNoticeManager,
-    ...injected
-  }
+  const managers: Record<string, unknown> = { ...defaultManagers, ...injected }
 
   // Register decorators on Server instance (Dependency Injection)
   await Promise.all(
@@ -492,11 +559,17 @@ const start = async (decorators: StartOptions = {}) => {
   // a platform identity with tenants, a user of the control container without (docs/SECURITY_MFA.md).
   await emergencyMfaReset(server)
 
+  // The last hooks to be added, and before `ready()` and `listen()`, after which Fastify takes none.
+  const runs = loaderSchedules.jobRuns()
+  stopJobsFirst(server, runs)
+
   // --- MANIFEST DUMP (CI snapshot, decoupled from a live BE) ---
   // Opt-in via env: MANIFEST_DUMP=<path> writes the manifest to file. With
-  // MANIFEST_DUMP_EXIT=true the server skips listen() and returns (pure dump command).
+  // MANIFEST_DUMP_EXIT=true the server skips listen() and returns (pure dump command); a dump that
+  // failed then ends the process with 1, or a build would go on with the file of the time before.
   const manifestDumpPath = process.env.MANIFEST_DUMP
   if (manifestDumpPath) {
+    const exits = yn(process.env.MANIFEST_DUMP_EXIT, false)
     try {
       await server.ready()
       const { writeFileSync } = await import('node:fs')
@@ -506,28 +579,19 @@ const start = async (decorators: StartOptions = {}) => {
       writeFileSync(manifestDumpPath, JSON.stringify(generateManifest(server, { plane }), null, 2))
       if (log.i) log.info(`Manifest 📄 dumped to ${manifestDumpPath}`)
     } catch (e) {
-      const message = e instanceof Error ? e.message : String(e)
-      if (log.e) log.error(`Manifest dump failed: ${message}`)
+      if (log.e) log.error({ err: e }, `Manifest dump failed: ${manifestDumpPath} not written`)
+      if (exits) process.exitCode = 1
     }
-    if (yn(process.env.MANIFEST_DUMP_EXIT, false)) {
+    if (exits) {
+      // The data layer closes with the server: an open connection would keep the process alive.
       await server.close()
-      // Close the data-layer connection too, otherwise it keeps the event loop alive
-      // and the process never exits. Runtime access only (no data-layer import).
-      try {
-        await (globalThis as typeof globalThis & { connection?: { destroy?: () => Promise<unknown> } }).connection?.destroy?.()
-      } catch {
-        /* best-effort */
-      }
       return server
     }
   }
   // -------------------------------------------------
 
   await server
-    .listen({
-      port: Number(port),
-      host: host
-    })
+    .listen({ port, host })
     .then((address) => {
       if (log.i) {
         // Milliseconds to seconds.
@@ -538,15 +602,6 @@ const start = async (decorators: StartOptions = {}) => {
       // The policy the auth controllers ENFORCE, read from where they read it. Two planes: the
       // deployment value is the floor, and the control plane may be stricter. A tenant's own
       // value lives in its registry row and is resolved per request.
-      // A value that is written and is not a policy stops the boot, as a bad `AUTH_MODE` does:
-      // reading it as "the default" is how a setting comes to mean the opposite of what it says.
-      try {
-        assertPolicies()
-        assertAccountCreation()
-      } catch (error) {
-        if (log.f) log.fatal(`Startup Security: ${(error as Error).message}`)
-        process.exit(1)
-      }
       const floor = floorPolicy()
       const controlPlane = controlPolicy()
       const stated = controlPlane === floor ? `${floor}` : `${floor}, control plane ${controlPlane}`
@@ -579,7 +634,8 @@ const start = async (decorators: StartOptions = {}) => {
       }
     })
 
-  loaderSchedules.start(server, schedules, closing)
+  loaderSchedules.start(server, schedules, runs)
+  if (handleSignals) closeOnSignals(server)
   return server
 }
 

@@ -1,3 +1,4 @@
+import { envInt } from '../../util/env.js'
 import { isTenancyEnabled } from '../../util/tenancy.js'
 import { isTokenPairingEnabled, pairingRateLimit } from '../../util/tokenPairing.js'
 
@@ -17,8 +18,8 @@ import { isTokenPairingEnabled, pairingRateLimit } from '../../util/tokenPairing
 // self-registered (docs/SCHEMA_V5.md §3.2).
 //
 const authRateLimit = {
-  max: Math.floor(Number(process.env.AUTH_RATELIMIT_MAX) || 10),
-  timeWindow: Math.floor(Number(process.env.AUTH_RATELIMIT_WINDOW) || 60000)
+  max: envInt('AUTH_RATELIMIT_MAX', 10),
+  timeWindow: envInt('AUTH_RATELIMIT_WINDOW', 60000)
 }
 const perMinute = (max: number) => ({ max, timeWindow: 60000 })
 

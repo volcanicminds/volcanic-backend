@@ -1,3 +1,4 @@
+import { isIP } from 'node:net'
 import type { FastifyRequest } from 'fastify'
 import type { TenantsConfig } from '../../types/global.js'
 
@@ -38,10 +39,13 @@ export function declaredTenant(req: FastifyRequest, tenants: TenantsConfig | nul
  * `acme.localhost` or a bare IP. The rule is deliberately arithmetic rather than clever,
  * because the alternative is a public-suffix list, and a wrong guess there would resolve a
  * request to the wrong customer. A deployment on `localhost` uses the header resolver.
+ *
+ * The host is Fastify's `req.hostname`: `X-Forwarded-Host` when the request comes through a proxy
+ * of `TRUSTED_PROXIES`, the `Host` header from anyone else.
  */
 function subdomainOf(req: FastifyRequest, level: number): string | undefined {
-  const host = String((req.headers?.host as string) || '').split(':')[0]
-  if (!host || level < 1) return undefined
+  const host = req.hostname
+  if (!host || isIP(host) || level < 1) return undefined
 
   const labels = host.split('.')
   if (labels.length < level + 2) return undefined

@@ -337,7 +337,8 @@ describe('loader/tenant · a return from a provider, resolved from the flow stat
 })
 
 describe('util/tenantResolution · the declared tenant', () => {
-  const req = (headers: any) => ({ headers }) as any
+  // `hostname` as Fastify reads it off the header.
+  const req = (headers: any) => ({ headers, hostname: /^(\[.*\]|[^:]*)/.exec(headers.host ?? '')?.[0] }) as any
 
   it('reads the configured header, case-insensitively, and lowercases the value', () => {
     const cfg: any = { resolver: 'header', headerKey: 'X-Tenant-Id' }
@@ -361,6 +362,22 @@ describe('util/tenantResolution · the declared tenant', () => {
     expect(declaredTenant(req({ host: 'example.com' }), level(1))).toBe(undefined)
     expect(declaredTenant(req({ host: 'acme.localhost' }), level(1))).toBe(undefined)
     expect(declaredTenant(req({ host: 'localhost:2230' }), level(1))).toBe(undefined)
+    // The labels of an address are numbers, not names.
+    expect(declaredTenant(req({ host: '10.0.0.5:2230' }), level(1))).toBe(undefined)
+    expect(declaredTenant(req({ host: '[::1]:2230' }), level(1))).toBe(undefined)
+  })
+
+  it('reads the host a trusted proxy forwards, and never the one anybody else writes', async () => {
+    const seen = async (trustProxy: boolean) => {
+      const server = fastify({ trustProxy })
+      server.get('/', async (request) => ({ tenant: declaredTenant(request, { resolver: 'subdomain' } as any) ?? null }))
+      const headers = { host: 'backend.internal.example', 'x-forwarded-host': 'acme.example.com' }
+      const answer = (await server.inject({ url: '/', headers })).json()
+      await server.close()
+      return answer.tenant
+    }
+    expect(await seen(true)).toBe('acme')
+    expect(await seen(false)).toBe('backend')
   })
 
   it('never reads the query string', () => {

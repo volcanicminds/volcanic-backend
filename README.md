@@ -41,7 +41,13 @@ row-level permissions applied after everything the URL asked for. A filter it ca
 answers 400.
 
 Failures are visible. The boot refuses a weak signing secret, an unknown auth mode, a CORS wildcard with
-credentials and a tenancy strategy it cannot isolate; an audit write that fails fails the request.
+credentials and a tenancy strategy it cannot isolate, and names every route, controller, hook or schema file
+that does not load; an audit write that fails fails the request.
+
+An instance stops in order. On `SIGTERM` it answers the requests in flight, waits for the running jobs, runs the
+`onClose` hooks and closes the data layer; `GET /health` and `GET /health/ready` are its two probes. What a load
+balancer and a container runtime must be set to is in
+[docs/CONFIGURATION_V5.md](docs/CONFIGURATION_V5.md), §4.1.
 
 Also included: role-based access, capabilities for the admin consoles, change tracking, a job scheduler, a
 per-route response cache, Swagger, rate limiting, CORS, Helmet, multipart uploads, static files and

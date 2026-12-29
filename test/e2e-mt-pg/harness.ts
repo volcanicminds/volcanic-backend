@@ -179,8 +179,8 @@ export async function setup(
 
 export async function teardown() {
   if (server) await server.close()
-  // The server does not own the data layer's pools: left open, they outlive the suite and hold
-  // connections to databases the next suite drops.
+  // The server closes the data layer it was given. This is for a boot that failed before there was
+  // a server: left open, the pools hold connections to databases the next suite drops.
   if (shutdownDataLayer) await shutdownDataLayer()
   shutdownDataLayer = null
   if (admin) await admin.end()

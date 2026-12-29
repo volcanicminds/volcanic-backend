@@ -5,8 +5,8 @@ import { start } from './index.js'
 ;(global as any).npmDebugServerStarted = true
 
 start().catch((err) => {
-  // Known fatal config errors already call process.exit(1) before this point;
-  // this guards every other startup failure from becoming an unhandled rejection.
+  // Every refusal of the boot ends here but a few that call process.exit(1) themselves
+  // (weak secrets, unsafe CORS): it must not become an unhandled rejection.
   console.error('Fatal: server failed to start', err)
   process.exit(1)
 })

@@ -58,6 +58,14 @@ describe('util/env · reading a tunable (T-9.4)', () => {
     expect(warnings[0]).toContain('PROBE_INT')
   })
 
+  it('reads zero where the caller says it means something, and there alone', () => {
+    withEnv('PROBE_INT', '0', () => expect(envInt('PROBE_INT', 7, { min: 0 })).toBe(0))
+    expect(warnings).toEqual([])
+    withEnv('PROBE_INT', '-1', () => expect(envInt('PROBE_INT', 7, { min: 0 })).toBe(7))
+    withEnv('PROBE_INT', '0', () => expect(envInt('PROBE_INT', 7)).toBe(7))
+    expect(warnings.length).toBe(2)
+  })
+
   it('clamps to the bounds rather than refusing to start, and reports the clamp', () => {
     // A digit too many should not stop an instance; it should also not become what was typed.
     withEnv('PROBE_INT', '3', () => expect(envInt('PROBE_INT', 12, { min: 12 })).toBe(12))

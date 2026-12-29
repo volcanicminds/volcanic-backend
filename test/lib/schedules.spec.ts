@@ -12,7 +12,9 @@ import { fastifySchedule } from '@fastify/schedule'
 import { CronJob, Task } from 'toad-scheduler'
 import path from 'path'
 import { fileURLToPath } from 'url'
-import { closingSignal, load, runnerFor, start } from '../../lib/loader/schedules.js'
+import { jobRuns, load, runnerFor, start } from '../../lib/loader/schedules.js'
+import { stopJobsFirst } from '../../lib/loader/shutdown.js'
+import { jobs } from '../../lib/schedules/retention.job.js'
 import { currentTenantId } from '../../lib/util/requestContext.js'
 
 ;(global as any).log = {}
@@ -173,9 +175,14 @@ describe('loader/schedules · where a job runs (T-3.4)', () => {
     expect(seen.length).toBe(0)
   })
 
-  it('refuses to run at all without a data layer', async () => {
+  it('without a data layer runs a control job with no handle, and refuses one that names a tenant', async () => {
+    const received: unknown[] = []
+    await runnerFor({} as any, 'plain', {} as any, async (ctx) => void received.push(ctx), never)()
+    expect(received).toEqual([undefined])
+
     const { fn } = recorder()
-    await expect(runnerFor({} as any, 'plain', {} as any, fn, never)()).rejects.toThrow(/no data layer is loaded/)
+    const nightly = runnerFor({} as any, 'nightly', { scope: 'tenant', tenant: 'acme' } as any, fn, never)
+    await expect(nightly()).rejects.toThrow(/no data layer is loaded/)
   })
 })
 
@@ -197,12 +204,12 @@ describe('loader/schedules · what loads and what does not (T-3.4)', () => {
     const names = jobs.map((j: any) => j.jobName).sort()
 
     // `plain` declares nothing and is kept: its plane is the control plane, by default.
-    expect(names).toEqual(['cron.job', 'good.job', 'pair.job:corpus', 'pair.job:shared', 'plain.job', 'shared.job'])
+    expect(names).toEqual(['cron.job', 'good.job', 'pair.job:corpus', 'pair.job:shared', 'plain.job', 'retention.job:control', 'retention.job:tenants', 'shared.job'])
     expect(jobs.find((j: any) => j.jobName === 'good.job').schedule.concurrency).toBe(2)
     expect(jobs.find((j: any) => j.jobName === 'plain.job').schedule.scope).toBe('control')
   })
 
-  it('refuses at load a cron expression or a timezone the scheduler would refuse, naming the job', async () => {
+  it('refuses at load a cron expression, a timezone or an interval the scheduler would refuse, naming the job', async () => {
     // Left to the scheduler, the refusal comes after listen() and stops the start.
     const previousLog = (global as any).log
     const errors: string[] = []
@@ -216,6 +223,8 @@ describe('loader/schedules · what loads and what does not (T-3.4)', () => {
     expect(errors.find((m) => m.startsWith('* Job stepped.job: schedule.cron is not readable'))).toMatch(/0\/10/)
     expect(errors.find((m) => m.startsWith('* Job zoned.job: schedule.cron is not readable'))).toMatch(/Mars\/Olympus/)
     expect(errors.some((m) => m.startsWith('* Job cron.job'))).toBe(false)
+    expect(errors.find((m) => m.startsWith('* Job interval.job:short:'))).toMatch(/greater or equal to 1s/)
+    expect(errors.find((m) => m.startsWith('* Job interval.job:long:'))).toMatch(/shorter than 24 days/)
   })
 
   it("loads each job of a file's `jobs` under its own name, checks each alone, and refuses a file exporting both forms", async () => {
@@ -300,10 +309,10 @@ describe('loader/schedules · the cron timezone reaches the scheduler (D-24)', (
     start(server, [
       {
         jobName: 'tz.job',
-        schedule: { active: true, type: 'cron', async: false, cron },
+        schedule: { active: true, type: 'cron', cron },
         job: () => {}
       }
-    ], never)
+    ], jobRuns())
     return added[0]
   }
 
@@ -366,16 +375,147 @@ describe('loader/schedules · a real server boots with an active job', () => {
     const server = fastify()
     server.decorate('provider', fakeServer().provider)
     await server.register(fastifySchedule)
-    const closing = closingSignal(server)
+    const runs = jobRuns()
+    stopJobsFirst(server, runs)
     await server.listen({ port: 0, host: '127.0.0.1' })
 
     const { seen, fn } = recorder()
     const interval = { hours: 1, runImmediately: true }
-    start(server, [{ jobName: 'tick.job', schedule: { active: true, type: 'interval', async: true, interval }, job: fn }], closing)
+    start(server, [{ jobName: 'tick.job', schedule: { active: true, type: 'interval', interval }, job: fn }], runs)
     for (let i = 0; i < 50 && !seen.length; i++) await new Promise((resolve) => setTimeout(resolve, 10))
     expect(seen.map((s) => s.jobName)).toEqual(['tick.job'])
 
     await server.close()
-    expect(closing.aborted).toBe(true)
+    expect(runs.signal.aborted).toBe(true)
+  })
+
+  it('never starts a second run of a job while the first is going, and closing waits for it', async () => {
+    const server = fastify()
+    await server.register(fastifySchedule)
+    const runs = jobRuns()
+    stopJobsFirst(server, runs)
+    await server.listen({ port: 0, host: '127.0.0.1' })
+
+    let begun = 0
+    let ended = 0
+    const job = async () => {
+      begun++
+      await new Promise((resolve) => setTimeout(resolve, 1500))
+      ended++
+    }
+    const schedule = { active: true, type: 'interval', preventOverrun: true, interval: { seconds: 1, runImmediately: true } }
+    start(server, [{ jobName: 'slow.job', schedule, job }], runs)
+    await new Promise((resolve) => setTimeout(resolve, 1200))
+    expect({ begun, ended }).toEqual({ begun: 1, ended: 0 })
+
+    await server.close()
+    expect({ begun, ended }).toEqual({ begun: 1, ended: 1 })
+  })
+})
+
+describe('loader/schedules · one instance runs a tick', () => {
+  /** What the instances share: the locks of one database, as `withLock` hands them out. */
+  function cluster() {
+    const held = new Set<string>()
+    const instance = () => ({
+      provider: {
+        control: async () => CONTROL,
+        async withLock(name: string, body: () => Promise<unknown>) {
+          if (held.has(name)) return null
+          held.add(name)
+          try {
+            return await body()
+          } finally {
+            held.delete(name)
+          }
+        }
+      }
+    })
+    return { instance, held }
+  }
+  const HOURLY = { type: 'interval', interval: { hours: 1 } }
+
+  it('leaves the tick to the instance that has it, even once its work is done', async () => {
+    const { instance, held } = cluster()
+    const ran: string[] = []
+    const runs = jobRuns()
+    const on = (name: string) => runnerFor(instance(), 'nightly', HOURLY as any, async () => void ran.push(name), runs.signal, runs.track)
+    await on('first')()
+    await on('second')()
+    expect(ran).toEqual(['first'])
+    expect([...held]).toEqual(['job:public:nightly'])
+
+    // An instance that closes hands its ticks over.
+    await runs.stop()
+    expect(held.size).toBe(0)
+    await on('third')()
+    expect(ran).toEqual(['first', 'third'])
+  })
+
+  it('runs on every instance with `singleton: false`', async () => {
+    const { instance } = cluster()
+    let ran = 0
+    const schedule: any = { ...HOURLY, singleton: false }
+    await Promise.all([1, 2].map(() => runnerFor(instance(), 'local', schedule, async () => void ran++, never)()))
+    expect(ran).toBe(2)
+  })
+
+  it('reports the failure of the work, and not a lock that was taken', async () => {
+    const { instance } = cluster()
+    const runs = jobRuns()
+    const failing = async () => {
+      throw new Error('no space left')
+    }
+    await expect(runnerFor(instance(), 'nightly', HOURLY as any, failing, runs.signal, runs.track)()).rejects.toThrow('no space left')
+    await runs.stop()
+  })
+})
+
+describe('schedules · the configured retention', () => {
+  const saved: Record<string, any> = {}
+  const KEYS = ['config', 'server', 'log']
+
+  beforeEach(() => {
+    for (const key of KEYS) saved[key] = (global as any)[key]
+    ;(global as any).log = {}
+  })
+  afterEach(() => {
+    for (const key of KEYS) (global as any)[key] = saved[key]
+    delete process.env.RETENTION_PURGE
+  })
+
+  const active = () => ({ control: jobs.control.schedule.active, tenants: jobs.tenants.schedule.active })
+
+  it('is on where the scheduler is, over the tenants where there are, and RETENTION_PURGE=false turns it off', () => {
+    ;(global as any).config = { options: { scheduler: true, tenants: null } }
+    expect(active()).toEqual({ control: true, tenants: false })
+    ;(global as any).config = { options: { scheduler: true, tenants: { strategy: 'schema' } } }
+    expect(active()).toEqual({ control: true, tenants: true })
+    process.env.RETENTION_PURGE = 'false'
+    expect(active()).toEqual({ control: false, tenants: false })
+    delete process.env.RETENTION_PURGE
+    ;(global as any).config = { options: { scheduler: false, tenants: { strategy: 'schema' } } }
+    expect(active()).toEqual({ control: false, tenants: false })
+  })
+
+  it('purges the access log, the sessions and the login flows, and one that fails stops none of the others', async () => {
+    const purged: string[] = []
+    const keeping = (name: string, error?: string) => ({
+      isImplemented: () => true,
+      purgeExpired: async (ctx: any) => {
+        expect(ctx).toBe(CONTROL)
+        if (error) throw new Error(error)
+        purged.push(name)
+        return 1
+      }
+    })
+    ;(global as any).server = {
+      accessLogManager: keeping('access', 'relation is locked'),
+      sessionManager: keeping('sessions'),
+      authFlowManager: keeping('flows')
+    }
+    const run = jobs.control.job(CONTROL, { jobName: 'retention.job:control', signal: never })
+    await expect(run).rejects.toThrow('accessLogManager: relation is locked')
+    expect(purged).toEqual(['sessions', 'flows'])
   })
 })

@@ -10,8 +10,8 @@ import { pathToFileURL } from 'url'
 import { controllerHandler } from '../../lib/loader/router.js'
 
 //
-// Every route handler is wrapped in an async function, because the controller module is
-// imported on the first request. A sync controller that answers through `reply.send()` returns
+// Every route handler is wrapped in an async function, which reads the controller off its module
+// at each call. A sync controller that answers through `reply.send()` returns
 // undefined, and an async wrapper resolving undefined tells Fastify to send again. The second
 // send happens while async `preSerialization` hooks are still running (the framework's tracking
 // hook plus any project hook), so it wins the race: the client gets its 200, and the log gets
@@ -52,7 +52,7 @@ async function serve(func: string) {
   server.addHook('preSerialization', async () => {
     await tick()
   })
-  server.get('/probe', controllerHandler(controller, func, `probe.${func}`))
+  server.get('/probe', await controllerHandler(controller, func))
   await server.ready()
   const res = await server.inject({ method: 'GET', url: '/probe' })
   await tick()
@@ -73,15 +73,14 @@ describe('loader/router: controllerHandler', () => {
     })
   }
 
-  it('still refuses a controller method that does not exist', async () => {
-    const { res } = await serve('missing')
-    expect(res.statusCode).toBe(500)
-    expect(res.body).toBe('Invalid handler method probe.missing')
+  it('refuses a function or a file that does not exist before there is a route', async () => {
+    await expect(controllerHandler(controller, 'missing')).rejects.toThrow("the controller exports no function 'missing'")
+    await expect(controllerHandler(path.join(dir, 'nowhere'), 'find')).rejects.toThrow(/no such file: .*nowhere\.\{ts,js\}/)
   })
 
   // Node caches the module anyway, so the only trace of a per-request import() is the loader
   // resolving the specifier again: the resolve hook sees every call.
-  it('imports the controller module once, not on every request', async () => {
+  it('imports the controller module once, at the start and not on a request', async () => {
     const target = pathToFileURL(controller + '.js').href
     let resolves = 0
     const hooks = registerHooks({
@@ -92,8 +91,9 @@ describe('loader/router: controllerHandler', () => {
     })
     try {
       const server = Fastify()
-      server.get('/probe', controllerHandler(controller, 'syncReturnValue', 'probe.syncReturnValue'))
+      server.get('/probe', await controllerHandler(controller, 'syncReturnValue'))
       await server.ready()
+      expect(resolves).toBe(1)
       for (let i = 0; i < 3; i++) {
         expect((await server.inject({ method: 'GET', url: '/probe' })).statusCode).toBe(200)
       }
@@ -102,20 +102,5 @@ describe('loader/router: controllerHandler', () => {
       hooks.deregister()
     }
     expect(resolves).toBe(1)
-  })
-
-  it('tries a failed import again on the next request', async () => {
-    const late = path.join(dir, 'late')
-    const server = Fastify()
-    server.get('/late', controllerHandler(late, 'syncReturnValue', 'late.syncReturnValue'))
-    await server.ready()
-    const missing = await server.inject({ method: 'GET', url: '/late' })
-    expect(missing.statusCode).toBe(500)
-    expect(missing.body).toBe('Invalid handler module late.syncReturnValue')
-    fs.writeFileSync(late + '.js', 'export function syncReturnValue() { return { ok: true } }')
-    const found = await server.inject({ method: 'GET', url: '/late' })
-    await server.close()
-    expect(found.statusCode).toBe(200)
-    expect(found.json()).toEqual({ ok: true })
   })
 })

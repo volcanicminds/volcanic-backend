@@ -379,7 +379,8 @@ nothing to list and nothing to close.
 
 Expiry is a comparison, not a deletion: a session past either clock is refused from that moment
 on, whatever is still written in the container. Removing the rows is separate housekeeping, and it
-happens in two places. The renewal purges opportunistically, on roughly one call in fifty, so a
+happens in three places. Where the scheduler is on, the built-in `retention` job does it every hour
+(docs/CONFIGURATION_V5.md §4). The renewal purges opportunistically, on roughly one call in fifty, so a
 deployment that never runs anything by hand does not grow the table for ever; the work is awaited
 rather than fired and forgotten, because the container is released when the response ends and a
 query outliving it would run on a handle somebody else already holds. A failure there is logged

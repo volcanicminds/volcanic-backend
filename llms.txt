@@ -498,7 +498,17 @@ what makes swapping one a parameter instead of a patch.
 warning otherwise); an `AUTH_MODE` that is not `COOKIE` or `BEARER`; cookie mode with the `cookie`
 plugin disabled; an unsafe CORS setting (a wildcard with credentials, or a wildcard that arrived by
 omission), fatal in production; an engine and tenancy combination the framework cannot isolate
-(1.4); a control plane behind the schema version the code expects.
+(1.4); a control plane behind the schema version the code expects; a name in `startServer({ ... })` that is
+neither a manager nor one of the other options.
+
+**So does broken application code**, with one message naming every file and its cause: a route that is
+malformed or duplicated, a handler or a middleware that does not exist, a file of routes, controllers,
+schemas or hooks that throws when it is imported, a file in `src/hooks` not named after a Fastify hook.
+Controllers are imported at boot. A route switched off with `config: { enable: false }` is skipped,
+whatever it points to. A broken job is the exception: it is logged and not scheduled (Part 6).
+
+**An instance stops in order** on `SIGTERM`, on `SIGINT` and through `server.close()`: requests in flight,
+jobs, `onClose` hooks, data layer. See 8.3.
 
 ### A first route
 
@@ -656,11 +666,14 @@ it, and either case logs a warning.
 | **Server and HTTP** | | |
 | `NODE_ENV` | unset | `production` switches on the production behaviour: `info` logs as JSON lines, error messages hidden, and an unsafe CORS setup or a weak secret refuses the boot instead of warning. Any other value counts as development. |
 | `HOST` | `0.0.0.0` | Address the server listens on. `0.0.0.0` is what a container needs. |
-| `PORT` | `2230` | Port the server listens on. |
+| `PORT` | `2230` | Port the server listens on. `0` takes any free one. |
+| `HTTP_REQUEST_TIMEOUT_MS` | `120000` | Milliseconds a client may take to send a whole request, then 408; `0` is no limit. An upload to the transfer endpoint is cut only when nothing arrives for that long. |
+| `HTTP_KEEP_ALIVE_TIMEOUT_MS` | `72000` | Milliseconds an idle connection stays open. Longer than the idle timeout of the load balancer in front. |
+| `SHUTDOWN_TIMEOUT_MS` | `30000` | Milliseconds a signal gives the instance to close before the process ends with 1. See 8.3. |
 | `BODY_LIMIT` | `1048576` | Largest request body Fastify parses, in bytes; also the default `fileSize` of a multipart upload. Positive integer. |
-| `TRUSTED_PROXIES` | unset (off) | Comma-separated IP addresses and CIDR ranges of the reverse proxies in front of the server. From them, and only from them, `X-Forwarded-For` gives `req.ip`, which the rate limits, the access log and the logs read. Unset, behind a proxy every client has the proxy's address and shares one rate limit. An entry that is not an address or a range refuses the boot; `true` is not accepted. See 8.2. |
+| `TRUSTED_PROXIES` | unset (off) | Comma-separated IP addresses and CIDR ranges of the reverse proxies in front of the server. From them, and only from them, `X-Forwarded-For` gives `req.ip`, which the rate limits, the access log and the logs read, and `X-Forwarded-Host` the host the `subdomain` resolver reads. Unset, behind a proxy every client has the proxy's address and shares one rate limit. An entry that is not an address or a range refuses the boot; `true` is not accepted. See 8.2. |
 | `HIDE_ERROR_DETAILS` | `true` in production, `false` otherwise | Keeps the `message` out of error responses, and from a 5xx its code too: the body says `INTERNAL_ERROR`, the log says the rest. One error handler builds every error body, see 4.4. |
-| `CORS_ORIGINS` | unset (every origin) | Comma-separated allowlist. **Required in production**: a wildcard that arrived by omission refuses the boot there, and so does a wildcard with credentials however it was written; off production both are a warning. Credentials are granted only against a real list. `CORS_ORIGINS=*` written out allows every origin, without credentials. With tenants resolved by header, the tenant header joins the allowed headers by itself. |
+| `CORS_ORIGINS` | unset (every origin) | Comma-separated allowlist. **Required in production**: a wildcard that arrived by omission refuses the boot there, and so does a wildcard with credentials however it was written; off production both are a warning. Credentials are granted only against a real list. `CORS_ORIGINS=*` written out allows every origin, without credentials. With tenants resolved by header, the tenant header joins the allowed headers by itself, and with a transfer manager the headers of the tus protocol join the allowed and the exposed ones: uploads follow this policy too. |
 | **Auth and sessions** | | |
 | `AUTH_MODE` | `COOKIE` | Where the session travels: `COOKIE` (httpOnly cookies, needs the `cookie` plugin) or `BEARER` (the `Authorization` header). Any other value refuses the boot. Read once at boot: a change needs a restart. See 11.2. |
 | `JWT_SECRET` | none | **Required.** Signs the access tokens. Missing refuses the boot; weak refuses it in production and warns elsewhere. |
@@ -715,6 +728,7 @@ it, and either case logs a warning.
 | `ACCOUNT_CREATION_ALLOWED` | `invite,approval,open` | Comma-separated account-creation modes a tenant may choose from. Feeds `accountCreation.allowed`. |
 | `ACCOUNT_CREATION_DEFAULT` | `invite` | The mode in force until a tenant's administrator chooses one. An unknown mode, or a default outside the allowed set, refuses the boot; the control plane may replace both at runtime. Feeds `accountCreation.default`. |
 | `ACCESS_LOG_IP` | `truncate` | `truncate` stores the address cut to /24 (IPv4) or /48 (IPv6); `none` stores no address. Wins over `accessLog.ip`. |
+| `RETENTION_PURGE` | `true` | `false` turns off the built-in `retention` job, which with `scheduler: true` removes every hour, on both planes, the access log past its days, the dead sessions and the login flows that are over. |
 | `ACCESS_LOG_RETENTION_DAYS` | `90` | Days the access log of the tenant plane is kept. Wins over `accessLog.retentionDays`. |
 | `ACCESS_LOG_CONTROL_RETENTION_DAYS` | `180` | Days the access log of the platform operators is kept. Wins over `accessLog.controlRetentionDays`. |
 | **Logging** | | |
@@ -738,7 +752,7 @@ it, and either case logs a warning.
 | `SWAGGER_PREFIX_URL` | `/api-docs` | Path of Swagger UI. A `logo-dark.png` in the working directory becomes its logo; without one the boot logs a warning. |
 | **Admin manifest** | | |
 | `MANIFEST_DUMP` | unset | A path: the admin manifest is written there at boot, a CI snapshot that needs no live backend. |
-| `MANIFEST_DUMP_EXIT` | `false` | With `MANIFEST_DUMP`, exit after writing instead of listening. |
+| `MANIFEST_DUMP_EXIT` | `false` | With `MANIFEST_DUMP`, exit after writing instead of listening: with 1 when the file could not be written. |
 | `MANIFEST_DUMP_PLANE` | `tenant` | Which console's manifest is written: `tenant` (`/admin/manifest`) or `control` (`/system/manifest`, with tenants only). |
 
 ¹ Renewal also needs a data layer: the refresh credential is opaque and its meaning is a row in the
@@ -801,6 +815,8 @@ export default {
       engine: 'postgres',
       resolver: 'header',        // 'header' | 'subdomain'. No 'query': a tenant id in a URL
       headerKey: 'x-tenant-id'   // lands in access logs, Referer headers and browser history
+      // 'subdomain' reads the first label of the host: the one a proxy of TRUSTED_PROXIES forwards
+      // (X-Forwarded-Host), the Host header otherwise. A bare IP address names no tenant.
     }
   }
 }
@@ -1424,7 +1440,9 @@ between containers).
 The same binary carries three purge commands. Each one only deletes rows, so it runs only when
 `--purge` is named: `npx volcanic sessions --purge`, `npx volcanic auth-flows --purge` and
 `npx volcanic access-log --purge`, on the control plane alone or, with `--tenants`, on every active
-container as well. `npx volcanic` alone prints the usage.
+container as well. A container that fails does not stop the others: it is named at the end, and the command
+exits 1. `npx volcanic` alone prints the usage. With `scheduler: true` the built-in `retention` job does the
+same every hour, on both planes, and nobody has to run them: `RETENTION_PURGE=false` turns it off.
 
 ## 2.10 The schema version gate
 
@@ -2383,7 +2401,7 @@ export async function preHandler(req: FastifyRequest, reply: FastifyReply) {
 }
 ```
 
-A name that resolves to no file stops the routes from being mounted, with "Middleware <name> not loaded".
+A name that resolves to no file refuses the boot, with "Middleware <name> not loaded" next to the route.
 
 **Mixed Configuration Example:**
 
@@ -3493,8 +3511,8 @@ export async function job(ctx: DataHandle, run: JobRun) {
 export interface JobSchedule {
   active: boolean // required
   type?: string // 'cron' | 'interval', default 'interval'
-  async?: boolean // default true
   preventOverrun?: boolean // default true
+  singleton?: boolean // default true: one instance runs each tick
   scope?: JobScope // 'control' | 'tenant' | 'every-tenant', default 'control'
   tenant?: string // required with scope 'tenant': the tenant slug
   concurrency?: number // scope 'every-tenant' only: default 1, max 16
@@ -3521,17 +3539,25 @@ export interface JobRun {
 export type JobFunction = (ctx: DataHandle, run: JobRun) => unknown | Promise<unknown>
 ```
 
-- `async` runs the job as an async task; `preventOverrun` keeps a second run from starting while the first is
-  still going.
+- `singleton`: every instance carries every job, and one runs each tick. The run holds an advisory lock of the
+  control database, on a connection of its own, until its tick is over; an instance that finds the lock taken
+  skips. `singleton: false` runs the job on every instance: for what belongs to a process, such as a cache in
+  memory. With a data layer that has no lock, or with none, the job runs on every instance.
+- `preventOverrun` keeps a second run from starting in the same process while the first is still going.
+  `preventOverrun: false` changes something only with `singleton: false`, since the lock excludes it anyway.
+- Closing the server aborts `run.signal` and waits for the running jobs before the `onClose` hooks and the
+  data layer: a long job must look at the signal, or `SHUTDOWN_TIMEOUT_MS` cuts it.
+- Without a data layer a `control` job runs with no handle (`ctx` is undefined).
 - `type: 'cron'` reads `cron`, and `cron.expression` is mandatory. A six-field expression starts with the seconds:
   `'*/2 * * * * *'` runs every 2 seconds. The parser is croner 10: a step follows a wildcard or a range (`*/10`,
   `0-50/10`, never `0/10`), `?` means `*`, and an optional seventh field is the year.
-- `type: 'interval'` reads `interval`, whose fields add up and must reach 1 second. `runImmediately` runs the job
-  once at start instead of after the first wait.
+- `type: 'interval'` reads `interval`, whose fields add up to at least 1 second and less than 24 days, the
+  longest a timer holds; `cron` has no such limit. `runImmediately` runs the job once at start instead of after
+  the first wait. Each instance counts from its own start.
 
 A job is checked when it loads, and a broken one is not scheduled: the reason goes to the error log
 (`* Job <name>: ...`) and the server starts without it. The checks are `scheduler: true`, an exported `job` function, a `type` of
-`cron` or `interval`, a `cron.expression` with cron that croner reads, with its `timezone`, an interval of at least 1 second, a known `scope`, a `tenant`
+`cron` or `interval`, a `cron.expression` with cron that croner reads, with its `timezone`, an interval between 1 second and 24 days, a known `scope`, a `tenant`
 slug with scope `tenant`, and a `tenants` block for any scope other than `control`. A schedule without
 `active: true` is not loaded.
 
@@ -3663,8 +3689,8 @@ export const beforeAll = async () => {
 
 export const afterAll = async () => {
   await server?.close()
-  // Give the pools back explicitly. Mocha runs with --exit, but a suite that relies on that to
-  // close its connections is a suite hiding a leak in the application.
+  // The server closes the layer it was given; this closes it when the server never started, and
+  // does nothing the second time.
   await layer?.shutdown()
 }
 ```
@@ -4017,6 +4043,8 @@ Do not use manual `docker run` every time. Create a script or use this full comm
 docker run -d \
   --name volcanic-backend-sample \
   --restart always \
+  # More than SHUTDOWN_TIMEOUT_MS (30 s): Docker kills after 10 s unless told
+  --stop-timeout 35 \
   # Exposes port ONLY on localhost (Nginx will proxy)
   -p 127.0.0.1:2230:2230 \
   # Resolves internal DNS issues in some cloud networks
@@ -4027,6 +4055,22 @@ docker run -d \
   -v /home/ubuntu/certs:/app/certs \
   volcanic-backend-sample:latest
 ```
+
+### Stopping and restarting an instance
+
+On `SIGTERM` or `SIGINT` the instance stops accepting and answers the requests in flight, stops the scheduler and
+waits for the running jobs, runs the `onClose` hooks, closes the data layer, and the process ends with 0. It ends
+with 1 on a second signal, when closing fails, and after `SHUTDOWN_TIMEOUT_MS` (30 s). `server.close()` follows
+the same order and leaves the process alone. `startServer({ handleSignals: false })` is for a host with signal
+handling of its own. The data layer closes with the server when its `shutdown` reached `startServer`, as
+`{ ...layer }` does.
+
+- **Container runtime**: the time before `SIGKILL` longer than `SHUTDOWN_TIMEOUT_MS`; Node as the process that
+  gets the signal (`CMD ["node", "dist/index.js"]`, no shell in front); `GET /health` as the liveness probe.
+- **Load balancer**: `GET /health/ready` as the readiness probe, with a timeout over 2 seconds; an idle timeout
+  shorter than `HTTP_KEEP_ALIVE_TIMEOUT_MS` (72 s); another instance tried on a 503 or a refused connection.
+
+The table with the names each runtime gives them is in `docs/CONFIGURATION_V5.md` §4.1.
 
 ---
 
@@ -4532,7 +4576,8 @@ each becomes *functional* only when its backing manager is implemented (Part 10.
 
 | Group | Method & Path | Roles (gate) | Auth required | Backing manager |
 | :--- | :--- | :--- | :--- | :--- |
-| Health | `GET /health` | public | no | — |
+| Health | `GET /health` | public | no | none: the process is alive, the database is not asked |
+| Health | `GET /health/ready` | public | no | the data layer, when there is one: 200, or 503 `NOT_READY` when the control database does not answer within 2 s. The body never says why |
 | Auth | `POST /auth/register` | public | no | `userManager`; follows the tenant's account creation mode (closed by default, see below). The account holds `public` and nothing else: no field of the body gives a role |
 | Auth | `POST /auth/unregister` (fresh) | any authenticated | **yes** | `userManager`; no body: it blocks the account of the caller and ends its tokens. 403 for the founder and for the last admin who can sign in |
 | Auth (flow) | `GET /auth/flow/options` · `POST /auth/flow/start` · `/flow/step` · `/flow/challenge` · `/flow/cancel` · `GET /auth/flow/return/:method` | public (flow credential) | no² | `userManager` + `authFlowManager`, and per method `mfaManager`, `challengeDeliveryManager` |
@@ -4737,9 +4782,10 @@ rather than issue a credential nobody could revoke. The mechanism in full is in
 `docs/AUTHORIZATION_V5.md`.
 
 Expiry refuses a session; it does not delete its row, and neither does a revocation, so the record
-of when a session ended, and why, lasts until its own clocks run out. The renewal purges expired
-rows on about one call in fifty, so an unattended deployment does not grow the table for ever, and
-the package's `volcanic` command purges on demand. It does nothing without `--purge`, since removing
+of when a session ended, and why, lasts until its own clocks run out. With `scheduler: true` the built-in
+`retention` job removes the expired rows every hour, on both planes (`RETENTION_PURGE=false` turns it off).
+The renewal also purges on about one call in fifty, so an unattended deployment does not grow the table for
+ever, and the package's `volcanic` command purges on demand. It does nothing without `--purge`, since removing
 rows is all it does:
 
 ```sh
@@ -4819,7 +4865,7 @@ UI. The full contract lives in the admin repo (`MANIFEST_DESIGN.md` + `manifest.
   For a route a console serves with a page of its own, or one no generic screen can draw. The route is still served
   and still guarded by its roles; only the description leaves it out. File-level it covers every route of the file,
   and a route sets `exclude: false` to come back. The notices (`/notices`, `/system/notices`) use it: the console
-  draws them on its own page. So does `/health`, a liveness probe with no rows to draw.
+  draws them on its own page. So do `/health` and `/health/ready`, two probes with no rows to draw.
 - **`global.routes`** holds the mounted routes (`ConfiguredRoute[]`) for introspection — populated by the router on
   every boot.
 - **Sensitive policy** (always applied): `password` is write-only (in create/update bodies, never in read/list);

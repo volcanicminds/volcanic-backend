@@ -11,7 +11,9 @@ import {
   corsCredentialsFor,
   isWildcardOrigin,
   validateCorsOptions,
-  withTenantHeader
+  withTenantHeader,
+  withTransferHeaders,
+  type CorsOptionsLike
 } from '../../lib/util/cors.js'
 
 //
@@ -44,6 +46,31 @@ describe('util/cors · the tenant header in the preflight (T-10.15)', () => {
     )
     const echo = { origin: ['https://admin.example'] }
     expect(withTenantHeader(echo, HEADER)).toBe(echo)
+  })
+})
+
+describe('util/cors · the headers of an upload', () => {
+  const base = { origin: ['https://app.example'], allowedHeaders: ['Content-Type', 'tus-resumable'], exposedHeaders: 'v-total, Location' }
+
+  it('join both lists where uploads are served, once each, and the origins stay as they are', () => {
+    const options = withTransferHeaders(base, true)
+    expect(options.origin).toBe(base.origin)
+    expect(options.allowedHeaders).toEqual(expect.arrayContaining(['Content-Type', 'Upload-Length', 'Upload-Offset', 'Upload-Metadata']))
+    expect(options.allowedHeaders.filter((name) => name.toLowerCase() === 'tus-resumable')).toEqual(['tus-resumable'])
+    expect(options.exposedHeaders.split(', ')).toEqual(expect.arrayContaining(['v-total', 'Upload-Offset', 'Tus-Resumable']))
+    expect(options.exposedHeaders.match(/Location/g)).toEqual(['Location'])
+  })
+
+  it('leave an unset request list to echo the preflight, and write an unset response list', () => {
+    const unset: CorsOptionsLike = { origin: ['https://app.example'] }
+    const options = withTransferHeaders(unset, true)
+    expect(options.allowedHeaders).toBe(undefined)
+    expect(options.exposedHeaders).toEqual(expect.arrayContaining(['Location', 'Upload-Offset']))
+  })
+
+  it('stay out where no upload is served', () => {
+    expect(withTransferHeaders(base, false)).toBe(base)
+    expect(withTransferHeaders(null, true)).toBe(null)
   })
 })
 

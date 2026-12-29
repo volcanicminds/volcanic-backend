@@ -1,6 +1,6 @@
 # volcanic-backend, piano operativo
 
-Ultimo aggiornamento: 29 dicembre 2026, chiusa la 4.6, fatta la 4.3 tranne un punto, riaperta la 4.1;
+Ultimo aggiornamento: 29 dicembre 2026, chiuse la 4.4 e la 4.6, fatta la 4.3 tranne un punto, riaperta la 4.1;
 28 dicembre 2026, fase 4 dalla revisione del codice; 2 dicembre 2026, piano creato.
 
 ## Contesto
@@ -147,25 +147,32 @@ che possiede la tabella.
     eseguito su Postgres: `test:e2e:mt:pg`.
   - Un progetto con un `trackingManager` proprio implementa `sensitiveFields`. Una modifica che non
     risponde con l'oggetto non lascia traccia nel registro, solo un avviso nei log.
-- [ ] **4.4 Avvio, arresto, pianificazione e configurazione.** Un errore di configurazione ferma
+- [x] **4.4 Avvio, arresto, pianificazione e configurazione.** Un errore di configurazione ferma
   l'avvio; l'arresto lascia finire il lavoro in corso; un lavoro pianificato gira una volta sola.
   Verifica: `npm run test:lib` e `npm run test:db` verdi con i casi nuovi; arresto con `SIGTERM`
   osservato su un server avviato.
-  - [ ] CORE-4 (con TOOLS-12): i caricamenti riprendibili funzionano da un browser su un'altra
+  - [x] CORE-4 (con TOOLS-12): i caricamenti riprendibili funzionano da un browser su un'altra
     origine.
-  - [ ] CORE-5: `SIGTERM` chiude richieste, lavori e pool prima di uscire.
-  - [ ] CORE-15: una scrittura fallita del manifesto esce con un codice di errore.
-  - [ ] CORE-16: regole MFA e di creazione account verificate prima di `listen`.
-  - [ ] CORE-17: rotte e controller con errori fermano l'avvio con un messaggio unico.
-  - [ ] CORE-18: un manager con un nome sconosciuto è rifiutato.
-  - [ ] CORE-19: un lavoro pianificato gira su una sola istanza.
-  - [ ] CORE-22: tempo massimo per ricevere il corpo di una richiesta.
-  - [ ] CORE-24: il sottodominio si legge da `req.hostname`; un indirizzo IP non nomina un tenant.
-  - [ ] CORE-26 (con DATA-23): lavoro interno di ritenzione per accessi, sessioni e flussi, che
+  - [x] CORE-5: `SIGTERM` chiude richieste, lavori e pool prima di uscire.
+  - [x] CORE-15: una scrittura fallita del manifesto esce con un codice di errore.
+  - [x] CORE-16: regole MFA e di creazione account verificate prima di `listen`.
+  - [x] CORE-17: rotte e controller con errori fermano l'avvio con un messaggio unico.
+  - [x] CORE-18: un manager con un nome sconosciuto è rifiutato.
+  - [x] CORE-19: un lavoro pianificato gira su una sola istanza.
+  - [x] CORE-22: tempo massimo per ricevere il corpo di una richiesta.
+  - [x] CORE-24: il sottodominio si legge da `req.hostname`; un indirizzo IP non nomina un tenant.
+  - [x] CORE-26 (con DATA-23): lavoro interno di ritenzione per accessi, sessioni e flussi, che
     prosegue se un tenant fallisce.
-  - [ ] CORE-28: `GET /health/ready`.
-  - [ ] CORE-33: numeri di configurazione letti da una sola funzione, che rifiuta i valori non
-    validi.
+  - [x] CORE-28: `GET /health/ready`.
+  - [x] CORE-33: numeri di configurazione letti da una sola funzione, che rifiuta i valori non
+    validi. Tre letture restano nella 4.5: durata delle sessioni, limiti delle rotte di accesso,
+    ritenzione degli accessi.
+  - 29 dicembre 2026: `test:lib` 908 prove verdi, `test:db` 313 (24 saltate, chiedono
+    `DATABASE_URL`), `test:migrations` 22 (19 saltate), `check-all` verde. Con `SIGTERM` una
+    richiesta di tre secondi già partita riceve il suo 200 e il processo esce con 0. Trentaquattro
+    difetti piantati nel codice sono tutti colti dalle prove. `volcanic-backend-sample` parte, accetta
+    un login e si chiude con questo framework, su un database in memoria. Non eseguiti su Postgres: il
+    blocco dei lavori pianificati, `/health/ready` e `test:e2e:mt:pg`.
 - [ ] **4.5 Tenant ed esportazioni.** Distruzione, esportazione e modifica di un tenant senza
   perdite e senza scorciatoie. Verifica: `npm run test:lib` e `npm run test:db` verdi con i casi
   nuovi; esportazione e ripristino su Postgres 18 in Docker.

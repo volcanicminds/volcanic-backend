@@ -18,7 +18,7 @@
 | `/governance-log/*` | tenant | what was done to the tenant's integration tokens, read by its administrator (§4) |
 | `/notices/*` | tenant | what the packages tell the tenant's administrators, and which notices each has seen (§4, §5.2) |
 | `/exports/*` | tenant | the tenant administrator's copy of the tenant's data, mounted only with tenants (§4.1) |
-| `/health` | control | liveness |
+| `/health`, `/health/ready` | control | liveness and readiness (§7) |
 | `/admin/manifest` | tenant | description of the manageable API, for a customer's console |
 | `/system/manifest` | control | description of the manageable API, for the platform console |
 | `/system/auth/*` | control | authentication of platform administrators |
@@ -788,9 +788,16 @@ the source's signing key, as its own `PACKAGE_SIGNING_KEY` or in `PACKAGE_VERIFY
 
 | Method | Path | Scope | Auth | Notes |
 |---|---|---|---|---|
-| GET | `/health` | control | public | never touches a tenant container |
+| GET | `/health` | control | public | liveness: the process answers. Never asks the database |
+| GET | `/health/ready` | control | public | readiness: 200 `{ "ok": true }` when the control database answers a trivial query within 2 seconds, else 503 `NOT_READY`. Never touches a tenant container |
 | GET | `/admin/manifest` | tenant | capability `manifest` (tenant catalogue) | the manifest of a customer's console |
 | GET | `/system/manifest` | control | capability `manifest` (control catalogue) | the manifest of the platform console; only with tenants |
+
+**Which probe goes where.** `/health` decides whether to restart the process, `/health/ready` whether to
+send it traffic: a restart does not bring a database back. Readiness says 503 and nothing about why, which
+goes to the log; calls that arrive together share one query, so probes cannot fill the pool. Without a data
+layer it is 200. While the server closes every new request gets a 503, both of these included. The settings
+of a load balancer and of a container runtime are in docs/CONFIGURATION_V5.md §4.1.
 
 **One console, one plane.** With tenants declared the two manifests describe disjoint
 sets of routes: `/admin/manifest` the tenant routes, with `auth.plane: 'tenant'` and the `/auth/*`

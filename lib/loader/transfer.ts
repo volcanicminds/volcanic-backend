@@ -1,3 +1,6 @@
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { Socket } from 'node:net'
+import type { Duplex } from 'node:stream'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { TransferManagement } from '../../types/global.js'
 import { httpError } from '../util/httpError.js'
@@ -40,6 +43,39 @@ function transferRoles(): string[] {
   const unknown = named.filter((code) => !known.has(code))
   if (unknown.length) throw new Error(`options.transfer.roles names roles the project does not have: ${unknown.join(', ')}`)
   return named
+}
+
+/**
+ * Holds the uploads to another limit than the other requests. `HTTP_REQUEST_TIMEOUT_MS` counts from
+ * the first byte to the last, and a large chunk on a slow line takes longer while being well alive:
+ * an upload is cut when nothing at all arrives for that long. Answers what puts a request under it.
+ */
+function idleLimit(server: FastifyInstance): (req: IncomingMessage, res: ServerResponse) => void {
+  const uploading = new WeakSet<Duplex>()
+
+  // Node reports an expired request as a client error, and leaves the connection to the listener:
+  // Fastify's answers 408 and closes it.
+  const listeners = server.server.listeners('clientError')
+  server.server.removeAllListeners('clientError')
+  server.server.on('clientError', (err: NodeJS.ErrnoException, socket: Duplex) => {
+    if (err.code === 'ERR_HTTP_REQUEST_TIMEOUT' && uploading.has(socket)) return
+    for (const listener of listeners) listener.call(server.server, err, socket)
+  })
+
+  return (req, res) => {
+    const { socket } = req
+    // `server.inject` has no connection to time.
+    if (!(socket instanceof Socket)) return
+    uploading.add(socket)
+    // With nobody listening for the timeout, Node closes the connection.
+    socket.setTimeout(server.server.requestTimeout)
+    // Once it is all here the store may take its time. After the answer the timer is Node's again,
+    // for the idle connection.
+    req.once('end', () => {
+      if (!res.writableEnded) socket.setTimeout(0)
+    })
+    res.once('close', () => uploading.delete(socket))
+  }
 }
 
 /**
@@ -88,6 +124,8 @@ export async function mountTransfer(server: FastifyInstance): Promise<void> {
     return transferOwner(this)
   })
 
+  const untilReceived = idleLimit(server)
+
   await server.register(
     async (instance) => {
       // tus streams the body itself: no parser may consume it first.
@@ -105,8 +143,13 @@ export async function mountTransfer(server: FastifyInstance): Promise<void> {
         } else if (!everyone && !req.roles().some((code: string) => allowed.includes(code))) {
           return reply.status(403).send(httpError(403, 'Authorization denied', 'FORBIDDEN'))
         }
-        await tm.handle(req.raw, reply.raw, transferOwner(req))
-        // tus has written the response directly.
+        // tus writes the response directly, past the reply: what the plugins put there (CORS,
+        // helmet, the request id) goes over by hand.
+        for (const [name, value] of Object.entries(reply.getHeaders())) {
+          if (value !== undefined) reply.raw.setHeader(name, value)
+        }
+        untilReceived(req.raw, reply.raw)
+        await tm.handle(req.raw, reply.raw, transferOwner(req), { cors: 'host' })
         reply.hijack()
       })
     },

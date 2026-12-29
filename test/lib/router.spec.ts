@@ -284,15 +284,29 @@ describe('loader/router — processRoute', () => {
     expect(typo).toEqual(['POST /typo (user.typo) in users/routes.ts: `freshAuth` is true or false.'])
   })
 
-  it('returns null for a malformed handler', () => {
-    const r = run({ method: 'GET', path: '/', handler: 'bogus' })
-    expect(r).toBeNull()
+  it('refuses a malformed handler, and a route without a method or a handler', () => {
+    const errors: string[] = []
+    expect(run({ method: 'GET', path: '/', handler: 'bogus' }, [], errors)).toBeNull()
+    expect(run({ path: '/', handler: 'user.find' }, [], errors)).toBeNull()
+    expect(run({ method: 'GET', path: '/' }, [], errors)).toBeNull()
+    expect(errors.length).toBe(3)
+    for (const error of errors) expect(error).toContain('users/routes.ts')
+    expect(errors[2]).toContain('needs a `method` and a `handler`')
   })
 
-  it('returns null on a duplicated method+path', () => {
+  it('refuses a duplicated method and path, and names the handler that has it', () => {
+    const errors: string[] = []
     const first: any = run({ method: 'GET', path: '/', handler: 'user.find' })
-    const dup = run({ method: 'GET', path: '/', handler: 'user.find' }, [first])
-    expect(dup).toBeNull()
+    expect(run({ method: 'GET', path: '/', handler: 'user.list' }, [first], errors)).toBeNull()
+    expect(errors.length).toBe(1)
+    expect(errors[0]).toContain('user.find has it')
+  })
+
+  it('says nothing of a route switched off, whatever is in it', () => {
+    const errors: string[] = []
+    expect(run({ config: { enable: false }, handler: 'bogus', roles: ['nobody'] }, [], errors)).toBeNull()
+    expect(run({ method: 'GET', path: '/', handler: 'bogus' }, [], errors, { enable: false })).toBeNull()
+    expect(errors).toEqual([])
   })
 })
 
