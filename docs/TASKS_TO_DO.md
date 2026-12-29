@@ -1,7 +1,7 @@
 # volcanic-backend, piano operativo
 
 Ultimo aggiornamento: 29 dicembre 2026, chiuse la 4.2, la 4.4 e la 4.6, fatta la 4.3 tranne un punto
-e la 4.5 tranne la prova su Postgres, riaperta la 4.1;
+e la 4.5 tranne la prova su Postgres, riaperta la 4.1, scritta la 4.7 ma non integrata;
 28 dicembre 2026, fase 4 dalla revisione del codice; 2 dicembre 2026, piano creato.
 
 ## Contesto
@@ -89,8 +89,8 @@ che possiede la tabella.
   - [ ] Chi impersona un utente non è trattato come l'utente stesso: non gli dà credenziali, non ne
     cambia l'indirizzo e non assegna il ruolo amministratore.
   - [ ] Il collegamento a un provider segue la riga dell'account, non l'identificativo che ruota.
-  - [ ] Bloccare un account chiude le sue sessioni nei due piani, e lo sblocco non le riapre.
-  - [ ] Cambiare l'indirizzo annulla il codice di ripristino e il segreto di conferma già inviati.
+  - [x] Bloccare un account chiude le sue sessioni nei due piani, e lo sblocco non le riapre.
+  - [x] Cambiare l'indirizzo annulla il codice di ripristino e il segreto di conferma già inviati.
   - [ ] Un nome utente già preso risponde 409, e la registrazione pubblica non lo rivela.
   - [ ] Un account che non esiste risponde 404 su ogni rotta di `/users/:id`.
   - [ ] Una modifica può dichiarare la `version` letta: se la riga è cambiata, 409.
@@ -100,7 +100,8 @@ che possiede la tabella.
   - [ ] `docs/AUTHORIZATION_MODEL.md` descrive le regole in vigore.
   - [ ] Un errore del database non mostra la sua SQL al client.
   - 29 dicembre 2026, riaperta: una revisione indipendente, con l'applicazione avviata, ha trovato i
-    dodici punti ancora da fare qui sopra.
+    dodici punti senza sigla qui sopra. I due sul blocco e sull'indirizzo sono fatti con la 4.2; gli
+    altri dieci sono appena cominciati, niente di loro è ancora provato.
   - 29 dicembre 2026, insieme alla 4.6: `test:lib` 863 prove verdi, `test:db` 304 (24 saltate,
     chiedono `DATABASE_URL`), `test:migrations` 22 (19 saltate), `check-all` verde. Gli script della
     prova danno l'esito opposto, dieci difetti piantati nel codice sono tutti colti dalle prove. Non
@@ -226,7 +227,7 @@ che possiede la tabella.
     lo stesso valore di ordinamento escono tutte e 600, una volta sola. Otto difetti piantati nel
     codice, tutti colti dalle prove. Non eseguito su Postgres: `test:e2e:mt:pg`.
   - Un progetto con un `tenantManager` proprio deve implementare `listActiveTenants`.
-- [ ] **4.7 Pool, migrazioni e connessioni.** Un pool in uso non si chiude, una migrazione mancante
+- [~] **4.7 Pool, migrazioni e connessioni.** Un pool in uso non si chiude, una migrazione mancante
   si vede, nessuna attesa è infinita. Verifica: `npm run test:lib`, `npm run test:db` e `npm run
   test:migrations` verdi con i casi nuovi; pool e lock su Postgres 18 in Docker.
   - [ ] DATA-1 (con DATA-2): migrazioni di progetto mancanti segnalate all'avvio, file del framework
@@ -238,6 +239,11 @@ che possiede la tabella.
   - [ ] DATA-17: `npm run db:migrate` funziona.
   - [ ] DATA-18: `search_path` riportato al valore iniziale prima del rilascio di una connessione.
   - [ ] DATA-21: due migrazioni del piano di controllo insieme si mettono in fila.
+  - 29 dicembre 2026: tutti i passi sono scritti in una copia di lavoro, non integrati. Lì `test:lib`
+    1.023 prove verdi, `test:db` 388 (30 saltate, chiedono `DATABASE_URL`), `test:migrations` 46 (22
+    saltate). La seconda revisione indipendente, interrotta a metà, chiede sette correzioni, nessuna
+    grave; la prima: un `commit` scritto a mano dentro la transazione di un tenant passa, e il resto
+    legge il piano di controllo.
 - [ ] **4.8 Dipendenze, tipi e pacchetto.** Solo le dipendenze che servono, tipi al posto di `any`
   nei contratti pubblici, un pacchetto senza doppioni. Verifica: `npm run check-all`, `npm audit
   --omit=dev` senza segnalazioni, `npm pack --dry-run`.
