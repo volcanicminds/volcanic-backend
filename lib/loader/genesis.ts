@@ -12,6 +12,25 @@ function generatePassword(): string {
   return crypto.randomBytes(24).toString('base64url') + 'aA1!'
 }
 
+// Every password the repositories of this family publish for a first administrator, in an example
+// environment, a script or a test: a value anybody can read is the first one tried on a login.
+const PUBLISHED_PASSWORDS = new Set([
+  '71iD$k%3X#m4',
+  'Admin-pw-123456',
+  'Admin-rag-123456',
+  'Suite-rag-123456',
+  'Super-pw-123456',
+  'World-pw-123456'
+])
+
+/** Why the first administrator is not created with this ADMIN_PASSWORD, or null when it may be. */
+function adminPasswordRefusal(value: string): string | null {
+  if (process.env.NODE_ENV === 'production' && PUBLISHED_PASSWORDS.has(value)) {
+    return 'ADMIN_PASSWORD not valid: it is a published example, and production takes none. Set one of your own, or leave it empty to have one generated'
+  }
+  return passwordRefusal(value, 'ADMIN_PASSWORD')
+}
+
 /**
  * Whether this container already has a sovereign.
  *
@@ -129,7 +148,7 @@ export async function ensureGenesisAdmin(server: FastifyInstance, opts: GenesisO
   }
 
   const envPassword = process.env.ADMIN_PASSWORD
-  const refused = envPassword ? passwordRefusal(envPassword, 'ADMIN_PASSWORD') : null
+  const refused = envPassword ? adminPasswordRefusal(envPassword) : null
   if (refused) return onFatal(`Startup: ${refused}. The first admin is not created.`)
   const password = envPassword || generatePassword()
   const created = await createUserWith(
@@ -210,7 +229,7 @@ async function ensureGenesisSystemAdmin(
   }
 
   const envPassword = process.env.ADMIN_PASSWORD
-  const refused = envPassword ? passwordRefusal(envPassword, 'ADMIN_PASSWORD') : null
+  const refused = envPassword ? adminPasswordRefusal(envPassword) : null
   if (refused) return onFatal(`Startup: ${refused}. The first platform administrator is not created.`)
   const password = envPassword || generatePassword()
   await sm.createSystemUser(ctx, { email, password, roles: ['system:admin'] })

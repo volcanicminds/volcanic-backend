@@ -57,6 +57,20 @@ const serverWith = (um: any) =>
     provider: { control: async () => CONTROL }
   }) as any
 
+// What the example environments, scripts and tests of these packages give a first administrator.
+const PUBLISHED = ['Admin-rag-123456', 'Admin-pw-123456', 'Super-pw-123456', 'World-pw-123456', 'Suite-rag-123456', '71iD$k%3X#m4']
+
+async function inProduction(run: () => Promise<void>) {
+  const saved = process.env.NODE_ENV
+  process.env.NODE_ENV = 'production'
+  try {
+    await run()
+  } finally {
+    if (saved === undefined) delete process.env.NODE_ENV
+    else process.env.NODE_ENV = saved
+  }
+}
+
 describe('loader/genesis — ensureGenesisAdmin', () => {
   const savedEmail = process.env.ADMIN_EMAIL
   const savedPw = process.env.ADMIN_PASSWORD
@@ -219,6 +233,32 @@ describe('loader/genesis — ensureGenesisAdmin', () => {
     expect(fatalMsg).toContain('ADMIN_PASSWORD')
     expect(um.calls.created).toBeNull()
   })
+
+  it('stops a production boot on a published ADMIN_PASSWORD, and creates nobody', async () => {
+    process.env.ADMIN_EMAIL = 'founder@x.com'
+    for (const published of PUBLISHED) {
+      process.env.ADMIN_PASSWORD = published
+      const um = fakeManager({ existing: null })
+      let fatalMsg = ''
+      await inProduction(() => ensureGenesisAdmin(serverWith(um), { onFatal: (m: string) => (fatalMsg = m) }))
+      expect(fatalMsg).toContain('ADMIN_PASSWORD not valid: it is a published example')
+      expect(fatalMsg).not.toContain(published)
+      expect(um.calls.created).toBeNull()
+    }
+  })
+
+  it('takes a published ADMIN_PASSWORD outside production, and one of its own in production', async () => {
+    process.env.ADMIN_EMAIL = 'founder@x.com'
+    process.env.ADMIN_PASSWORD = PUBLISHED[0]
+    const local = fakeManager({ existing: null })
+    await ensureGenesisAdmin(serverWith(local))
+    expect(local.calls.created).toMatchObject({ email: 'founder@x.com' })
+
+    process.env.ADMIN_PASSWORD = 'Given-pw-123'
+    const deployed = fakeManager({ existing: null })
+    await inProduction(() => ensureGenesisAdmin(serverWith(deployed)))
+    expect(deployed.calls.created).toMatchObject({ email: 'founder@x.com' })
+  })
 })
 
 describe('loader/genesis · the first platform administrator', () => {
@@ -270,6 +310,16 @@ describe('loader/genesis · the first platform administrator', () => {
     let fatalMsg = ''
     await ensureGenesisAdmin(platform(sm), { onFatal: (m: string) => (fatalMsg = m) })
     expect(fatalMsg).toContain('ADMIN_PASSWORD')
+    expect(sm.calls.created).toBeNull()
+  })
+
+  it('stops a production boot on a published ADMIN_PASSWORD, and creates nobody', async () => {
+    process.env.ADMIN_EMAIL = 'root@system.test'
+    process.env.ADMIN_PASSWORD = PUBLISHED[0]
+    const sm = fakeSystemUsers()
+    let fatalMsg = ''
+    await inProduction(() => ensureGenesisAdmin(platform(sm), { onFatal: (m: string) => (fatalMsg = m) }))
+    expect(fatalMsg).toContain('ADMIN_PASSWORD not valid: it is a published example')
     expect(sm.calls.created).toBeNull()
   })
 

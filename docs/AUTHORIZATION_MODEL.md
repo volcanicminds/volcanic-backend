@@ -228,7 +228,8 @@ from provisioning and the system founder is seeded out-of-band, so genesis is sk
    - **not found →** create it as `admin`. Password: `ADMIN_PASSWORD` if provided, otherwise a
      strong random one **written to stdout only** (never the structured logger, which may be
      shipped/retained); rotation on first login is a documented follow-up, not yet enforced (§10).
-     An `ADMIN_PASSWORD` that the password rule refuses stops the boot, and nobody is created.
+     An `ADMIN_PASSWORD` that the password rule refuses stops the boot, and nobody is created. In
+     production so does one that the samples, scripts or tests of these packages publish.
    - **found but not admin →** promote it to `admin` only while nobody holds the role; otherwise log a
      warning and promote nobody.
    - **found and admin →** no-op.
