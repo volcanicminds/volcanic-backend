@@ -6,7 +6,12 @@
 // is the same string. So the container is written into the key explicitly rather than inferred:
 // isolation that holds by accident holds until something else changes.
 //
+import path from 'path'
+import { fileURLToPath } from 'url'
 import { expect } from 'expect'
+import fastify from 'fastify'
+import { loadSystem } from '../../lib/loader/roles.js'
+import * as loaderRouter from '../../lib/loader/router.js'
 import {
   configureCache,
   cacheGet,
@@ -84,6 +89,66 @@ describe('util/cache · the container is part of the key (T-3.6)', () => {
     // Called by hand without a container it still sweeps everything: that is a deliberate
     // administrative act, not a request's side effect.
     expect(invalidateCache('orders')).toBe(1)
+  })
+})
+
+describe('util/cache · an entry belongs to one caller', () => {
+  const user = { externalId: 'one' }
+
+  it('gives every caller a key of their own, by kind and through an impersonation', () => {
+    const callers: any = {
+      nobody: {},
+      user: { user },
+      'another user': { user: { externalId: 'two' } },
+      operator: { systemUser: { externalId: 'one' } },
+      'another operator': { systemUser: { externalId: 'two' } },
+      token: { token: { id: 'one' } },
+      'an operator acting as the user': { user, impersonation: { id: 'i1' } },
+      'another one acting as the user': { user, impersonation: { id: 'i2' } }
+    }
+    const keys = Object.values(callers).map((who: any) => keyFor(req(who), 'orders'))
+    expect(new Set(keys).size).toBe(keys.length)
+    expect(keyFor(req({ user }), 'orders')).toBe(keyFor(req({ user: { ...user } }), 'orders'))
+  })
+})
+
+describe('util/cache · a cached route behind its own middleware', () => {
+  const cwd = process.cwd()
+  const saved: any = {}
+  const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), './fixtures/cached')
+
+  before(async () => {
+    for (const name of ['roles', 'systemRoles', 'config', 'routes']) saved[name] = (global as any)[name]
+    ;(global as any).roles = { public: { code: 'public' }, admin: { code: 'admin' } }
+    ;(global as any).systemRoles = (await loadSystem()).roles
+    ;(global as any).config = { options: { tenants: null } }
+    process.chdir(project)
+  })
+  after(() => {
+    process.chdir(cwd)
+    Object.assign(global as any, saved)
+    configureCache({ enabled: false })
+  })
+
+  it('never hands the kept answer to a caller the middleware refuses', async () => {
+    configureCache({ enabled: true, ttl: 60 })
+    const server = fastify()
+    // The framework's own routes come with the loader; the one under test is the project's.
+    await loaderRouter.apply({
+      route: (def: any) => def.path === '/vault' && server.route({ ...def, url: def.path, schema: undefined })
+    })
+    const read = (key?: string) => server.inject({ url: '/vault', headers: key ? { 'x-api-key': key } : {} })
+
+    expect((await read()).statusCode).toBe(403)
+    expect((await read('right')).json()).toEqual({ secret: 42 })
+    const before = cacheStats().hits
+    expect((await read('right')).json()).toEqual({ secret: 42 })
+    expect(cacheStats().hits).toBe(before + 1)
+
+    const refused = await read()
+    expect(refused.statusCode).toBe(403)
+    expect(refused.body).not.toContain('42')
+    await server.close()
   })
 })
 

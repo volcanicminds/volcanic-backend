@@ -1,6 +1,7 @@
 import { pgSchema, pgTable, text, boolean, integer, jsonb, timestamp, uniqueIndex, index, primaryKey } from 'drizzle-orm/pg-core'
 import { sql } from 'drizzle-orm'
 import { uuidv7 } from '../uuid.js'
+import { sensitive } from './sensitive.js'
 
 //
 // Postgres schema (docs/SCHEMA_V5.md). Two factories, because a table's home is decided at
@@ -14,6 +15,10 @@ import { uuidv7 } from '../uuid.js'
 // Conventions applied everywhere: snake_case in the database, camelCase in TypeScript,
 // declared explicitly rather than derived; timestamptz, never a naive timestamp; identifiers
 // generated in process (see ../uuid.ts).
+//
+// A column that holds a secret, or the hash of one, is named in the `sensitive` call right after
+// its table. It then stays out of every query and of the change log, and an export refuses to
+// run until ../containers/scrub.ts says what a package carries in its place.
 //
 const stamps = () => ({
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
@@ -91,6 +96,7 @@ export function appTables(schemaName: string) {
       index('user_deleted_at_idx').on(t.deletedAt)
     ]
   )
+  sensitive(user, 'password', 'mfaSecret', 'resetPasswordToken', 'confirmationToken')
 
   const token = table(
     'token',
@@ -115,6 +121,7 @@ export function appTables(schemaName: string) {
     },
     (t) => [uniqueIndex('token_external_id_uq').on(t.externalId), index('token_deleted_at_idx').on(t.deletedAt)]
   )
+  sensitive(token, 'pairingCodeHash')
 
   // Append-only: a change record that can be updated is not an audit trail. No updatedAt,
   // no deletedAt.
@@ -223,6 +230,7 @@ export function appTables(schemaName: string) {
       index('session_absolute_expires_idx').on(t.absoluteExpiresAt)
     ]
   )
+  sensitive(session, 'secretHash', 'previousSecretHash')
 
   //
   // A login in progress. It lives in the container of its subject, like `session`, with
@@ -278,6 +286,7 @@ export function appTables(schemaName: string) {
       index('auth_flow_expires_idx').on(t.expiresAt)
     ]
   )
+  sensitive(authFlow, 'secretHash', 'challengeHash', 'stateHash', 'external')
 
   // An identity at a provider, linked to a subject. `sub` is unique per issuer only, and an
   // email is never a key: it changes, it is recycled, and on many providers it is not verified.
@@ -441,6 +450,7 @@ export function registryTables(schemaName: string) {
       uniqueIndex('system_user_external_id_uq').on(t.externalId)
     ]
   )
+  sensitive(systemUser, 'password', 'mfaSecret')
 
   const impersonation = table(
     'impersonation',
@@ -481,6 +491,7 @@ export function registryTables(schemaName: string) {
     },
     (t) => [index('destruction_tenant_idx').on(t.tenantId), index('destruction_expires_idx').on(t.expiresAt)]
   )
+  sensitive(destructionRequest, 'tokenHash', 'codeHash')
 
   // A tenant's own identity provider. Here and never in `tenant.config`, which is
   // serialized to whoever reads the tenant. The client secret is ciphertext, the rest is not
@@ -500,6 +511,7 @@ export function registryTables(schemaName: string) {
     },
     (t) => [uniqueIndex('identity_provider_tenant_key_uq').on(t.tenantId, t.key)]
   )
+  sensitive(identityProvider, 'secretEnc')
 
   return { tenant, systemUser, impersonation, destructionRequest, identityProvider }
 }

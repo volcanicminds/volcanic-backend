@@ -142,13 +142,11 @@ describe('hooks/onResponse · the log level follows the status (T-9.5)', () => {
     return lines[0]
   }
 
-  it('logs a 2xx as info, a 3xx as a warning and a 4xx or 5xx as an error', async () => {
-    // The level is what makes a log searchable: an operator greps for errors, and a 500 filed
-    // under info is a 500 nobody finds.
-    expect((await log1(200))[0]).toBe('info')
-    expect((await log1(302))[0]).toBe('warn')
-    expect((await log1(404))[0]).toBe('error')
-    expect((await log1(500))[0]).toBe('error')
+  it('keeps the error level for a 5xx, and logs a refusal as info or as a warning', async () => {
+    // The level is what makes a log searchable: an operator greps for errors, a 500 filed under
+    // info is a 500 nobody finds, and a refusal filed under error buries it.
+    const levels: Record<number, string> = { 200: 'info', 302: 'warn', 400: 'info', 401: 'warn', 403: 'warn', 404: 'info', 422: 'info', 500: 'error', 503: 'error' }
+    for (const [status, level] of Object.entries(levels)) expect([status, (await log1(Number(status)))[0]]).toEqual([status, level])
   })
 
   it('reports the method, the path, the status and how long it took', async () => {

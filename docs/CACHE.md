@@ -68,7 +68,9 @@ export default {
 
 ## 2. What gets cached (and what doesn't)
 
-The read hook (`preHandler`, after auth) returns a stored response on a hit; the write hook (`onSend`) stores a
+The read hook is the last `preHandler` of the route: it runs after auth and after the route's own middlewares, so
+a caller one of them refuses never receives a stored response. A hit skips the handler only, and a middleware
+that counts or records something does it on every request. The write hook (`onSend`) stores a
 fresh one. A response is cached only when **all** of these hold:
 
 - the route opted in (`cache.enabled`) and the global cache is enabled;
@@ -94,7 +96,9 @@ keyGroup :: container :: subject | roles :: METHOD url
 ```
 
 - **container**: `control` for the platform, `tenant:<id>` inside a customer's container.
-- **subject**: `req.user?.externalId` (or the API-token id), or `anon` for unauthenticated callers.
+- **subject**: `system:<externalId>` for a platform operator, `user:<externalId>` for a user, `token:<id>` for an
+  API token, `anon` for unauthenticated callers. When an operator acts as a user, `|impersonation:<id>` follows,
+  so what one of them was shown is never served to the other.
 - **roles**: the effective role codes, sorted.
 
 **Why the container is written out.** It could be inferred from the rest of the key in most
@@ -107,7 +111,7 @@ Consequences:
 
 - Anonymous / `public` callers share one entry (the storefront is the same for everyone).
 - Authenticated callers get **their own** entry per container and role set: a cached admin
-  response is never served to a different admin, user or tenant.
+  response is never served to a different admin, platform operator, user or tenant.
 - The full `url` (path + query string) is part of the key, so different filters/pages are cached separately.
 
 ---

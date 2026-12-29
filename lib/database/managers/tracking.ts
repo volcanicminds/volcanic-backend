@@ -1,5 +1,6 @@
 import { eq } from 'drizzle-orm'
 import type { TrackingManagement, DataHandle, NewChange } from '../../../types/global.js'
+import { sensitiveFieldsOf } from '../sensitive.js'
 import { runtime, table, tableIfKnown, column } from './runtime.js'
 
 //
@@ -44,6 +45,10 @@ export function createTrackingManager(): TrackingManagement {
     isImplemented: () => true,
 
     retrieveBy,
+
+    async sensitiveFields(ctx: DataHandle, entityName: string) {
+      return [...sensitiveFieldsOf(tableIfKnown(runtime(ctx, `${NAME}.sensitiveFields`), entityName))]
+    },
 
     async addChange(ctx: DataHandle, data: NewChange) {
       const { handle, change } = changes(ctx, 'addChange')

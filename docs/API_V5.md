@@ -852,8 +852,10 @@ calling it. From the platform manifest of a deployment with tenants:
 ## 8. Errors
 
 Every error body is `{ statusCode, error, code, message }`, where `code` is stable and
-machine-readable and `message` is for humans. `HIDE_ERROR_DETAILS` is honoured by **every** error
-path, including the `onError` hook, which in v4 leaked the exception message on 500.
+machine-readable and `message` is for humans. One error handler builds every body of a thrown error:
+an `onError` hook of the project observes and does not answer. With `HIDE_ERROR_DETAILS` the
+`message` is left out, and a thrown 5xx carries `INTERNAL_ERROR` in place of its own code, which
+may be a database driver's; the log has both.
 
 | Status | When |
 |---|---|
@@ -863,7 +865,7 @@ path, including the `onError` hook, which in v4 leaked the exception message on 
 | 404 | the addressed resource does not exist **in the caller's container** |
 | 409 | optimistic lock conflict, or an operation already in progress (fleet migration lock, `EXPORT_IN_PROGRESS`) |
 | 429 | rate limit, or the export quota of a tenant (`EXPORT_QUOTA_EXCEEDED`, with `Retry-After`) |
-| 500 | unexpected. Message hidden when `HIDE_ERROR_DETAILS` is on |
+| 500 | unexpected. Message and code hidden when `HIDE_ERROR_DETAILS` is on (`INTERNAL_ERROR`) |
 
 **The renewal has its own codes**, listed in §2.3: `REFRESH_REQUIRED` for everything a stranger
 could probe with, `SESSION_REUSE_DETECTED` when a spent credential comes back and the session is

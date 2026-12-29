@@ -11,7 +11,9 @@
  * CONTAINER comes first and is always written out: `control` for the platform,
  * `tenant:<id>` inside a customer's container. It could be inferred from the rest of the key
  * in most shapes, and that is exactly why it is stated instead: a key that isolates by
- * accident isolates until something else changes.
+ * accident isolates until something else changes. The SUBJECT is a tenant's user, an operator
+ * of the platform or an integration token, and an impersonated user carries the impersonation:
+ * two people never share an entry.
  *
  * The store is configured once at boot from `global.config.options.cache`
  * (see index.ts) and exposed both as `global.cache` and via the package root
@@ -239,12 +241,24 @@ export function containerOf(req: any): string {
   return id ? `tenant:${id}` : 'control'
 }
 
-/** Isolates cached data by authenticated subject and role set, inside one container. */
+/** Who the answer was built for, by kind: a tenant's user, an operator of the platform, an integration token. */
+function subjectOf(req: any): string {
+  if (req.user) return `user:${req.user.externalId}`
+  if (req.systemUser) return `system:${req.systemUser.externalId}`
+  if (req.token) return `token:${req.token.id}`
+  return 'anon'
+}
+
+/**
+ * Isolates cached data by authenticated subject and role set, inside one container. An operator
+ * acting as a user reads through entries of the impersonation's own: what a route shows them may
+ * differ from what it shows the user.
+ */
 function subjectScope(req: any): string {
-  const subject = req.user?.externalId ?? req.token?.id ?? 'anon'
+  const actingAs = req.impersonation ? `|impersonation:${req.impersonation.id}` : ''
   const rolesList = typeof req.roles === 'function' ? req.roles() : []
   const rolesKey = [...(rolesList || [])].sort().join(',')
-  return `${subject}|${rolesKey}`
+  return `${subjectOf(req)}${actingAs}|${rolesKey}`
 }
 
 export function keyFor(req: any, keyGroup: string): string {

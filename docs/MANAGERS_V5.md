@@ -282,6 +282,8 @@ export interface TrackingManagement {
   isImplemented(): boolean
   /** The tracked row as it stands, for the baseline of the diff. */
   retrieveBy(ctx: DataHandle, entityName: string, entityId: string): Promise<any | null>
+  /** The fields of an entity whose values never enter the trail. */
+  sensitiveFields(ctx: DataHandle, entityName: string): Promise<string[]>
   addChange(ctx: DataHandle, change: NewChange): Promise<Change>
 }
 ```
@@ -300,6 +302,12 @@ consumer's own entity, because v5 has no registry of consumer entities (`global.
 gone). Then the consumer supplies the baseline by setting `req.trackingData`, and if nobody
 does, the change is recorded with the previous values **absent** rather than invented: an entry
 without an `old` key means "not captured", which is not the same claim as `old: null`.
+
+**`sensitiveFields` is required**, and the tracker asks it before it writes: a value of one of those
+fields never enters `contents`, whatever the route includes. A field that changed leaves
+`{ key, redacted: true }`. The framework's manager answers from the declarations of the tables
+(SCHEMA_V5 §5); for a table the handle does not know it answers every name declared sensitive on any
+table. A manager of your own answers with the names your entities keep secret.
 
 **Behaviour, and it is a change**: the tracker receives `ctx` and writes inside the
 tenant container. If the write fails, the request fails, with an identifiable error code. A route

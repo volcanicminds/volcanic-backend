@@ -40,7 +40,7 @@ a column.
 | `_sort` | none | comma-separated fields; a leading `-` means descending: `_sort=-createdAt,name`. An unknown field responds **400**. The primary key always closes the order, see section 2.1 |
 | `_after` | none | the primary key of the last row already read: the page starts after it, see section 2.1 |
 | `_count` | `true` | `false` skips the exact total, see section 2.1. Any other value responds 400 |
-| `_fields` | all but the sensitive | comma-separated projection, applied to the select: `_fields=id,name` returns those two. An unknown or sensitive field responds **400**. A sensitive field is never selected, with or without `_fields`, so no caller receives it |
+| `_fields` | all but the sensitive | comma-separated projection, applied to the select: `_fields=id,name` returns those two. An unknown or sensitive field responds **400**. A sensitive field is never selected, with or without `_fields`, so no caller receives it. Which fields are sensitive is declared beside the table (SCHEMA_V5 §5); `sensitiveFields` of the route only adds to them |
 | `_logic` | none | boolean expression over aliased conditions, see section 5 |
 | `_withDeleted` | `false` | include soft-deleted rows. Allowed **only** if the route declares `allowWithDeleted: true`, otherwise 400 |
 

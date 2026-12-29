@@ -840,6 +840,11 @@ export interface TrackingManagement {
    * not exist or when the table is not one this handle knows (docs/MANAGERS_V5.md §7).
    */
   retrieveBy(ctx: DataHandle, entityName: string, entityId: string): Promise<any | null>
+  /**
+   * The fields of the entity whose value never reaches the change log. For an entity this
+   * handle does not know, every field any table declares sensitive.
+   */
+  sensitiveFields(ctx: DataHandle, entityName: string): Promise<string[]>
   addChange(ctx: DataHandle, change: NewChange): Promise<any>
 }
 
@@ -852,8 +857,11 @@ export interface NewChange {
   tokenId?: string | null
   /** The impersonation session behind the write, when there was one. */
   impersonationId?: string | null
-  contents: Array<{ key: string; old?: unknown; new?: unknown }>
+  contents: ChangedField[]
 }
+
+/** One field of a recorded change. A sensitive one says only that it changed: `redacted`, and no value. */
+export type ChangedField = { key: string; old?: unknown; new?: unknown } | { key: string; redacted: true }
 
 /**
  * A system user acting as a tenant user, recorded before it can happen.

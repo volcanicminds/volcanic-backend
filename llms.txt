@@ -659,7 +659,7 @@ it, and either case logs a warning.
 | `PORT` | `2230` | Port the server listens on. |
 | `BODY_LIMIT` | `1048576` | Largest request body Fastify parses, in bytes; also the default `fileSize` of a multipart upload. Positive integer. |
 | `TRUSTED_PROXIES` | unset (off) | Comma-separated IP addresses and CIDR ranges of the reverse proxies in front of the server. From them, and only from them, `X-Forwarded-For` gives `req.ip`, which the rate limits, the access log and the logs read. Unset, behind a proxy every client has the proxy's address and shares one rate limit. An entry that is not an address or a range refuses the boot; `true` is not accepted. See 8.2. |
-| `HIDE_ERROR_DETAILS` | `true` in production, `false` otherwise | Keeps the `message` out of error responses. Honoured by **every** error path, the `onError` hook included. |
+| `HIDE_ERROR_DETAILS` | `true` in production, `false` otherwise | Keeps the `message` out of error responses, and from a 5xx its code too: the body says `INTERNAL_ERROR`, the log says the rest. One error handler builds every error body, see 4.4. |
 | `CORS_ORIGINS` | unset (every origin) | Comma-separated allowlist. **Required in production**: a wildcard that arrived by omission refuses the boot there, and so does a wildcard with credentials however it was written; off production both are a warning. Credentials are granted only against a real list. `CORS_ORIGINS=*` written out allows every origin, without credentials. With tenants resolved by header, the tenant header joins the allowed headers by itself. |
 | **Auth and sessions** | | |
 | `AUTH_MODE` | `COOKIE` | Where the session travels: `COOKIE` (httpOnly cookies, needs the `cookie` plugin) or `BEARER` (the `Authorization` header). Any other value refuses the boot. Read once at boot: a change needs a restart. See 11.2. |
@@ -971,12 +971,14 @@ routes: [
 
 Semantics:
 
-- Only **GET** responses with a **2xx** status are cached. The read is a `preHandler` (runs **after** the
-  auth/roles onRequest hook) that short-circuits on a hit; the write is an `onSend` capturing the serialized
+- Only **GET** responses with a **2xx** status are cached. The read is the **last** `preHandler`: it runs after
+  the auth/roles onRequest hook and after the route's own middlewares, so a caller one of them refuses never
+  receives a kept answer. A hit skips the handler only. The write is an `onSend` capturing the serialized
   body plus `content-type` and the `v-*` pagination headers (replayed on a hit). Mutations are never cached.
 - **Scope-safe key** = `keyGroup :: container :: subject|roles :: METHOD url`, where the container is `control`
-  or `tenant:<id>`. Anonymous callers with the same roles share an entry; authenticated calls are isolated per
-  subject, role set and container, so a cached response is never leaked across them. Caching is skipped when
+  or `tenant:<id>` and the subject is `user:<externalId>`, `system:<externalId>` (a platform operator),
+  `token:<id>` or `anon`, followed by `|impersonation:<id>` when an operator acts as the user. Anonymous
+  callers with the same roles share an entry; two identified people never do. Caching is skipped when
   tenancy is on and a route that expects a tenant has none.
 - **Store**: internal **LRU + TTL** (no dependency), off until `general.ts` sets `options.cache.enabled: true`.
   `ttl` defaults to 3600 seconds without tenants and 60 with them, `maxEntries` to 1000; the effective config
@@ -1667,7 +1669,7 @@ that moment, until the backup expires; both responses say so in `warning`.
 ```typescript
 // src/api/products/controller/product.ts
 import { FastifyReply, FastifyRequest, dataContext } from '@volcanicminds/backend'
-import { access, executeFind, DEFAULT_SENSITIVE_FIELDS } from '@volcanicminds/backend/db'
+import { access, executeFind } from '@volcanicminds/backend/db'
 import { tablesFor } from '../../../tables/index.js'
 
 export async function find(req: FastifyRequest, reply: FastifyReply) {
@@ -1680,8 +1682,8 @@ export async function find(req: FastifyRequest, reply: FastifyReply) {
   const { product } = tablesFor(container)
 
   const { headers, records } = await executeFind({ db }, product, req.data(), {
-    // Replaces the default list, so the defaults are repeated. Never returned, filterable or sortable.
-    sensitiveFields: [...DEFAULT_SENSITIVE_FIELDS, 'secret'],
+    // On top of what the table declares sensitive (3.7). Never returned, filterable or sortable here.
+    sensitiveFields: ['internalNotes'],
     extraWhere: onlyMine(req)          // row-level security the URL cannot argue with
   })
 
@@ -1837,10 +1839,22 @@ manifest is for.
 
 - **Sensitive fields are never returned**: `executeFind` leaves them out of the select, so an
   internal caller and a route without a response schema do not receive them either. Nor are they
-  filterable, sortable, or named in `_fields`: 400 `QUERY_SENSITIVE_FIELD`. The default list is `DEFAULT_SENSITIVE_FIELDS` (`password`,
-  `mfaSecret`, `resetPasswordToken`, `confirmationToken`). `sensitiveFields` in `QueryOptions`
-  **replaces** it, so a route that adds a field spreads the defaults in (3.1). Filtering a hash is
+  filterable, sortable, or named in `_fields`: 400 `QUERY_SENSITIVE_FIELD`. Filtering a hash is
   an oracle: it answers questions about a value nobody is allowed to read.
+- **A table declares its own secrets**, beside its columns, with `sensitive`. The query layer and the
+  audit trail (7.4) both read that declaration:
+
+  ```typescript
+  import { sensitive } from '@volcanicminds/backend/db'
+
+  export const partner = pgTable('partner', { id: uuid('id').primaryKey(), name: text('name'), apiKeyHash: text('api_key_hash') })
+  sensitive(partner, 'apiKeyHash')   // property names; a name that is not a column throws
+  ```
+
+  A table built by a factory, one per container, calls it inside the factory. On every table,
+  declared or not, `DEFAULT_SENSITIVE_FIELDS` applies (`password`, `mfaSecret`, `resetPasswordToken`,
+  `confirmationToken`). `sensitiveFields` in `QueryOptions` **adds** to the two and never takes
+  away: an empty list changes nothing.
 - **`extraWhere` is AND-ed last**, after everything the URL asked for and `_logic` included, so no
   expression a client can write reaches around a row-level-security rule.
 - **`:raw` is removed**, and so is the environment flag that gated it.
@@ -1857,7 +1871,9 @@ manifest is for.
 | `uuidv7()` | a time-ordered identifier, minted in process |
 | `encrypt` / `decrypt` | AES-256-GCM, per-record derivation. **Async**: both return a promise |
 | `migrationSets()` | where migrations are read from, per set (2.6) |
-| `DEFAULT_SENSITIVE_FIELDS` | the list `sensitiveFields` replaces when a route sets it (3.7) |
+| `sensitive(table, ...fields)` | declares the secrets of a table, beside its columns (3.7) |
+| `DEFAULT_SENSITIVE_FIELDS` | the names that are sensitive on every table (3.7) |
+| `sensitiveFieldsOf(table, added?)` | every sensitive field of a table: defaults, declared and added |
 
 The subpath needs its optional peer dependencies, only those of your engine:
 
@@ -2308,8 +2324,15 @@ Every error a handler throws or sends reaches one error handler, which answers w
 - `code`: present when the error carries a string `code`.
 - `message`: omitted when `HIDE_ERROR_DETAILS` is on, which is the default in production.
 
-A 5xx is also logged. The framework's own errors use the same shape, with a machine-readable `code`
-(`UNAUTHORIZED`, `FORBIDDEN`, `STEP_UP_REQUIRED`, and so on).
+With `HIDE_ERROR_DETAILS` a **5xx** says nothing about its cause, a database driver's code included:
+
+```json
+{ "statusCode": 500, "error": "Internal Server Error", "code": "INTERNAL_ERROR" }
+```
+
+The error handler logs each error once: a 5xx at `error`, with its stack; a 400, 404 or 422 at `info`; any
+other status below 500 at `warn`. The framework's own errors use the same shape, with a machine-readable
+`code` (`UNAUTHORIZED`, `FORBIDDEN`, `STEP_UP_REQUIRED`, and so on).
 
 ---
 
@@ -2458,8 +2481,11 @@ export default async function (req: FastifyRequest, reply: FastifyReply) {
 ```
 
 The framework registers its own hooks of the same names first (`lib/hooks`: `onRequest`, `preHandler`,
-`preSerialization`, `onResponse`, `onError`), so a project hook runs after the framework's: an `onRequest`
+`preSerialization`, `onSend`, `onResponse`), so a project hook runs after the framework's: an `onRequest`
 hook already sees `req.user`, `req.roles()` and `req.data()`.
+
+An `onError` hook is for observing (metrics, an error tracker): it receives `(req, reply, error)` before the
+error handler builds the answer (4.4), and Fastify refuses a `reply.send` inside it.
 
 ---
 
@@ -2839,7 +2865,8 @@ defaults to 1000. A route opts in with `cache: true`, a TTL in seconds, or
 `{ enabled?, ttl?, keyGroup?, invalidates? }` (4.2). Only `GET` responses with a 2xx status and no
 `Set-Cookie` are stored, with their `content-type` and `v-*` headers. The key is
 `keyGroup :: container :: subject|roles :: METHOD url`, where the container is `control` or
-`tenant:<id>`, so an entry is never served to another tenant, another user or another role set.
+`tenant:<id>`, so an entry is never served to another tenant, another user, another platform operator, an
+operator acting as the user, or another role set. The read runs after the route's own middlewares.
 `keyGroup` defaults to the api folder name.
 
 A route that declares `invalidates` flushes those key-groups after a 2xx answer to a method other than
@@ -3567,18 +3594,32 @@ and ignored. Two entries for the same method and path merge, the later one winni
 
 ### How a change is recorded
 
-1.  **`preHandler`**: when the route matches an entry and the request carries the primary key, the framework reads
+1.  **`preHandler`**: when the route matches an entry and its **URL** carries the primary key, the framework reads
     the row as it stands into `req.trackingData`, the baseline of the diff. It can do so only for the tables it
     knows (`user`, `token`). For a table of the application, set `req.trackingData` in a `preHandler` hook of
     your own; the framework then uses it as it is.
 2.  **Controller**: executes the write.
 3.  **`preSerialization`**: on a response under 400, the framework compares the response payload with
     `req.trackingData`, field by field (`includes`, or every key of the payload, minus `excludes` and the primary
-    key). The status is `create` for POST, `delete` for DELETE, `update` otherwise.
+    key). Arrays, JSON values and dates are compared by content, a related row by its primary key. The status is
+    `create` for POST, `delete` for DELETE, `update` otherwise. An answer that never reaches `preSerialization`
+    (a 204, a string) is handled in `onSend`.
 4.  **Write**: a `change_log` row with the entity, the row's id, the status, the user or integration token, the
     impersonation session when there is one, and the entries `{ key, old, new }`. Without a baseline every entry
-    carries only `new`: no `old` key means "not captured", which is a different statement from `old: null`. A
-    response without the primary key records nothing and logs a warning.
+    carries only `new`: no `old` key means "not captured", which is a different statement from `old: null`.
+
+**Which row**: on PUT, PATCH and DELETE the URL names it, then the baseline, then the answer; on POST the answer
+does. An `id` in the body or in the query string never chooses the row. When none of them names one, nothing is
+recorded and a warning is logged.
+
+**What the handler answers**: a successful DELETE writes exactly one row, with no entries, whatever the answer is.
+An update has to answer the updated object: a scalar, an array or an empty body leaves nothing to compare, so
+nothing is recorded, a warning is logged and the request succeeds, in strict mode too.
+
+**Sensitive fields** (3.7) never reach the trail, old value or new, not even when `includes` names them. When the
+baseline shows that one changed, the entry is `{ key: 'password', redacted: true }`; without a baseline there is
+no entry. A sensitive name inside a nested object is left out. For an entity whose table the framework does not
+know, every name declared sensitive on any table counts.
 
 ### When the trail cannot be written
 
@@ -3591,7 +3632,8 @@ opts out, and the failure becomes a log line:
 
 Precedence: the route's `config.tracking.strict`, then `config.strict` in `src/config/tracking.ts`, then strict.
 The change is written after the handler wrote its own row, and the two are not in one transaction: in strict mode
-a 500 can answer a request whose data change did happen.
+a 500 can answer a request whose data change did happen. With `HIDE_ERROR_DETAILS` the body of that 500 says
+`INTERNAL_ERROR` (4.4), and `TRACKING_FAILED` with its cause is in the log.
 
 ---
 
@@ -4388,7 +4430,7 @@ without saying which container it acts on.
 | :--- | :--- | :--- | :--- | :--- |
 | `userManager` | `UserManagement` | `@volcanicminds/backend/db` — or your own | All of `/auth/*` and `/users/*`; user resolution in `onRequest` | `retrieveUserByPassword`, `retrieveUserByExternalId`, `createUser`, `changePassword`, `forgotPassword`, `resetPassword`, `userConfirmation`, `isValidUser`, `isPasswordToBeChanged`, `blockUserById`, `saveMfaSecret`/`retrieveMfaSecret`/`enableMfa`/`disableMfa`, `findQuery`/`countQuery`, `isImplemented` |
 | `tokenManager` | `TokenManagement` | `@volcanicminds/backend/db` | `/token/*` (machine-to-machine API tokens); token-subject resolution in `onRequest` | `createToken`, `retrieveTokenByExternalId`, `isValidToken`, `blockTokenById`/`unblockTokenById`, `removeTokenById`, `findQuery`/`countQuery` |
-| `trackingManager` | `TrackingManagement` | `@volcanicminds/backend/db` | The audit trail: one `change_log` table **inside each container** | `addChange`, `retrieveBy` |
+| `trackingManager` | `TrackingManagement` | `@volcanicminds/backend/db` | The audit trail: one `change_log` table **inside each container** | `addChange`, `retrieveBy`, `sensitiveFields` |
 | `mfaManager` | `MfaManagement` | `@volcanicminds/tools` (mfa) wrapped in an adapter | TOTP setup/verify used by `/auth/mfa/*` | `generateSetup(appName, email)`, `verify(token, secret)` |
 | `transferManager` | `TransferManagement` | `@volcanicminds/tools` (transfer/TUS) | Mounts a TUS upload endpoint at `getPath()` | `getPath`, `getServer`, `handle(req,res,owner)`, `isValid`, `removeOwned(owns)`, `onUploadCreate/Finish/Terminate` |
 | `tenantManager` | `TenantManagement` | `@volcanicminds/backend/db` | Tenant resolution and `/tenants/*` | `getTenant`/`getTenantBySlug`/`listTenants`, `listActiveTenants` (every active tenant, for the loops of the framework, with no page clamp), `createTenant`, `updateTenant`, `suspendTenant`/`restoreTenant`, `softDeleteTenant`, `markTenantDestroyed`, `isImplemented` |

@@ -1,6 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import dayjs from 'dayjs'
-import type { FastifyRequest, FastifyReply } from '../../types/global.js'
+import { isDeepStrictEqual } from 'node:util'
+import type { ChangedField, FastifyRequest, FastifyReply, TrackChanges } from '../../types/global.js'
 import { dataContext } from './tenancy.js'
 import { withoutQuery } from './logger.js'
 
@@ -49,11 +49,10 @@ export async function initialize(req: FastifyRequest, _reply: FastifyReply) {
   if (!tc || !req.server['trackingManager']?.isImplemented()) return
   if (req.trackingData !== undefined) return // the consumer already supplied the baseline
 
-  const allData = { ...req.parameters(), ...req.data() }
-  if (!allData || !tc.entity || !tc.primaryKey || !(tc.primaryKey in allData)) return
+  const key = idInUrl(req, tc)
+  if (!tc.entity || key === undefined) return
 
   try {
-    const key = allData[tc.primaryKey]
     req.trackingData = await req.server['trackingManager'].retrieveBy(dataContext(req), tc.entity, key)
     if (log.t) log.trace(`Tracking changes: baseline for ${tc.entity} ${key} ${req.trackingData ? 'loaded' : 'not available'}`)
   } catch (error) {
@@ -61,72 +60,83 @@ export async function initialize(req: FastifyRequest, _reply: FastifyReply) {
   }
 }
 
-export async function track(req: FastifyRequest, reply: FastifyReply, payload: any) {
+const recorded = new WeakSet<object>()
+
+/**
+ * Records what a successful request changed, once per request: `preSerialization` calls it with
+ * the object the handler answered, and `onSend` for the answers that never reach
+ * `preSerialization` (a 204, a string, a stream).
+ */
+export async function track(req: FastifyRequest, reply: FastifyReply, answer: unknown) {
   const tc = getTrackingConfigIfEnabled(req)
   if (!tc || !req.server['trackingManager']?.isImplemented()) return
+
+  if (recorded.has(req)) return
+  recorded.add(req)
 
   // A request that did not succeed changed nothing worth recording.
   if (reply.statusCode >= 400) return
 
   try {
     const { entity } = tc
-    const oldData = req.trackingData
-    const status =
-      req.method?.toUpperCase() === 'POST' ? 'create' : req.method?.toUpperCase() === 'DELETE' ? 'delete' : 'update'
+    const payload = asRecord(answer)
+    const oldData = asRecord(req.trackingData)
+    const method = req.method?.toUpperCase()
+    const status = method === 'POST' ? 'create' : method === 'DELETE' ? 'delete' : 'update'
 
-    const id =
-      tc.primaryKey && payload && tc.primaryKey in payload
-        ? payload[tc.primaryKey]
-        : tc.primaryKey && oldData && tc.primaryKey in oldData
-          ? oldData[tc.primaryKey]
-          : undefined
+    // The URL says which row an update or a delete is about. A create has no row to name, and
+    // its answer says which one it made.
+    const [fromUrl, fromBaseline, fromAnswer] = [idInUrl(req, tc), oldData?.[tc.primaryKey], payload?.[tc.primaryKey]]
+    const id = status === 'create' ? (fromAnswer ?? fromBaseline ?? fromUrl) : (fromUrl ?? fromBaseline ?? fromAnswer)
 
-    if (!id) {
-      // Not a tracking failure: the response carries no identifier, so there is nothing to
-      // attach a change to. It stays a log line even in strict mode.
-      if (log.w) log.warn(`Tracking changes: no ${tc.primaryKey} in the response of ${req.method} ${withoutQuery(req.url)}`)
+    if (id == null || id === '') {
+      // Not a tracking failure: neither the URL nor the response carries an identifier, so there
+      // is nothing to attach a change to. It stays a log line even in strict mode.
+      if (log.w) log.warn(`Tracking changes: no ${tc.primaryKey} in the URL or the response of ${req.method} ${withoutQuery(req.url)}`)
       return
     }
 
-    const contents: any[] = []
-    let addChange = false
+    const ctx = dataContext(req)
+    const contents: ChangedField[] = []
 
-    if (status === 'delete') {
-      addChange = true
-    } else {
-      const fields = tc.fields?.includes || Object.keys(payload || {}) || []
+    if (status !== 'delete') {
+      if (!payload) {
+        if (log.w) log.warn(`Tracking changes: ${req.method} ${withoutQuery(req.url)} answered no object, so there is nothing to compare`)
+        return
+      }
+      const sensitive = new Set(await req.server['trackingManager'].sensitiveFields(ctx, entity))
+      const fields: string[] = tc.fields?.includes || Object.keys(payload)
       // The primary key identifies the row, it is not one of its changes. With a baseline
-      // it filtered itself out because old and new matched; without one it would be
+      // it filters itself out because old and new match; without one it would be
       // recorded as if the row had just acquired its own id.
-      const excludes: string[] = [...(tc.fields?.excludes || []), ...(tc.primaryKey ? [tc.primaryKey] : [])]
+      const excludes: string[] = [...(tc.fields?.excludes || []), tc.primaryKey]
 
-      fields.forEach((field) => {
-        if (excludes.includes(field)) return
-        const newValue = payload != null && field in payload ? payload[field] : undefined
-        if (newValue === undefined) return
+      for (const field of fields) {
+        const newValue = payload[field]
+        if (excludes.includes(field) || newValue === undefined) continue
+
+        if (sensitive.has(field)) {
+          // That a password changed is worth knowing, and what it changed to is not. Without the
+          // previous value nobody can say it changed, and nothing is written.
+          if (oldData && field in oldData && isFieldChanged(oldData[field], newValue)) contents.push({ key: field, redacted: true })
+          continue
+        }
 
         // No baseline: the entry records what the field became and omits `old` entirely,
         // so a reader can tell "the previous value was not captured" from "it was empty".
-        if (oldData == null) {
-          contents.push({ key: field, new: newValue })
-          addChange = true
-          return
+        if (!oldData) {
+          contents.push({ key: field, new: withoutSensitive(newValue, sensitive) })
+        } else if (isFieldChanged(oldData[field], newValue)) {
+          contents.push({ key: field, old: withoutSensitive(oldData[field], sensitive), new: withoutSensitive(newValue, sensitive) })
         }
-
-        const oldValue = field in oldData ? oldData[field] : undefined
-        if (isFieldChanged(oldValue, newValue)) {
-          contents.push({ key: field, old: oldValue, new: newValue })
-          addChange = true
-        }
-      })
+      }
+      if (!contents.length) return
     }
 
-    if (!addChange) return
-
     if (log.t) log.trace(`Tracking changes: add change for ${entity}, ${id}, ${status}`)
-    await req.server['trackingManager'].addChange(dataContext(req), {
+    await req.server['trackingManager'].addChange(ctx, {
       entityName: entity,
-      entityId: id,
+      entityId: String(id),
       status,
       userId: req.user?.id ?? null,
       tokenId: req.token?.id ?? null,
@@ -141,16 +151,33 @@ export async function track(req: FastifyRequest, reply: FastifyReply, payload: a
   }
 }
 
+/** The identifier the URL names. Never the body or the query: they would choose which row the trail talks about. */
+const idInUrl = (req: FastifyRequest, tc: TrackedRoute): string | undefined =>
+  (req.parameters() as Record<string, string | undefined>)[tc.primaryKey]
+
+const asRecord = (value: unknown): Record<string, unknown> | null =>
+  typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : null
+
+/** `value` as it is written to the trail: a related row carried inside a field keeps its secrets out too. */
+function withoutSensitive(value: unknown, sensitive: Set<string>): unknown {
+  if (Array.isArray(value)) return value.map((item) => withoutSensitive(item, sensitive))
+  const record = value instanceof Date ? null : asRecord(value)
+  if (!record) return value
+  if (typeof record.toJSON === 'function') return withoutSensitive(record.toJSON(), sensitive)
+  return Object.fromEntries(
+    Object.entries(record)
+      .filter(([key]) => !sensitive.has(key))
+      .map(([key, item]) => [key, withoutSensitive(item, sensitive)])
+  )
+}
+
 /**
- * Strict is the default, and it is the whole point of the task: the failure is either
- * visible in the response or it is a lie of omission.
+ * Strict is the default: the failure is either visible in the response or it is a lie of
+ * omission. The error handler logs what is thrown here, with its cause.
  */
-function onFailure(req: FastifyRequest, tc: any, what: string, error: unknown): void {
-  if (log.e) {
-    log.error(`Tracking changes: ${what} failed on ${tc.code}`)
-    log.error(error)
-  }
+function onFailure(req: FastifyRequest, tc: TrackedRoute, what: string, error: unknown): void {
   if (isStrict(req)) throw new TrackingError(what, error)
+  if (log.e) log.error(error, `Tracking changes: ${what} failed on ${tc.code}`)
 }
 
 /** Route declaration wins, then the deployment default in `config/tracking.ts`, then strict. */
@@ -164,43 +191,48 @@ export function isStrict(req: FastifyRequest): boolean {
   return true
 }
 
-function getTrackingConfigIfEnabled(req: FastifyRequest) {
+type TrackedRoute = TrackChanges & { code: string; primaryKey: string }
+
+/** The name every row is identified by, unless a tracked route says its own. */
+const defaultKey = (): string => global.trackingConfig?.primaryKey ?? 'id'
+
+function getTrackingConfigIfEnabled(req: FastifyRequest): TrackedRoute | null {
   try {
     // The router writes the route's url into `routeOptions.config`; `req.routeConfig` does not
     // exist in Fastify v5.
     const code = `${req.method?.toUpperCase()}::${req.routeOptions?.config?.url || req.url}`
-    return code in global.tracking && global.tracking[code].enable ? { code, ...global.tracking[code] } : null
+    const tc = global.tracking[code]
+    return tc?.enable ? { ...tc, code, primaryKey: tc.primaryKey ?? defaultKey() } : null
   } catch (error) {
     if (log.e) log.error(error)
     return null
   }
 }
 
-export function isFieldChanged(oldValue: unknown, newValue: unknown) {
-  if ((oldValue instanceof Date || newValue instanceof Date) && oldValue != null && newValue != undefined) {
-    // One of the two is a Date and the other is whatever the row held: dayjs accepts both shapes
-    // at runtime, and the narrowing says so instead of leaving the parameters untyped.
-    return !dayjs(oldValue as Date).isSame(dayjs(newValue as Date))
-  }
+/**
+ * Whether two values of a field differ. A related row is compared by its primary key, whether each
+ * side carries the row or the key alone; an array, a JSON value and a date by what they contain.
+ * `null` and `undefined` are the same absence.
+ *
+ * A JSON object with a property named like the primary key reads as a related row.
+ */
+export function isFieldChanged(oldValue: unknown, newValue: unknown): boolean {
+  if (oldValue == null || newValue == null) return oldValue != newValue
+  if (oldValue instanceof Date || newValue instanceof Date) return timeOf(oldValue) !== timeOf(newValue)
 
-  if ((oldValue instanceof Object || newValue instanceof Object) && oldValue != null && newValue != undefined) {
-    const primaryKey = global.trackingConfig?.primaryKey
-    // Guard the `in` operator with an object check: `'id' in 'someString'` throws
-    // on a string primitive, so reach the string fallback instead of crashing.
-    const oldId =
-      oldValue != null && typeof oldValue === 'object' && primaryKey in oldValue
-        ? (oldValue as Record<string, unknown>)[primaryKey]
-        : typeof oldValue === 'string'
-          ? oldValue
-          : undefined
-    const newId =
-      newValue != null && typeof newValue === 'object' && primaryKey in newValue
-        ? (newValue as Record<string, unknown>)[primaryKey]
-        : typeof newValue === 'string'
-          ? newValue
-          : undefined
-    return oldId !== undefined && newId !== undefined ? oldId != newId : false
+  if (typeof oldValue === 'object' || typeof newValue === 'object') {
+    const [oldKey, newKey] = [relationKey(oldValue), relationKey(newValue)]
+    return oldKey !== undefined && newKey !== undefined ? oldKey !== newKey : !isDeepStrictEqual(oldValue, newValue)
   }
 
   return oldValue != newValue
+}
+
+/** The instant of a date, or of what the other side holds for it: an ISO string, a number of milliseconds. */
+const timeOf = (value: unknown): number => new Date(value as Date | string | number).getTime()
+
+/** The primary key of a related row, or the key itself when the value is one. */
+function relationKey(value: unknown): string | undefined {
+  const key = typeof value === 'object' ? asRecord(value)?.[defaultKey()] : value
+  return typeof key === 'string' || typeof key === 'number' ? String(key) : undefined
 }

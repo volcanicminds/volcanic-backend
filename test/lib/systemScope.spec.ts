@@ -187,6 +187,21 @@ describe('control scope · platform identities (T-4.1)', () => {
     await server.close()
   })
 
+  it('names who was refused by identifier in the log, never by address', async () => {
+    const lines: string[] = []
+    const savedLog = (global as any).log
+    ;(global as any).log = { w: true, warn: (line: string) => lines.push(line) }
+    try {
+      const server = await build({ tenants: MULTI })
+      await get(server, '/platform/destroy', server.jwt.sign({ sub: AUDITOR.externalId, scp: 'control' }))
+      await server.close()
+    } finally {
+      ;(global as any).log = savedLog
+    }
+    expect(lines).toContain(`Denied: ${AUDITOR.externalId} cannot call GET /platform/destroy`)
+    expect(lines.join()).not.toContain('@')
+  })
+
   it('gives the day-to-day role the capability that opens the platform console (T-10.14)', () => {
     // Without `manifest` the operator cannot load the console the job is done in, and a project
     // cannot add it: the capabilities of a protected role are not a consumer's to change.

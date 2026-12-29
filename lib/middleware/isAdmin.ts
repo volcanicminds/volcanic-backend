@@ -19,7 +19,7 @@ export function preHandler(req: FastifyRequest, res: FastifyReply, done: any) {
 
     throw new Error('User without this privilege')
   } catch (err) {
-    if (log.e) log.error(`Upps, something just happened ${err}`)
+    if (log.w) log.warn(`Refused: ${err}`)
     // Structured body so the 403 status is preserved (see isAuthenticated note).
     res.code(403).send(httpError(403, 'User without this privilege', 'FORBIDDEN'))
   }

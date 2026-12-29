@@ -519,14 +519,39 @@ after a removal. Destroying the tenant's data removes all its rows, before the c
 
 ## 5. Fields never returned
 
-The data layer strips these from every result, at every depth, including nested relations:
+A table declares which of its columns hold a secret, or the hash of one, beside the columns
+themselves in `lib/database/schema/pg.ts`:
 
-```
-password, mfaSecret, resetPasswordToken, confirmationToken
+| Table | Sensitive fields |
+|---|---|
+| `user` | `password`, `mfaSecret`, `resetPasswordToken`, `confirmationToken` |
+| `token` | `pairingCodeHash` |
+| `session` | `secretHash`, `previousSecretHash` |
+| `auth_flow` | `secretHash`, `challengeHash`, `stateHash`, `external` |
+| `system_user` | `password`, `mfaSecret` |
+| `destruction_request` | `tokenHash`, `codeHash` |
+| `identity_provider` | `secretEnc` |
+
+The declaration has three readers, and none of them keeps a list of its own:
+
+- the query layer never selects these fields, and refuses them in a filter, a sort or `_fields`;
+- the change tracker never writes their values to `change_log`, nested objects included;
+- the scrub of a tenant's package has to know what to do with each one (emptied, or its rows
+  deleted), and fails on a field nobody gave it a treatment for.
+
+The four fields of `user` are sensitive by name on every table. A table of the application declares
+its own the same way, by property name, and a name that is not a column throws:
+
+```ts
+import { sensitive } from '@volcanicminds/backend/db'
+
+export const partner = pgTable('partner', { /* … */ apiKeyHash: text('api_key_hash') })
+sensitive(partner, 'apiKeyHash')
 ```
 
-The list is overridable per application, additively only: an application may add fields, never
-remove one of these five.
+`sensitiveFields` of a route adds to the declaration and never takes away. The scrub covers the
+framework's tables only: what a package does with an application's table is decided by its `pack`
+(API_V5 §6).
 
 **New in v5 and not negotiable**: these fields are also **not filterable**. A query that
 mentions one of them in a filter, a sort or `_fields` responds **400**. Filtering on a password

@@ -353,7 +353,8 @@ so with `req.bodyData()`.
 | | v4 | v5 |
 |---|---|---|
 | CORS | `origin: '*'` with `credentials: true`, compiled in | allowlist from `CORS_ORIGINS`; `credentials` only against a real allowlist; the wildcard pair **refuses to boot in production**, and so does a wildcard that arrived by omission |
-| `onError` | echoed the exception on a 500 whatever `HIDE_ERROR_DETAILS` said | honours it, like every other error path |
+| error bodies | the `onError` hook echoed the exception on a 500 whatever `HIDE_ERROR_DETAILS` said | one error handler builds them all; with `HIDE_ERROR_DETAILS` a 5xx says `INTERNAL_ERROR` and nothing else. An `onError` hook of the project runs, and cannot answer |
+| `sensitiveFields` of a query | replaced the default list | adds to the default list and to what the table declares with `sensitive()` |
 | cron `timezone` | read from a misspelt property, so it was always ignored | honoured |
 | cron syntax | croner 8: `0/10` stepped from 0, `?` took the value of the moment the job started | croner 10: a step needs a wildcard or a range (`*/10`, `0-50/10`), `0/10` is refused; `?` is a wildcard like `*`; an optional seventh field is the year |
 

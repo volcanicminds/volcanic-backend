@@ -80,6 +80,16 @@ export function withoutQuery(url: string | undefined): string {
   return typeof url === 'string' ? url.split('?')[0] : ''
 }
 
+/**
+ * The level an answer is logged at. A refusal is the caller's doing and never an error of the
+ * service, so nobody can flood the error stream from outside: a request that asked for something
+ * malformed or missing is `info`, any other one `warn`.
+ */
+export function levelOf(statusCode: number): 'info' | 'warn' | 'error' {
+  if (statusCode >= 500) return 'error'
+  return statusCode < 300 || [400, 404, 422].includes(statusCode) ? 'info' : 'warn'
+}
+
 /** Fastify's request serializer, with the URL as a log may show it. The instance's serializers win over Fastify's own. */
 function serializeRequest(req: {
   method?: string

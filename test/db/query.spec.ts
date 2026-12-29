@@ -198,10 +198,25 @@ describe('database/query (T-2.4)', () => {
       for (const name of ['password', 'mfaSecret', 'resetPasswordToken', 'confirmationToken']) {
         expect(records[0]).not.toHaveProperty(name)
       }
-      // A route's own list replaces the default, and is what stays out.
-      const own = await find({ 'email:eq': 'Anna@acme.test' }, { sensitiveFields: ['externalId'] })
-      expect(own.records[0]).not.toHaveProperty('externalId')
-      expect(own.records[0]).toHaveProperty('password', 'hash-a')
+      // A route's own list adds to what the table declares, and an empty one takes nothing away.
+      for (const sensitiveFields of [['externalId'], []]) {
+        const own = await find({ 'email:eq': 'Anna@acme.test' }, { sensitiveFields })
+        expect(Object.keys(own.records[0] as object).includes('externalId')).toBe(!sensitiveFields.length)
+        expect(own.records[0]).not.toHaveProperty('password')
+        expect(codeOf(() => parseQuery(pg.user, { 'password:contains': 'hash' }, { ...options, sensitiveFields }))).toBe(
+          'QUERY_SENSITIVE_FIELD'
+        )
+      }
+    })
+
+    it('never answers whether a token holds a given pairing code', async () => {
+      await handle.execute(sql`insert into "token" (id, external_id, name, pairing_code_hash) values ('t-1', 'xt-1', 'pos', 'code-hash')`)
+      for (const params of [{ 'pairingCodeHash:eq': 'code-hash' }, { _sort: 'pairingCodeHash' }, { _fields: 'pairingCodeHash' }]) {
+        expect(codeOf(() => parseQuery(pg.token, params, options))).toBe('QUERY_SENSITIVE_FIELD')
+      }
+      const { records } = await executeFind<any>(handle, pg.token, { 'id:eq': 't-1' }, options)
+      expect(records[0]).toMatchObject({ id: 't-1', externalId: 'xt-1' })
+      expect(records[0]).not.toHaveProperty('pairingCodeHash')
     })
 
     it('selects only the fields _fields names, in every record', async () => {

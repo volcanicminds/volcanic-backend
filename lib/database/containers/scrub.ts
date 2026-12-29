@@ -1,5 +1,7 @@
-import { sql } from 'drizzle-orm'
+import { getTableColumns, getTableName, sql, type Column } from 'drizzle-orm'
 import { escapeIdentifier, type PostgresHandle } from '../adapters/postgres/index.js'
+import { appTables, type AppTables } from '../schema/pg.js'
+import { declaredFields } from '../schema/sensitive.js'
 
 //
 // What a container's package must not carry, and what it counts.
@@ -19,46 +21,70 @@ export const RESTORED_PASSWORD = '!package: no password, reset it'
 
 // A user's `external_id` stays: external identities and the access log point at it. An integration
 // token's is renewed by the restore, through the same operation as a reissue.
-const CREDENTIALS: Record<string, Record<string, string>> = {
+//
+// For each field its table declares sensitive, the columns a package carries in its place: the
+// field itself, and those that mean nothing without it. `rows deleted` is a table whose rows are
+// live credentials and nothing else.
+const TREATMENT: { [T in keyof AppTables]?: 'rows deleted' | Record<string, { [C in keyof AppTables[T]['_']['columns']]?: string }> } = {
   user: {
-    password: `'${RESTORED_PASSWORD}'`,
-    mfa_enabled: 'false',
-    mfa_secret: 'null',
-    mfa_type: 'null',
-    mfa_last_used_counter: 'null',
-    reset_password_token: 'null',
-    reset_password_token_at: 'null',
-    confirmation_token: 'null'
+    password: { password: `'${RESTORED_PASSWORD}'` },
+    mfaSecret: { mfaSecret: 'null', mfaEnabled: 'false', mfaType: 'null', mfaLastUsedCounter: 'null' },
+    resetPasswordToken: { resetPasswordToken: 'null', resetPasswordTokenAt: 'null' },
+    confirmationToken: { confirmationToken: 'null' }
   },
   token: {
-    pairing_code_hash: 'null',
-    pairing_code_expires_at: 'null'
-  }
+    pairingCodeHash: { pairingCodeHash: 'null', pairingCodeExpiresAt: 'null' }
+  },
+  session: 'rows deleted',
+  authFlow: 'rows deleted'
 }
 
-/** Tables whose rows are live credentials, and nothing else. */
-const EMPTIED = ['session', 'auth_flow']
+/**
+ * What the scrub does to each table of the framework, in the database's own names: the columns it
+ * writes, or `null` when it deletes the rows. Throws on a sensitive field without a treatment, so
+ * no package is written before somebody decides what it carries.
+ */
+export function scrubPlan(tables: AppTables = appTables('public')): Map<string, Record<string, string> | null> {
+  const plan = new Map<string, Record<string, string> | null>()
+  for (const [key, table] of Object.entries(tables)) {
+    const name = getTableName(table)
+    const treatment = TREATMENT[key as keyof AppTables]
+    if (treatment === 'rows deleted') {
+      plan.set(name, null)
+      continue
+    }
+    for (const field of declaredFields(table)) {
+      if (!treatment?.[field]) throw new Error(`'${name}.${field}' is sensitive and the scrub of a tenant's package does not say what to do with it`)
+    }
+    if (!treatment) continue
+    const columns = getTableColumns(table) as Record<string, Column>
+    const written = Object.values(treatment).flatMap((values) => Object.entries(values))
+    plan.set(name, Object.fromEntries(written.map(([field, value]) => [columns[field].name, value as string])))
+  }
+  return plan
+}
 
 /**
  * Empties the credentials of the container `handle` opens, whose tables sit in `schema`. Only the
  * tables and columns that are there: a container at an older version may lack some.
  */
 export async function scrubCredentials(handle: PostgresHandle, schema: string): Promise<void> {
+  const plan = scrubPlan()
   const present = await handle.execute<{ table_name: string; column_name: string }>(
-    sql`select table_name, column_name from information_schema.columns where table_schema = ${schema} and table_name in ('user', 'token', 'session', 'auth_flow')`
+    sql`select table_name, column_name from information_schema.columns where table_schema = ${schema}`
   )
-  const rows = present.rows ?? []
 
-  for (const [table, columns] of Object.entries(CREDENTIALS)) {
-    const there = new Set(rows.filter((r) => r.table_name === table).map((r) => r.column_name))
+  for (const [table, columns] of plan) {
+    const there = new Set((present.rows ?? []).filter((r) => r.table_name === table).map((r) => r.column_name))
+    if (!there.size) continue
+    if (!columns) {
+      await handle.execute(sql.raw(`delete from ${escapeIdentifier(table)}`))
+      continue
+    }
     const set = Object.entries(columns)
       .filter(([name]) => there.has(name))
       .map(([name, value]) => `${escapeIdentifier(name)} = ${value}`)
     if (set.length) await handle.execute(sql.raw(`update ${escapeIdentifier(table)} set ${set.join(', ')}`))
-  }
-
-  for (const table of EMPTIED) {
-    if (rows.some((r) => r.table_name === table)) await handle.execute(sql.raw(`delete from ${escapeIdentifier(table)}`))
   }
 }
 

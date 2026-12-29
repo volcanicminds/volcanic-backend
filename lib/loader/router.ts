@@ -548,9 +548,9 @@ async function applyRoutes(server: any, routes: ConfiguredRoute[]): Promise<void
       }
 
       if (cacheHooks?.preHandler) {
-        // Cache read runs before the route middlewares; auth/roles are already
-        // enforced in the global onRequest hook, so this is safe.
-        routeDef.preHandler = [cacheHooks.preHandler, ...((midds as any).preHandler || [])]
+        // The cache is read after the route's own middlewares: one of them may refuse the caller,
+        // and an answer already kept must not get past it.
+        routeDef.preHandler = [...((midds as any).preHandler || []), cacheHooks.preHandler]
       }
       if (cacheHooks?.onSend) routeDef.onSend = cacheHooks.onSend
 

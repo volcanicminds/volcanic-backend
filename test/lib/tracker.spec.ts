@@ -12,7 +12,8 @@ import { expect } from 'expect'
 import fastify from 'fastify'
 import { apply } from '../../lib/loader/tenant.js'
 import { getData, getParams } from '../../lib/util/common.js'
-import { TrackingError } from '../../lib/util/tracker.js'
+import { isFieldChanged, TrackingError } from '../../lib/util/tracker.js'
+import onSend from '../../lib/hooks/onSend.js'
 import preHandler from '../../lib/hooks/preHandler.js'
 import preSerialization from '../../lib/hooks/preSerialization.js'
 
@@ -31,8 +32,9 @@ function fakeTracking(over: any = {}) {
     retrieveBy: async (ctx: any, entityName: string, entityId: string) => {
       calls.retrieve.push({ ctx, entityName, entityId })
       if (over.retrieveThrows) throw new Error('cannot read the previous state')
-      return over.baseline ?? null
+      return (typeof over.baseline === 'function' ? over.baseline(entityId) : over.baseline) ?? null
     },
+    sensitiveFields: async () => ['password', 'pairingCodeHash'],
     addChange: async (ctx: any, change: any) => {
       calls.added.push({ ctx, change })
       if (over.addThrows) throw new Error('relation "change_log" does not exist')
@@ -45,7 +47,8 @@ function fakeTracking(over: any = {}) {
 async function serverWith(opts: any = {}) {
   ;(global as any).config = { options: { tenants: opts.tenants ?? null } }
   ;(global as any).tracking = {
-    'PUT::/widgets/:id': { enable: true, method: 'PUT', path: '/widgets/:id', entity: 'widget', primaryKey: 'id' }
+    'PUT::/widgets/:id': { enable: true, method: 'PUT', path: '/widgets/:id', entity: 'widget', primaryKey: 'id' },
+    ...opts.tracked
   }
   ;(global as any).trackingConfig = { primaryKey: 'id', ...(opts.trackingConfig ?? {}) }
 
@@ -74,6 +77,7 @@ async function serverWith(opts: any = {}) {
   })
   server.addHook('preHandler', preHandler)
   server.addHook('preSerialization', preSerialization)
+  server.addHook('onSend', onSend)
 
   server.put(
     '/widgets/:id',
@@ -151,6 +155,140 @@ describe('util/tracker · the audit trail gets a context (T-3.5)', () => {
     expect(res.statusCode).toBe(400)
     expect(tracking.calls.added.length).toBe(0)
     await server.close()
+  })
+})
+
+/** One request through a tracked route that answers `answer`, and what the trail holds after it. */
+async function changeOf(method: string, answer: (req: any, reply: any) => unknown, opts: any = {}) {
+  const url = opts.url ?? '/things/:id'
+  const tracking = fakeTracking(opts)
+  const server = await serverWith({
+    trackingManager: tracking,
+    tracked: { [`${method}::${url}`]: { enable: true, method, path: url, entity: 'thing', primaryKey: 'id', fields: opts.fields } }
+  })
+  server.route({ method, url, config: opts.config ?? {}, handler: async (req: any, reply: any) => answer(req, reply) })
+  const res = await server.inject({ method, url: opts.call ?? '/things/w1', payload: opts.payload })
+  await server.close()
+  return { res, added: tracking.calls.added.map((a: any) => a.change), read: tracking.calls.retrieve.map((r: any) => r.entityId) }
+}
+
+describe('util/tracker · what a change says', () => {
+  afterEach(() => {
+    ;(global as any).config = undefined
+    ;(global as any).tracking = undefined
+    ;(global as any).trackingConfig = undefined
+  })
+
+  it('sees a change inside an array, a JSON value and a date, and none where there is none', () => {
+    ;(global as any).trackingConfig = { primaryKey: 'id' }
+    for (const [before, after, changed] of [
+      [['public'], ['public', 'admin'], true],
+      [['admin'], [], true],
+      [['admin'], ['admin'], false],
+      [{ plan: 'free' }, { plan: 'pro' }, true],
+      [{ a: { b: [1, 2] } }, { a: { b: [1, 2] } }, false],
+      [new Date(1000), new Date(1000), false],
+      [new Date(1000), '1970-01-01T00:00:01.000Z', false],
+      [new Date(1000), new Date(2000), true],
+      [null, undefined, false],
+      [null, ['admin'], true],
+      [{ plan: 'free' }, null, true]
+    ] as const) {
+      expect({ before, after, changed: isFieldChanged(before, after) }).toEqual({ before, after, changed })
+    }
+  })
+
+  it('compares a related row by its id, whichever side carries the whole row', () => {
+    ;(global as any).trackingConfig = { primaryKey: 'id' }
+    expect(isFieldChanged({ id: 'c1', name: 'a' }, { id: 'c1', name: 'b' })).toBe(false)
+    expect(isFieldChanged({ id: 'c1' }, { id: 'c2' })).toBe(true)
+    expect(isFieldChanged('c1', { id: 'c1', name: 'a' })).toBe(false)
+    expect(isFieldChanged({ id: 7 }, '7')).toBe(false)
+    expect(isFieldChanged('c1', { id: 'c2' })).toBe(true)
+  })
+
+  it('records a role taken away and a role given', async () => {
+    const { added } = await changeOf('PATCH', () => ({ id: 'w1', roles: ['admin'] }), { baseline: { id: 'w1', roles: ['public'] } })
+    expect(added).toMatchObject([{ status: 'update', contents: [{ key: 'roles', old: ['public'], new: ['admin'] }] }])
+  })
+
+  it('takes the row from the URL, whatever the body, the query and the answer name', async () => {
+    const rows: any = { w1: { id: 'w1', name: 'first' }, w2: { id: 'w2', name: 'second' } }
+    for (const method of ['PUT', 'PATCH', 'DELETE']) {
+      const { added, read } = await changeOf(method, () => ({ id: 'w2', name: 'changed' }), {
+        call: '/things/w1?id=w2',
+        payload: { id: 'w2', name: 'changed' },
+        baseline: (id: string) => rows[id]
+      })
+      expect(read).toEqual(['w1'])
+      expect(added.length).toBe(1)
+      expect(added[0].entityId).toBe('w1')
+      if (method !== 'DELETE') expect(added[0].contents).toEqual([{ key: 'name', old: 'first', new: 'changed' }])
+    }
+  })
+
+  it('takes the row a create made from its answer', async () => {
+    const { added, read } = await changeOf('POST', () => ({ id: 'w9', name: 'new' }), { url: '/things', call: '/things', payload: { id: 'w2' } })
+    expect(read).toEqual([])
+    expect(added).toMatchObject([{ status: 'create', entityId: 'w9', contents: [{ key: 'name', new: 'new' }] }])
+  })
+
+  it('never writes the value of a sensitive field, whatever `includes` says', async () => {
+    const row = { id: 'w1', name: 'same', password: 'hash-old', owner: { id: 'u1', password: 'hash-owner' } }
+    const answer = { id: 'w1', name: 'other', password: 'hash-new', owner: { id: 'u2', password: 'hash-other' } }
+    for (const fields of [undefined, { includes: ['name', 'password', 'owner'] }]) {
+      const { added } = await changeOf('PUT', () => answer, { baseline: row, fields })
+      expect(JSON.stringify(added)).not.toContain('hash-')
+      // That it changed is worth knowing, and costs no value.
+      expect(added[0].contents).toEqual([
+        { key: 'name', old: 'same', new: 'other' },
+        { key: 'password', redacted: true },
+        { key: 'owner', old: { id: 'u1' }, new: { id: 'u2' } }
+      ])
+      const blind = await changeOf('PUT', () => answer, { fields })
+      expect(blind.added[0].contents).toEqual([{ key: 'name', new: 'other' }, { key: 'owner', new: { id: 'u2' } }])
+      const made = await changeOf('POST', () => answer, { url: '/things', call: '/things', fields })
+      expect(made.added[0].contents).toEqual([{ key: 'name', new: 'other' }, { key: 'owner', new: { id: 'u2' } }])
+    }
+  })
+
+  it('writes exactly one row for a delete, whatever the handler answers', async () => {
+    const answers: Record<string, (req: any, reply: any) => unknown> = {
+      'a 204': (_req, reply) => reply.code(204).send(),
+      'true': () => true,
+      'a number': () => 1,
+      'null': () => null,
+      'a string': () => 'deleted',
+      'an object': () => ({ ok: true }),
+      'an array': () => ['w1'],
+      'a buffer': () => Buffer.from('deleted')
+    }
+    for (const [name, answer] of Object.entries(answers)) {
+      const { res, added } = await changeOf('DELETE', answer)
+      expect({ name, status: res.statusCode, added }).toMatchObject({
+        name,
+        status: name === 'a 204' ? 204 : 200,
+        added: [{ status: 'delete', entityId: 'w1', contents: [] }]
+      })
+      expect(added.length).toBe(1)
+    }
+  })
+
+  it('fails a 204 whose deletion cannot be recorded, and lets a refused one be', async () => {
+    const lost = await changeOf('DELETE', (_req, reply) => reply.code(204).send(), { addThrows: true })
+    expect(lost.res.statusCode).toBe(500)
+    expect(lost.added.length).toBe(1)
+    const refused = await changeOf('DELETE', (_req, reply) => reply.code(409).send('no'))
+    expect(refused.res.statusCode).toBe(409)
+    expect(refused.added).toEqual([])
+  })
+
+  it('does not fail an update that answers no object', async () => {
+    for (const answer of [(_: any, reply: any) => reply.code(204).send(), () => true, () => 'ok']) {
+      const { res, added } = await changeOf('PUT', answer, { baseline: { id: 'w1', name: 'old' } })
+      expect(res.statusCode).toBeLessThan(300)
+      expect(added).toEqual([])
+    }
   })
 })
 

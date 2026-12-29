@@ -6,6 +6,7 @@ import { coerce, readBoolean } from './coerce.js'
 import { parseLogic, aliasesOf, DEFAULT_LOGIC_LIMITS, type LogicLimits, type LogicNode } from './logic.js'
 import { envInt } from '../env.js'
 import { prepared } from '../prepared.js'
+import { sensitiveFieldsOf } from '../sensitive.js'
 import type { RuntimeHandle } from '../managers/runtime.js'
 
 export * from './errors.js'
@@ -34,16 +35,12 @@ export { escapeLike, OPERATORS } from './operators.js'
 //
 export const RESERVED = ['_page', '_pageSize', '_after', '_sort', '_fields', '_count', '_logic', '_withDeleted'] as const
 
-export const DEFAULT_SENSITIVE_FIELDS = [
-  'password',
-  'mfaSecret',
-  'resetPasswordToken',
-  'confirmationToken'
-]
-
 export interface QueryOptions {
-  /** Never returned, and never filterable either: filtering a hash is an oracle. */
-  sensitiveFields?: string[]
+  /**
+   * Never returned, and never filterable either: filtering a hash is an oracle. They add to what
+   * the table declares with `sensitive` and to `DEFAULT_SENSITIVE_FIELDS`, and take nothing away.
+   */
+  sensitiveFields?: readonly string[]
   maxPageSize?: number
   defaultPageSize?: number
   /** The rows a page may skip. The database reads every one of them to throw it away. */
@@ -109,8 +106,6 @@ interface QueryPlan {
   values: Record<string, unknown>
 }
 
-const sensitiveFieldsOf = (options: QueryOptions): Set<string> => new Set(options.sensitiveFields ?? DEFAULT_SENSITIVE_FIELDS)
-
 /**
  * The columns a find selects: those `_fields` names, or every one but the sensitive. The select
  * is where a sensitive column stays behind, not the response schema: an internal caller, or a
@@ -118,7 +113,7 @@ const sensitiveFieldsOf = (options: QueryOptions): Set<string> => new Set(option
  */
 function projectionOf(table: Table, fields: string[] | null, options: QueryOptions): Record<string, Column> {
   const columns = getTableColumns(table) as unknown as Record<string, Column>
-  const sensitive = sensitiveFieldsOf(options)
+  const sensitive = sensitiveFieldsOf(table, options.sensitiveFields)
   const wanted = (name: string) => (fields ? fields.includes(name) : true) && !sensitive.has(name)
   return Object.fromEntries(Object.entries(columns).filter(([name]) => wanted(name)))
 }
@@ -144,7 +139,7 @@ function planQuery(table: Table, params: Record<string, unknown>, options: Query
   // Keyed by the TypeScript property name, which is the name a client sees in the response
   // and therefore the name it filters on: `createdAt`, not `created_at`.
   const columns = getTableColumns(table) as unknown as Record<string, Column>
-  const sensitive = sensitiveFieldsOf(options)
+  const sensitive = sensitiveFieldsOf(table, options.sensitiveFields)
   // The route's own option wins: the variable is the deployment's ceiling, not a way to raise a
   // limit a route deliberately lowered.
   const maxPageSize = options.maxPageSize ?? envInt('VOLCANIC_MAX_PAGE_SIZE', 100, { min: 1, max: 10_000 })

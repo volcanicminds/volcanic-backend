@@ -296,7 +296,7 @@ function finishRoleGate(req: FastifyRequest, reply: FastifyReply, cfg: FastifyCo
     // 401 when there is no authenticated subject (must log in first); 403 when authenticated
     // but lacking the required role.
     const anonymous = isAnonymous(req)
-    const who = req.systemUser?.email || req.user?.email || 'anonymous'
+    const who = req.systemUser?.externalId ?? req.user?.externalId ?? req.token?.id ?? 'anonymous'
     if (log.w) log.warn(`Denied: ${who} cannot call ${method.toUpperCase()} ${url}`)
     return anonymous
       ? reply.status(401).send(httpError(401, 'Authentication required', 'UNAUTHORIZED'))
