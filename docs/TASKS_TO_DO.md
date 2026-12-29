@@ -137,7 +137,8 @@ che possiede la tabella.
   - [~] CORE-32: livelli di log corretti, nessuna e-mail nei log, codici interni nascosti al client.
     Restano gli indirizzi nelle righe di log del login, della registrazione, dei tenant e degli
     operatori.
-  - [x] DATA-6 (con CORE-7): il registro non conserva hash, token e segreti.
+  - [x] DATA-6 (con CORE-7): il registro non conserva hash, token e segreti, nemmeno quelli di una
+    riga di un'altra tabella portata dentro un campo.
   - [x] DATA-20: un solo elenco di campi riservati, dichiarato accanto alla colonna, per query,
     registro ed esportazione.
   - 29 dicembre 2026: `test:lib` 876 prove verdi, `test:db` 312 (24 saltate, chiedono

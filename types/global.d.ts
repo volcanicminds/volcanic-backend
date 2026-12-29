@@ -842,9 +842,10 @@ export interface TrackingManagement {
   retrieveBy(ctx: DataHandle, entityName: string, entityId: string): Promise<any | null>
   /**
    * The fields of the entity whose value never reaches the change log. For an entity this
-   * handle does not know, every field any table declares sensitive.
+   * handle does not know, and without a name, every field any table declares sensitive: what a
+   * field carries inside may be a row of any of them.
    */
-  sensitiveFields(ctx: DataHandle, entityName: string): Promise<string[]>
+  sensitiveFields(ctx: DataHandle, entityName?: string): Promise<string[]>
   addChange(ctx: DataHandle, change: NewChange): Promise<any>
 }
 

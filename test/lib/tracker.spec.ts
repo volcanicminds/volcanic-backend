@@ -34,7 +34,7 @@ function fakeTracking(over: any = {}) {
       if (over.retrieveThrows) throw new Error('cannot read the previous state')
       return (typeof over.baseline === 'function' ? over.baseline(entityId) : over.baseline) ?? null
     },
-    sensitiveFields: async () => ['password', 'pairingCodeHash'],
+    sensitiveFields: async (_ctx: any, entityName?: string) => (entityName ? ['password'] : ['password', 'pairingCodeHash']),
     addChange: async (ctx: any, change: any) => {
       calls.added.push({ ctx, change })
       if (over.addThrows) throw new Error('relation "change_log" does not exist')
@@ -234,8 +234,10 @@ describe('util/tracker · what a change says', () => {
   })
 
   it('never writes the value of a sensitive field, whatever `includes` says', async () => {
-    const row = { id: 'w1', name: 'same', password: 'hash-old', owner: { id: 'u1', password: 'hash-owner' } }
-    const answer = { id: 'w1', name: 'other', password: 'hash-new', owner: { id: 'u2', password: 'hash-other' } }
+    // What a field carries inside is a row of another table, with secrets the entity does not declare.
+    const related = (id: string) => ({ id, password: `hash-${id}`, pairingCodeHash: `hash-pairing-${id}` })
+    const row = { id: 'w1', name: 'same', password: 'hash-old', owner: related('u1') }
+    const answer = { id: 'w1', name: 'other', password: 'hash-new', owner: related('u2') }
     for (const fields of [undefined, { includes: ['name', 'password', 'owner'] }]) {
       const { added } = await changeOf('PUT', () => answer, { baseline: row, fields })
       expect(JSON.stringify(added)).not.toContain('hash-')

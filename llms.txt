@@ -3618,8 +3618,8 @@ nothing is recorded, a warning is logged and the request succeeds, in strict mod
 
 **Sensitive fields** (3.7) never reach the trail, old value or new, not even when `includes` names them. When the
 baseline shows that one changed, the entry is `{ key: 'password', redacted: true }`; without a baseline there is
-no entry. A sensitive name inside a nested object is left out. For an entity whose table the framework does not
-know, every name declared sensitive on any table counts.
+no entry. Inside a nested object, which may be a row of another table, every name declared sensitive on any table
+is left out, and so it is for an entity whose table the framework does not know.
 
 ### When the trail cannot be written
 

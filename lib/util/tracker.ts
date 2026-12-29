@@ -104,7 +104,10 @@ export async function track(req: FastifyRequest, reply: FastifyReply, answer: un
         if (log.w) log.warn(`Tracking changes: ${req.method} ${withoutQuery(req.url)} answered no object, so there is nothing to compare`)
         return
       }
-      const sensitive = new Set(await req.server['trackingManager'].sensitiveFields(ctx, entity))
+      const manager = req.server['trackingManager']
+      const sensitive = new Set(await manager.sensitiveFields(ctx, entity))
+      // What a field carries inside may be a row of any table, whose secrets this entity does not declare.
+      const inside = new Set([...sensitive, ...(await manager.sensitiveFields(ctx))])
       const fields: string[] = tc.fields?.includes || Object.keys(payload)
       // The primary key identifies the row, it is not one of its changes. With a baseline
       // it filters itself out because old and new match; without one it would be
@@ -125,9 +128,9 @@ export async function track(req: FastifyRequest, reply: FastifyReply, answer: un
         // No baseline: the entry records what the field became and omits `old` entirely,
         // so a reader can tell "the previous value was not captured" from "it was empty".
         if (!oldData) {
-          contents.push({ key: field, new: withoutSensitive(newValue, sensitive) })
+          contents.push({ key: field, new: withoutSensitive(newValue, inside) })
         } else if (isFieldChanged(oldData[field], newValue)) {
-          contents.push({ key: field, old: withoutSensitive(oldData[field], sensitive), new: withoutSensitive(newValue, sensitive) })
+          contents.push({ key: field, old: withoutSensitive(oldData[field], inside), new: withoutSensitive(newValue, inside) })
         }
       }
       if (!contents.length) return

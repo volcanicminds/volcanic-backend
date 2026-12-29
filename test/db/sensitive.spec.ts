@@ -81,12 +81,14 @@ describe('database/sensitive · one list of what is secret', () => {
     })
     after(async () => await db?.close())
 
-    it("answers a known table's own fields, and every declared field for an entity it cannot find", async () => {
+    it("answers a known table's own fields, and every declared field for an entity it cannot find or without one", async () => {
       customer()
-      const fields = (entity: string) => createTrackingManager().sensitiveFields(db.control as any, entity)
+      const fields = (entity?: string) => createTrackingManager().sensitiveFields(db.control as any, entity)
       expect(await fields('token')).toContain('pairingCodeHash')
       expect(await fields('Token')).not.toContain('taxCode')
-      expect(await fields('customer')).toEqual(expect.arrayContaining(['taxCode', 'password', 'pairingCodeHash', 'secretEnc']))
+      for (const entity of ['customer', undefined]) {
+        expect(await fields(entity)).toEqual(expect.arrayContaining(['taxCode', 'password', 'pairingCodeHash', 'secretEnc']))
+      }
     })
   })
 })

@@ -46,8 +46,9 @@ export function createTrackingManager(): TrackingManagement {
 
     retrieveBy,
 
-    async sensitiveFields(ctx: DataHandle, entityName: string) {
-      return [...sensitiveFieldsOf(tableIfKnown(runtime(ctx, `${NAME}.sensitiveFields`), entityName))]
+    async sensitiveFields(ctx: DataHandle, entityName?: string) {
+      const handle = runtime(ctx, `${NAME}.sensitiveFields`)
+      return [...sensitiveFieldsOf(entityName === undefined ? null : tableIfKnown(handle, entityName))]
     },
 
     async addChange(ctx: DataHandle, data: NewChange) {
