@@ -157,6 +157,8 @@ function encryptionOf({ ssl, sslmode, sslnegotiation, sslrootcert, sslcert, sslk
   const compatible = uselibpqcompat === 'true'
   if (sslmode === 'disable') return 'disable'
   if (sslmode === 'no-verify' && !compatible) return 'require'
+  // `libpq` goes on in clear text under `prefer` where the server offers no encryption, `pg` never does.
+  if (compatible && sslmode === 'prefer') return 'require'
   if (sslmode) return compatible && MODES.includes(sslmode) ? sslmode : 'verify-full'
   if (sslrootcert || sslcert || sslkey) return 'verify-full'
   if (ssl === undefined) return sslnegotiation === 'direct' ? 'verify-full' : ''

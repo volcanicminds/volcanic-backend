@@ -107,7 +107,7 @@ describe('containers · the environment of pg_dump and psql (§6.4)', () => {
         return !ssl ? 'none' : ssl.rejectUnauthorized === false ? 'unverified' : 'verified'
       }
       const url = `postgres://u@h/platform?${spelling}`
-      const modes: Record<string, string[]> = { none: ['disable'], unverified: ['prefer', 'require'], verified: ['verify-full'] }
+      const modes: Record<string, string[]> = { none: ['disable'], unverified: ['require'], verified: ['verify-full'] }
       expect(modes[encryption(url)]).toContain(toolEnvironment(url).PGSSLMODE)
       // The database of a tenant is reached as the registry is.
       expect(encryption(databaseUrl(url, 'tenant_acme'))).toBe(encryption(url))
