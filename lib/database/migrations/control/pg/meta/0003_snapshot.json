@@ -81,6 +81,12 @@
           "type": "text",
           "primaryKey": false,
           "notNull": false
+        },
+        "impersonation_id": {
+          "name": "impersonation_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {
@@ -223,6 +229,12 @@
         },
         "last_sent_at": {
           "name": "last_sent_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "last_attempt_at": {
+          "name": "last_attempt_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
@@ -1346,6 +1358,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "mfa_enrolment": {
+          "name": "mfa_enrolment",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "version": {
           "name": "version",
           "type": "integer",
@@ -1847,6 +1865,12 @@
         "mfa_last_used_counter": {
           "name": "mfa_last_used_counter",
           "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "mfa_enrolment": {
+          "name": "mfa_enrolment",
+          "type": "text",
           "primaryKey": false,
           "notNull": false
         },

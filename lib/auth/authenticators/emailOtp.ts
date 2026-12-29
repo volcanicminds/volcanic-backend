@@ -5,6 +5,7 @@ import type {
   AuthResult,
   AuthSubject,
   Authenticator,
+  ChallengeConsumption,
   ChallengeLimits,
   ChallengePurpose,
   ControlHandle
@@ -117,7 +118,10 @@ async function send(ctx: AuthContext, subject: AuthSubject | null, destination: 
     method: EMAIL_OTP_ID,
     code,
     expiresAt,
-    limits: { perFlow: ctx.limits.otpMaxSends, perSubject: SUBJECT_SEND_WINDOWS }
+    limits: { perFlow: ctx.limits.otpMaxSends, perSubject: SUBJECT_SEND_WINDOWS },
+    // The per-subject ceiling exists only for a real subject. As an identifier it must not show, in
+    // this answer nor in the ones that follow it: the flow goes on as for an address that is nobody.
+    withhold: purpose === 'identify'
   })
 
   const descriptor = (resendAt: Date | string | null) => ({
@@ -130,15 +134,10 @@ async function send(ctx: AuthContext, subject: AuthSubject | null, destination: 
     }
   })
 
-  if (recorded.outcome === 'limit') {
-    // The per-flow ceiling is the same for every address, so saying it reveals nothing. The
-    // per-subject one exists only for a real subject: as an identifier it is answered as a send
-    // that went out, and nothing is sent. The code already in the flow stays valid.
-    if (recorded.scope === 'subject' && purpose === 'identify') return descriptor(new Date(now))
-    return { outcome: 'fail', reason: 'FLOW_SEND_LIMIT', recoverable: true, retryAt: recorded.retryAt }
-  }
+  // The per-flow ceiling is the same for every address, so saying it reveals nothing.
+  if (recorded.outcome === 'limit') return { outcome: 'fail', reason: 'FLOW_SEND_LIMIT', recoverable: true, retryAt: recorded.retryAt }
 
-  if (subject) deliverLater(ctx, subject, code, purpose, expiresAt)
+  if (subject && !recorded.withheld) deliverLater(ctx, subject, code, purpose, expiresAt)
   // As an identifier, an unknown address never meets a per-subject window: the next send is
   // allowed now for both, and only the per-flow count may close it.
   const resendAt = recorded.resendAt === null ? null : purpose === 'identify' ? new Date(now) : recorded.resendAt
@@ -146,10 +145,17 @@ async function send(ctx: AuthContext, subject: AuthSubject | null, destination: 
 }
 
 /** A consumed code, read back as the answer of a method. */
-function refusal(outcome: 'invalid' | 'exhausted' | 'expired', remaining?: number): AuthResult {
-  if (outcome === 'exhausted') return { outcome: 'fail', reason: 'FLOW_ATTEMPTS_EXHAUSTED' }
-  if (outcome === 'expired') return { outcome: 'fail', reason: 'FLOW_CODE_EXPIRED', recoverable: true }
-  return { outcome: 'fail', reason: 'FLOW_CODE_INVALID', recoverable: true, remaining }
+function refusal(consumed: Exclude<ChallengeConsumption, { outcome: 'ok' }> | { outcome: 'malformed' }): AuthResult {
+  switch (consumed.outcome) {
+    case 'exhausted':
+      return { outcome: 'fail', reason: 'FLOW_ATTEMPTS_EXHAUSTED', retryAt: consumed.retryAt }
+    case 'expired':
+      return { outcome: 'fail', reason: 'FLOW_CODE_EXPIRED', recoverable: true }
+    case 'invalid':
+      return { outcome: 'fail', reason: 'FLOW_CODE_INVALID', recoverable: true, remaining: consumed.remaining }
+    case 'malformed':
+      return { outcome: 'fail', reason: 'FLOW_CODE_INVALID', recoverable: true }
+  }
 }
 
 export const emailOtpAuthenticator: Authenticator = {
@@ -174,21 +180,20 @@ export const emailOtpAuthenticator: Authenticator = {
     // or for an address that is nobody, costs the same and delivers nothing.
     const found = await eligibleByEmail(ctx, email)
     const candidate = ctx.flow?.candidateSubjectId ?? null
-    let subject: AuthSubject | null = null
-    if (found && (candidate === null || candidate === found.externalId)) {
-      if (candidate === null && !(await ctx.challenges?.nominate(found.externalId))) return { outcome: 'fail', reason: 'FLOW_REQUIRED' }
-      subject = found
-    }
+    const subject = found && (candidate === null || candidate === found.externalId) ? found : null
+    // Written at every send, even when it changes nothing: a write made only for a real account
+    // would tell it from an address that is nobody, by its time and by who loses a race.
+    if (!(await ctx.challenges?.nominate(subject?.externalId ?? candidate))) return { outcome: 'fail', reason: 'FLOW_REQUIRED' }
     return await send(ctx, subject, email, 'identify')
   },
 
   async verify(ctx: AuthContext, input: AuthInput): Promise<AuthResult> {
     const code = typeof input.code === 'string' ? input.code.trim() : ''
     if (!ctx.challenges) return { outcome: 'fail', reason: 'AUTH_FLOW_NOT_AVAILABLE' }
-    if (!/^\d{1,16}$/.test(code)) return refusal('invalid')
+    if (!/^\d{1,16}$/.test(code)) return refusal({ outcome: 'malformed' })
 
     const consumed = await ctx.challenges.consume(code)
-    if (consumed.outcome !== 'ok') return refusal(consumed.outcome, consumed.outcome === 'invalid' ? consumed.remaining : undefined)
+    if (consumed.outcome !== 'ok') return refusal(consumed)
 
     // The verifier proves the subject already known; the identifier names the candidate the code
     // was sent to, and the engine loads and validates it again before trusting it.

@@ -109,3 +109,26 @@ export function assertSecretStrength(name: string, value: string | undefined, op
       )
   }
 }
+
+/**
+ * The keys the stored secrets are sealed with: the MFA seeds and the client secrets of the identity
+ * providers. The data layer reads them (`lib/database/crypto.ts`); the boot only judges them.
+ *
+ * `MFA_DB_SECRET` falls back to `JWT_SECRET`, so a missing one stops nothing: it is said out loud in
+ * production, because it ties two keys that must change separately. A `JWT_SECRET` replaced after a
+ * leak would then lock out every account with a second factor.
+ */
+export function checkStoredSecretKeys(opts: { prod: boolean }): void {
+  const current = process.env.MFA_DB_SECRET
+  if (current) assertSecretStrength('MFA_DB_SECRET', current, opts)
+  else if (opts.prod && globalThis.log?.w)
+    globalThis.log.warn(
+      'Startup Security: MFA_DB_SECRET is not set, so the MFA secrets and the client secrets of the identity providers are encrypted with JWT_SECRET. ' +
+        'Rotating JWT_SECRET would make them unreadable: set MFA_DB_SECRET to a value of its own and MFA_DB_SECRET_PREVIOUS to the present JWT_SECRET.'
+    )
+  ;(process.env.MFA_DB_SECRET_PREVIOUS || '')
+    .split(',')
+    .map((key) => key.trim())
+    .filter(Boolean)
+    .forEach((key, i) => assertSecretStrength(`MFA_DB_SECRET_PREVIOUS[${i}]`, key, opts))
+}

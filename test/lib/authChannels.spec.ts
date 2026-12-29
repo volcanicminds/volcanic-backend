@@ -19,7 +19,7 @@ import jwtValidator from '@fastify/jwt'
 import cookie from '@fastify/cookie'
 import authHook from '../../lib/hooks/onRequest.js'
 import { logout, refreshToken } from '../../lib/api/auth/controller/auth.js'
-import { renew as systemRenew } from '../../lib/api/system/controller/systemAuth.js'
+import { logout as systemLogout, renew as systemRenew } from '../../lib/api/system/controller/systemAuth.js'
 import { impersonate, endImpersonation } from '../../lib/api/tenants/controller/tenants.js'
 import { authMode, INTEGRATION_TYP, loadAuthMode, refreshCookiePath } from '../../lib/util/credential.js'
 import { parseRefreshCredential } from '../../lib/util/session.js'
@@ -31,7 +31,7 @@ import { fakeGovernanceLog } from './fixtures/governanceLog.js'
 const SECRET = 'auth-channels-test-secret-32-chars!!'
 const COOKIE_SECRET = 'auth-channels-cookie-secret-32-chars'
 const ACCESS_TTL = 7200
-// The default idle clock of the session registry, which is what the refresh cookie now lives by.
+// The default idle clock of the session registry, which is what both cookies of a session live by.
 const IDLE_TTL = 30 * 86400
 
 const ACME = { id: 'id-acme', slug: 'acme', status: 'active' }
@@ -130,6 +130,7 @@ async function build() {
   server.get('/open', tenant(PUBLIC), async (req: any) => ({ who: req.user?.email ?? null }))
 
   server.post('/system/auth/flow/start', control(PUBLIC), controlStart)
+  server.post('/system/auth/logout', control(PUBLIC), systemLogout)
   server.post('/system/auth/refresh-token', control(PUBLIC), systemRenew)
   server.get('/platform', control(SYSTEM_ADMIN), async (req: any) => ({ who: req.systemUser?.email ?? null }))
   server.post('/tenants/:id/impersonate', control(SYSTEM_ADMIN), impersonate)
@@ -147,9 +148,18 @@ async function tenantLogin(server: any, email = USER.email) {
   return server.inject({ method: 'POST', url: '/auth/flow/start', payload: passwordLogin(email) })
 }
 
+async function systemLogin(server: any) {
+  return server.inject({ method: 'POST', url: '/system/auth/flow/start', payload: passwordLogin(OPERATOR.email) })
+}
+
 async function systemSession(server: any) {
-  const res = await server.inject({ method: 'POST', url: '/system/auth/flow/start', payload: passwordLogin(OPERATOR.email) })
-  return cookieOf(res, 'control_token').value as string
+  return cookieOf(await systemLogin(server), 'control_token').value as string
+}
+
+/** The same cookie once its token is past its time: same claims, signed by the same server. */
+function expiredCopy(server: any, value: string) {
+  const { exp: _exp, iat: _iat, ...claims } = server.jwt.decode(unsigned(server, value))
+  return server.signCookie(server.jwt.sign({ ...claims, iat: Math.floor(Date.now() / 1000) - ACCESS_TTL - 60 })) as string
 }
 
 let saved: Record<string, string | undefined>
@@ -223,6 +233,37 @@ describe('auth channels · the session in a cookie by default (T-10.37, T-10.38,
       // Only the renewal route ever receives the refresh token.
       expect(refresh).toMatchObject({ path: '/auth/refresh-token', httpOnly: true, sameSite: 'Strict' })
       await server.close()
+    })
+
+    it('writes them Secure in every environment that is not a developer or a test one', async () => {
+      const server = await build()
+      const env = process.env.NODE_ENV
+      const secure = async (nodeEnv?: string, insecure?: string) => {
+        if (nodeEnv === undefined) delete process.env.NODE_ENV
+        else process.env.NODE_ENV = nodeEnv
+        if (insecure !== undefined) process.env.COOKIE_INSECURE = insecure
+        try {
+          const res = await tenantLogin(server)
+          return ['auth_token', 'refresh_token'].map((name) => cookieOf(res, name).secure === true)
+        } finally {
+          process.env.NODE_ENV = env
+          delete process.env.COOKIE_INSECURE
+        }
+      }
+      try {
+        // A name nobody thought of is a server somebody reaches over the network.
+        for (const name of [undefined, '', 'production', 'staging', 'demo', 'Production']) {
+          expect([name, await secure(name)]).toEqual([name, [true, true]])
+        }
+        for (const name of ['development', 'memory', 'test']) {
+          expect([name, await secure(name)]).toEqual([name, [false, false]])
+        }
+        // The way out is written by hand, and only a yes opens it.
+        expect(await secure('staging', 'true')).toEqual([false, false])
+        expect(await secure('staging', 'maybe')).toEqual([true, true])
+      } finally {
+        await server.close()
+      }
     })
 
     it('authenticates a request by the cookie alone', async () => {
@@ -374,7 +415,7 @@ describe('auth channels · the session in a cookie by default (T-10.37, T-10.38,
       expect(cookieOf(opened, 'control_token')).toBeUndefined()
       expect(cookieOf(opened, 'refresh_token')).toMatchObject({ value: '' })
       const imp = cookieOf(opened, 'auth_token')
-      // Thirty minutes, the impersonation TTL, read from the token like every other cookie.
+      // Thirty minutes, the impersonation TTL, read from the token: an impersonation does not renew.
       expect(Math.abs(imp.maxAge - 1800)).toBeLessThanOrEqual(1)
 
       const acting = await server.inject({ method: 'GET', url: '/orders', cookies: { auth_token: imp.value } })
@@ -393,6 +434,11 @@ describe('auth channels · the session in a cookie by default (T-10.37, T-10.38,
       const after = await server.inject({ method: 'GET', url: '/orders', cookies: { auth_token: imp.value } })
       expect(after.statusCode).toBe(403)
       expect(codeOf(after)).toBe('IMPERSONATION_ENDED')
+      // Ended from somewhere else, the cookie is still in the browser: it goes, and does not close a public route.
+      expect(cookieOf(after, 'auth_token')).toMatchObject({ value: '' })
+      const open = await server.inject({ method: 'GET', url: '/open', cookies: { auth_token: imp.value } })
+      expect([open.statusCode, JSON.parse(open.body)]).toEqual([200, { who: null }])
+      expect(cookieOf(open, 'auth_token')).toMatchObject({ value: '' })
       await server.close()
     })
 
@@ -425,23 +471,85 @@ describe('auth channels · the session in a cookie by default (T-10.37, T-10.38,
     })
   })
 
-  describe('T-10.38 · the cookie lives as long as the credential it carries', () => {
-    it('reads Max-Age from the access token, and from the session clocks for the refresh cookie', async () => {
+  describe('T-10.38 · the cookies live as long as the session', () => {
+    it('keeps both cookies as long as the session, and the access token as long as its own exp', async () => {
       const server = await build()
-      const res = await tenantLogin(server)
+      const login = await tenantLogin(server)
+      const renewed = await server.inject({
+        method: 'POST',
+        url: '/auth/refresh-token',
+        cookies: { refresh_token: cookieOf(login, 'refresh_token').value }
+      })
+      for (const res of [login, renewed]) {
+        const access = cookieOf(res, 'auth_token')
+        const claims = server.jwt.decode(unsigned(server, access.value))
+        expect(claims.exp - claims.iat).toBe(ACCESS_TTL)
+        // The earlier of the two clocks of the row, which with the defaults is the idle one.
+        expect(Math.abs(access.maxAge - IDLE_TTL)).toBeLessThanOrEqual(2)
+        const refresh = cookieOf(res, 'refresh_token')
+        expect(Math.abs(refresh.maxAge - IDLE_TTL)).toBeLessThanOrEqual(2)
+        expect(parseRefreshCredential(unsigned(server, refresh.value))).toBeTruthy()
+      }
+      await server.close()
+    })
 
-      const access = cookieOf(res, 'auth_token')
-      const claims = server.jwt.decode(unsigned(server, access.value))
-      // One setting: the lifetime the token was signed with IS the cookie's lifetime.
-      expect(claims.exp - claims.iat).toBe(ACCESS_TTL)
-      expect(Math.abs(access.maxAge - ACCESS_TTL)).toBeLessThanOrEqual(1)
+    it('keeps the access cookie as long as its token when no row backs the session', async () => {
+      process.env.JWT_REFRESH = 'false'
+      try {
+        const server = await build()
+        const res = await tenantLogin(server)
+        expect(Math.abs(cookieOf(res, 'auth_token').maxAge - ACCESS_TTL)).toBeLessThanOrEqual(1)
+        expect(cookieOf(res, 'refresh_token')).toMatchObject({ value: '' })
+        await server.close()
+      } finally {
+        delete process.env.JWT_REFRESH
+      }
+    })
 
-      // The refresh credential is opaque and carries no `exp` to read back. Its deadline is the
-      // earlier of the two clocks on the row, which with the defaults is the idle one, so the
-      // guarantee above holds from the other side.
-      const refresh = cookieOf(res, 'refresh_token')
-      expect(Math.abs(refresh.maxAge - IDLE_TTL)).toBeLessThanOrEqual(2)
-      expect(parseRefreshCredential(unsigned(server, refresh.value))).toBeTruthy()
+    for (const plane of [
+      { name: 'tenant', login: tenantLogin, access: 'auth_token', refresh: 'refresh_token', base: '/auth' },
+      { name: 'control', login: systemLogin, access: 'control_token', refresh: 'control_refresh_token', base: '/system/auth' }
+    ]) {
+      it(`closes the session at a logout that comes after the access token expired, on the ${plane.name} plane`, async () => {
+        const server = await build()
+        const login = await plane.login(server)
+        // What the browser still holds: the cookie the login wrote, with a token past its time.
+        expect(cookieOf(login, plane.access).maxAge).toBeGreaterThan(ACCESS_TTL)
+        const held = expiredCopy(server, cookieOf(login, plane.access).value)
+        const refresh = cookieOf(login, plane.refresh).value
+
+        const out = await server.inject({ method: 'POST', url: `${plane.base}/logout`, cookies: { [plane.access]: held } })
+        expect(out.statusCode).toBe(200)
+        const res = await server.inject({ method: 'POST', url: `${plane.base}/refresh-token`, cookies: { [plane.refresh]: refresh } })
+        expect(res.statusCode).toBe(401)
+        expect(codeOf(res)).toBe('REFRESH_REQUIRED')
+        await server.close()
+      })
+    }
+
+    it('takes an expired token in the cookie for no token: anonymous where the route is public, 401 elsewhere', async () => {
+      const server = await build()
+      const held = expiredCopy(server, cookieOf(await tenantLogin(server), 'auth_token').value)
+      const operator = expiredCopy(server, await systemSession(server))
+      const open = await server.inject({ method: 'GET', url: '/open', cookies: { auth_token: held } })
+      expect([open.statusCode, JSON.parse(open.body).who]).toEqual([200, null])
+      for (const [url, cookies] of [['/orders', { auth_token: held }], ['/platform', { control_token: operator }]] as const) {
+        for (const sent of [cookies, {}]) {
+          const res = await server.inject({ method: 'GET', url, cookies: sent as Record<string, string> })
+          expect([url, res.statusCode, codeOf(res)]).toEqual([url, 401, 'UNAUTHORIZED'])
+        }
+      }
+      await server.close()
+    })
+
+    it('closes nothing at a logout whose token this server did not sign', async () => {
+      const server = await build()
+      const login = await tenantLogin(server)
+      const [head, body] = unsigned(server, cookieOf(login, 'auth_token').value).split('.')
+      const forged = server.signCookie(`${head}.${body}.${Buffer.alloc(32, 1).toString('base64url')}`)
+      await server.inject({ method: 'POST', url: '/auth/logout', cookies: { auth_token: forged } })
+      const cookies = { refresh_token: cookieOf(login, 'refresh_token').value }
+      expect((await server.inject({ method: 'POST', url: '/auth/refresh-token', cookies })).statusCode).toBe(200)
       await server.close()
     })
   })
@@ -505,6 +613,43 @@ describe('auth channels · the session in a cookie by default (T-10.37, T-10.38,
       }
     })
 
+    it('closes the session for a credential spent many renewals ago, and for no other secret', async () => {
+      const server = await build()
+      const renewWith = async (raw: string) => {
+        const res = await server.inject({ method: 'POST', url: '/auth/refresh-token', cookies: { refresh_token: server.signCookie(raw) } })
+        return { status: res.statusCode, code: res.statusCode === 200 ? null : codeOf(res), next: unsigned(server, cookieOf(res, 'refresh_token')?.value ?? '') }
+      }
+      const loggedIn = async () => unsigned(server, cookieOf(await tenantLogin(server), 'refresh_token').value) as string
+      // A session rotates once in a window, so between two renewals the window has to be over.
+      const pastTheWindow = () => {
+        for (const row of server.sessionRows.values()) if (row.rotatedAt) row.rotatedAt = new Date(Date.now() - 11_000)
+      }
+      const twice = async (raw: string) => {
+        const { next } = await renewWith(raw)
+        pastTheWindow()
+        const again = await renewWith(next as string)
+        pastTheWindow()
+        return again.next as string
+      }
+      const [first, foreign] = [await loggedIn(), await loggedIn()]
+      const [third, other] = [await twice(first), await twice(foreign)]
+
+      // A secret that names this session and never belonged to it: made up, or spent by another one.
+      const [version, routing, sid] = third.split('.')
+      const invented = [version, routing, sid, Buffer.alloc(32, 1).toString('base64url'), Buffer.alloc(32, 2).toString('base64url')]
+      const swapped = [version, routing, sid, ...foreign.split('.').slice(3)]
+      for (const forged of [invented, swapped]) {
+        expect(await renewWith(forged.join('.'))).toMatchObject({ status: 401, code: 'REFRESH_REQUIRED' })
+      }
+      const fourth = await renewWith(third)
+      expect(fourth.status).toBe(200)
+
+      expect(await renewWith(first)).toMatchObject({ status: 401, code: 'SESSION_REUSE_DETECTED' })
+      expect(await renewWith(fourth.next as string)).toMatchObject({ status: 401, code: 'REFRESH_REQUIRED' })
+      expect((await renewWith(other)).status).toBe(200)
+      await server.close()
+    })
+
     it('ends the session on logout, so the credential that survived the browser does not renew (T-11.10)', async () => {
       const server = await build()
       const login = await tenantLogin(server)
@@ -542,13 +687,22 @@ describe('auth channels · the session in a cookie by default (T-10.37, T-10.38,
       await server.close()
     })
 
-    it('refuses a credential nobody issued, and clears the session', async () => {
+    it('refuses a credential nobody issued, and clears the cookies when it names no session', async () => {
       const server = await build()
       const raw = unsigned(server, cookieOf(await tenantLogin(server), 'refresh_token').value)
-      const forged = server.signCookie(raw.slice(0, -4) + 'AAAA')
-      const res = await server.inject({ method: 'POST', url: '/auth/refresh-token', cookies: { refresh_token: forged } })
-      expect(res.statusCode).toBe(401)
-      expect(cookieOf(res, 'refresh_token')).toMatchObject({ value: '' })
+      const renewWith = (forged: string) =>
+        server.inject({ method: 'POST', url: '/auth/refresh-token', cookies: { refresh_token: server.signCookie(forged) } })
+      const [version, routing] = raw.split('.')
+      const bytes = (fill: number) => Buffer.alloc(32, fill).toString('base64url')
+      const nowhere = await renewWith([version, routing, globalThis.crypto.randomUUID(), bytes(1), bytes(2)].join('.'))
+      expect(nowhere.statusCode).toBe(401)
+      expect(cookieOf(nowhere, 'refresh_token')).toMatchObject({ value: '' })
+
+      // The session it names is alive, and the cookies may be the ones a password change has just written.
+      const forged = await renewWith(raw.slice(0, -4) + 'AAAA')
+      expect(forged.statusCode).toBe(401)
+      expect(cookieOf(forged, 'refresh_token')).toBeUndefined()
+      expect((await renewWith(raw)).statusCode).toBe(200)
       await server.close()
     })
 

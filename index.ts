@@ -48,7 +48,8 @@ import rawBody from 'fastify-raw-body'
 import cookie from '@fastify/cookie'
 
 import require from './lib/util/require.js'
-import { assertSecretStrength } from './lib/util/secret.js'
+import { rateLimitOptions } from './lib/util/clientKey.js'
+import { assertSecretStrength, checkStoredSecretKeys } from './lib/util/secret.js'
 import { packageKeys } from './lib/util/tenantPackage.js'
 import { assertCorsOptions, withTenantHeader, withTransferHeaders } from './lib/util/cors.js'
 import { tenantsConfig } from './lib/util/tenancy.js'
@@ -406,7 +407,7 @@ const start = async (decorators: StartOptions = {}) => {
   if (plugins?.helmet) await server.register(helmet, plugins.helmet || {})
 
   if (plugins?.rateLimit) {
-    await server.register(rateLimit, plugins.rateLimit || {})
+    await server.register(rateLimit, rateLimitOptions(plugins.rateLimit || {}))
     server.setNotFoundHandler(
       {
         preHandler: server.rateLimit({
@@ -460,6 +461,7 @@ const start = async (decorators: StartOptions = {}) => {
   // Missing is always fatal; weak is fatal in production, a warning otherwise.
   const prod = process.env.NODE_ENV === 'production'
   assertSecretStrength('JWT_SECRET', JWT_SECRET, { prod })
+  checkStoredSecretKeys({ prod })
   // Optional: without them a package is written unsigned and no restore runs. Set, they meet the
   // same bar, because a weak one lets anybody sign a dump that runs as SQL here.
   if (process.env.PACKAGE_SIGNING_KEY) assertSecretStrength('PACKAGE_SIGNING_KEY', process.env.PACKAGE_SIGNING_KEY, { prod })

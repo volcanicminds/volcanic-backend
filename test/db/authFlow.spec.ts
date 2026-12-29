@@ -10,12 +10,14 @@
 import { expect } from 'expect'
 import { eq } from 'drizzle-orm'
 import type { AuthFlowManagement, ChallengeLimits, DataHandle } from '../../types/global.js'
+import { decrypt } from '../../lib/database/crypto.js'
 import { createAuthFlowManager, challengeMac } from '../../lib/database/managers/authFlow.js'
 import { createExternalIdentityManager } from '../../lib/database/managers/externalIdentity.js'
 import { createIdentityProviderManager } from '../../lib/database/managers/identityProvider.js'
 import { hashSecret } from '../../lib/database/managers/session.js'
 import { column } from '../../lib/database/managers/runtime.js'
 import type { RuntimeHandle } from '../../lib/database/managers/runtime.js'
+import { VERSION_MOVES, versionMovesOf } from '../lib/fixtures/flowVersion.js'
 import { DATABASE_URL, migratedPglite, migratedPostgres, type Migrated } from './fixtures/migrated.js'
 
 process.env.MFA_DB_SECRET = process.env.MFA_DB_SECRET || 'unit-test-secret-please-change-32xyz'
@@ -29,6 +31,7 @@ let counter = 0
 const unique = (prefix: string) => `${prefix}-${Date.now().toString(36)}-${++counter}`
 
 interface RawFlow {
+  version: number
   flowId: string
   secretHash: string
   challengeHash: string | null
@@ -195,6 +198,48 @@ function behaviours(name: string, open: () => Promise<Migrated>) {
       expect(await send()).toEqual({ outcome: 'limit', scope: 'flow', retryAt: null })
     })
 
+    it('goes on past the ceiling of a subject as for nobody, with a code nobody has, when it is not to show', async () => {
+      const subject = unique('subject')
+      const open = async (subjectId?: string) => {
+        const one = { flowId: unique('flow'), secret: unique('s') }
+        await openFlow({ ...one, ...(subjectId ? { subjectId } : {}) })
+        return one
+      }
+      const send = (one: { flowId: string; secret: string }, withhold = true) =>
+        flows.recordChallenge(tenant, one.flowId, {
+          secret: one.secret,
+          method: 'email-otp',
+          code: '1',
+          expiresAt: inFive(),
+          limits: LIMITS,
+          withhold
+        })
+      const answer = (one: { flowId: string; secret: string }, code: string) =>
+        flows.consumeChallenge(tenant, one.flowId, { secret: one.secret, code, maxAttempts: 9 })
+      for (const times of [3, 2]) {
+        const one = await open(subject)
+        for (let i = 0; i < times; i++) expect(await send(one)).toMatchObject({ outcome: 'sent', withheld: false })
+      }
+
+      const full = await open(subject)
+      expect(await send(full, false)).toMatchObject({ outcome: 'limit', scope: 'subject' })
+      expect(await send(full)).toMatchObject({ outcome: 'sent', sends: 1, withheld: true })
+      expect((await answer(full, '1')).outcome).toBe('invalid')
+      // A send that did not leave does not hold the ceiling up.
+      expect(((await rawFlow(db.raw, full.flowId)) as any).lastSentAt).toBeNull()
+
+      /** What a person can see of a flow: each send, and the answer to a wrong code after it. */
+      const seenOf = async (one: { flowId: string; secret: string }) => {
+        const seen: unknown[] = []
+        for (let i = 0; i < 4; i++) {
+          const sent: any = await send(one)
+          seen.push([sent.outcome, sent.sends, sent.scope, Boolean(sent.resendAt)], await answer(one, 'wrong'))
+        }
+        return seen
+      }
+      expect(await seenOf(await open(subject))).toEqual(await seenOf(await open()))
+    })
+
     it('keeps the per-subject ceiling across restarted, cancelled and evicted flows', async () => {
       const subject = unique('subject')
       const sendAll = async (secret: string, flowId: string, n: number) => {
@@ -225,6 +270,22 @@ function behaviours(name: string, open: () => Promise<Migrated>) {
       expect(new Date(sixth.retryAt as Date).getTime()).toBeGreaterThan(Date.now() + 800_000)
     })
 
+    it('keeps the codes asked by knowing the address apart from those that follow a proven factor', async () => {
+      const subject = unique('subject')
+      const sendFrom = async (owner: Record<string, unknown>) => {
+        const flow = { flowId: unique('flow'), secret: unique('s') }
+        await openFlow({ ...flow, ...owner })
+        return (await flows.recordChallenge(tenant, flow.flowId, { secret: flow.secret, method: 'email-otp', code: '1', expiresAt: inFive(), limits: LIMITS })).outcome
+      }
+      const anonymous = () => sendFrom({ candidateSubjectId: subject })
+      const proven = () => sendFrom({ subjectId: subject, flowName: '0' })
+
+      for (let i = 0; i < 5; i++) expect(await anonymous()).toBe('sent')
+      expect(await anonymous()).toBe('limit')
+      for (let i = 0; i < 5; i++) expect(await proven()).toBe('sent')
+      expect([await proven(), await anonymous()]).toEqual(['limit', 'limit'])
+    })
+
     it('holds the per-subject ceiling against concurrent sends from different flows', async () => {
       const subject = unique('subject')
       const tight: ChallengeLimits = { perFlow: 3, perSubject: [{ max: 3, windowSeconds: 900 }] }
@@ -250,10 +311,32 @@ function behaviours(name: string, open: () => Promise<Migrated>) {
       expect(r).toMatchObject({ outcome: 'sent', sends: 1 })
     })
 
-    it('encrypts what a flow holds from outside, and spends state with the result', async () => {
+    it('moves the version with every write a step reads, and with no other', async () => {
+      const versionOf = async (flowId: string) => (await rawFlow(db.raw, flowId)).version
+      expect(await versionMovesOf(flows, tenant, versionOf)).toEqual(VERSION_MOVES)
+    })
+
+    it('drops what a return brings once the flow asked the provider again', async () => {
+      const flow = await openFlow()
+      const [first, second] = [`st1.acme.${unique('state')}`, `st1.acme.${unique('state')}`]
+      const result = { provider: 'google', issuer: 'https://accounts.google.com', subject: '1234' }
+      await flows.bindExternal(tenant, flow.flowId, { state: first, external: { provider: 'google' } })
+      const answering = await flows.spendState(tenant, first, 'tenant')
+      await flows.bindExternal(tenant, flow.flowId, { state: second, external: { provider: 'google' } })
+
+      expect(await flows.recordExternalResult(tenant, flow.flowId, answering!.version, result, {})).toBe(false)
+      expect(await flows.recordExternalFailure(tenant, flow.flowId, answering!.version, { method: 'oidc', code: 'IDP_DENIED' })).toBe(false)
+      // The round trip that is on goes to its end.
+      const back = await flows.spendState(tenant, second, 'tenant')
+      expect(back).toMatchObject({ flowId: flow.flowId, externalResult: null, externalFailure: null })
+      expect(await flows.recordExternalResult(tenant, flow.flowId, back!.version, result, {})).toBe(true)
+    })
+
+    it('encrypts what a flow holds from outside, and spends its state once, on its own plane', async () => {
       const flow = await openFlow()
       const state = `st1.acme.${unique('state')}`
-      expect(await flows.bindExternal(tenant, flow.flowId, { state, external: { provider: 'google', codeVerifier: 'verifier-xyz-123', nonce: 'nonce-abc-456' } })).toBe(true)
+      const bound = await flows.bindExternal(tenant, flow.flowId, { state, external: { provider: 'google', codeVerifier: 'verifier-xyz-123', nonce: 'nonce-abc-456' } })
+      expect(bound).toMatchObject({ flowId: flow.flowId, version: flow.version + 1 })
 
       const row = await rawFlow(db.raw, flow.flowId)
       expect(row.external?.startsWith('v2:')).toBe(true)
@@ -261,15 +344,25 @@ function behaviours(name: string, open: () => Promise<Migrated>) {
       expect(row.external).not.toContain('nonce-abc-456')
       expect(row.stateHash).toBe(hashSecret(state))
 
-      const found = await flows.findByState(tenant, state)
+      expect(await flows.spendState(tenant, 'st1.acme.forged', 'tenant')).toBeNull()
+      expect(await flows.spendState(tenant, state, 'control')).toBeNull()
+      const returns = await Promise.all([1, 2].map(() => flows.spendState(tenant, state, 'tenant')))
+      expect(returns.filter(Boolean)).toHaveLength(1)
+      const found = returns.find(Boolean)
       expect(found?.flowId).toBe(flow.flowId)
       expect(found?.external).toEqual({ provider: 'google', codeVerifier: 'verifier-xyz-123', nonce: 'nonce-abc-456' })
-      expect(await flows.findByState(tenant, 'st1.acme.forged')).toBeNull()
 
       const result = { provider: 'google', issuer: 'https://accounts.google.com', subject: '1234', email: 'a@b.c', emailVerified: true, amr: ['pwd'] }
-      expect(await flows.recordExternalResult(tenant, flow.flowId, result)).toBe(true)
-      expect(await flows.recordExternalResult(tenant, flow.flowId, { ...result, subject: 'attacker' })).toBe(false)
-      expect(await flows.findByState(tenant, state)).toBeNull()
+      const kept = { ...found!.external, returnCodeHash: 'hash-of-the-return-code' }
+      const { version } = found!
+      expect(await flows.recordExternalResult(tenant, flow.flowId, version, result, kept)).toBe(true)
+      for (const at of [version, version + 1]) {
+        expect(await flows.recordExternalResult(tenant, flow.flowId, at, { ...result, subject: 'attacker' }, { returnCodeHash: 'of-the-attacker' })).toBe(false)
+      }
+      const { external } = await rawFlow(db.raw, flow.flowId)
+      expect(external).not.toContain('hash-of-the-return-code')
+      expect(JSON.parse((await decrypt(external!)) as string)).toEqual(kept)
+      expect(await flows.spendState(tenant, state, 'tenant')).toBeNull()
 
       const current = await flows.findBySecret(tenant, flow.flowId, 'wrong')
       expect(current.outcome).toBe('unknown')

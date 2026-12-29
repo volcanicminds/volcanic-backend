@@ -117,6 +117,7 @@ function request(opts: any = {}) {
         },
         resetPassword: async (_c: any, user: any) => {
           calls.push(['resetPassword', user.id])
+          return true
         }
       }
     }
@@ -291,6 +292,15 @@ describe('users · the admin apex (T-9.5)', () => {
     })
   })
 
+  it('answers 404 for an account that does not exist, and writes nothing', async () => {
+    for (const act of ['update', 'remove', 'block', 'unblock', 'approve'] as const) {
+      const { req, reply, calls } = request({ targetId: 'u-nobody', data: { username: 'x', reason: 'x' } })
+      await userController[act](req, reply)
+      expect([act, reply.sent.code, reply.sent.body?.code]).toEqual([act, 404, 'NOT_FOUND'])
+      expect(calls).toEqual([])
+    }
+  })
+
   describe('rule C · never zero admins', () => {
     it('refuses to demote, delete or block the last one', async () => {
       setConfig({ allow_multiple_admin: true })
@@ -421,7 +431,13 @@ describe('users · the admin apex (T-9.5)', () => {
       }
       const { req, calls, reply } = request({ callerRoles: ['admin'], targetId: EDITOR.id, data: { password: 'Str0ng-passw0rd!' } })
       await resetPasswordByAdmin(req, reply)
-      expect([reply.sent.code, calls]).toEqual([200, [['resetPassword', EDITOR.id]]])
+      expect([reply.sent.code, calls]).toEqual([
+        200,
+        [
+          ['resetExternalId', EDITOR.id],
+          ['resetPassword', EDITOR.id]
+        ]
+      ])
     })
 
     it('refuses a non-admin caller even when the feature is on', async () => {

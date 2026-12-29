@@ -10,6 +10,7 @@
 //
 import { expect } from 'expect'
 import { createSessionManager, hashSecret } from '../../lib/database/managers/session.js'
+import { uuidv7 } from '../../lib/util/uuid.js'
 import { migratedPglite, type Migrated } from './fixtures/migrated.js'
 
 const sessions = createSessionManager()
@@ -18,6 +19,7 @@ let handle: any
 
 const open = (overrides: Record<string, unknown> = {}) =>
   sessions.openSession(handle, {
+    sid: uuidv7(),
     subjectId: 'u-ext-1',
     scope: 'tenant',
     secret: 'secret-one',
@@ -55,6 +57,50 @@ describe('database/managers · the session registry (T-11.5)', () => {
     expect(found.outcome).toBe('current')
     expect(found.session.sid).toBe(row.sid)
     expect((await sessions.findBySecret(handle, 'never-issued', 10)).outcome).toBe('unknown')
+  })
+
+  it('names the session an unknown secret says it belongs to, only while it lives', async () => {
+    const row = await open({ secret: 'long-ago' })
+    const ask = async (sid?: string) => (await sessions.findBySecret(handle, 'spent-long-ago', 10, sid)).outcome
+    expect([await ask(), await ask(uuidv7()), await ask(row.sid)]).toEqual(['unknown', 'unknown', 'named'])
+    await sessions.revokeSession(handle, row.sid, 'test')
+    expect(await ask(row.sid)).toBe('revoked')
+  })
+
+  it('rotates no revoked session, whoever still holds its generation', async () => {
+    const row = await open({ secret: 'closed-1' })
+    await sessions.revokeSession(handle, row.sid, 'test')
+    const next = { secret: 'closed-2', idleExpiresAt: new Date(Date.now() + 7200_000) }
+    expect(await sessions.rotate(handle, row.sid, row.generation, next)).toBeNull()
+    expect((await sessions.findBySecret(handle, 'closed-2', 10)).outcome).toBe('unknown')
+    expect((await sessions.findBySecret(handle, 'closed-1', 10)).outcome).toBe('revoked')
+  })
+
+  it('holds a spent secret inside the window to the idle deadline too', async () => {
+    const row = await open({ secret: 'idle-1' })
+    await sessions.rotate(handle, row.sid, row.generation, { secret: 'idle-2', idleExpiresAt: new Date(Date.now() - 1000) })
+    for (const secret of ['idle-1', 'idle-2']) expect((await sessions.findBySecret(handle, secret, 10)).outcome).toBe('expired')
+  })
+
+  it('closes a session only for the subject it names, when one is given', async () => {
+    const row = await open({ secret: 'mine-1' })
+    expect(await sessions.revokeSession(handle, row.sid, 'test', 'somebody-else')).toBe(false)
+    expect((await sessions.findBySecret(handle, 'mine-1', 10)).outcome).toBe('current')
+    expect(await sessions.revokeSession(handle, row.sid, 'test', row.subjectId)).toBe(true)
+    expect((await sessions.findBySecret(handle, 'mine-1', 10)).outcome).toBe('revoked')
+  })
+
+  it('moves a session of the subject it is taken from and of nobody else, and leaves no old secret on it', async () => {
+    const row = await open({ secret: 'move-1' })
+    const rotated: any = await sessions.rotate(handle, row.sid, row.generation, { secret: 'move-2', idleExpiresAt: row.idleExpiresAt })
+    expect(await sessions.moveSession(handle, row.sid, 'somebody-else', 'thief', 'move-3')).toBeNull()
+
+    const moved: any = await sessions.moveSession(handle, row.sid, row.subjectId, 'renewed', 'move-3')
+    expect(moved).toMatchObject({ sid: row.sid, subjectId: 'renewed', previousSecretHash: null, secretHash: hashSecret('move-3') })
+    const outcomes = await Promise.all(['move-1', 'move-2', 'move-3'].map(async (s) => (await sessions.findBySecret(handle, s, 10)).outcome))
+    expect(outcomes).toEqual(['unknown', 'unknown', 'current'])
+    // A renewal that read the row before the move holds a generation that is over.
+    expect(await sessions.rotate(handle, row.sid, rotated.generation, { secret: 'move-4', idleExpiresAt: row.idleExpiresAt })).toBeNull()
   })
 
   it('shifts the spent generation into the previous one, in a single statement', async () => {

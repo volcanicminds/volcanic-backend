@@ -23,7 +23,7 @@ The same in every profile.
 | Data | How |
 |---|---|
 | Passwords | bcrypt, cost `BCRYPT_COST` (12 by default, 12 to 20) |
-| MFA seed, client secret of a per-tenant OIDC provider | AES-256-GCM, key derived with scrypt from `MFA_DB_SECRET` (`JWT_SECRET` when absent) |
+| MFA seed, client secret of a per-tenant OIDC provider | AES-256-GCM, key derived with scrypt from `MFA_DB_SECRET` (`JWT_SECRET` when absent, with a WARN in production); `MFA_DB_SECRET_PREVIOUS` only decrypts |
 | Emailed codes (login, destruction) | HMAC-SHA256 keyed by the flow or token secret: the table alone cannot test a guess |
 | Refresh and destruction tokens | SHA-256 of the token; the token itself is never stored |
 | Client secret of a deployment OIDC provider | not stored: read from the variable named by `clientSecretEnv` |

@@ -1,4 +1,5 @@
 import type { AuthContext, AuthInput, AuthResult, Authenticator, ControlHandle } from '../../../types/global.js'
+import { passwordPace } from '../../util/passwordPace.js'
 import * as regExp from '../../util/regexp.js'
 import { tenantRefusal, toSubject } from '../subjects.js'
 
@@ -10,6 +11,9 @@ import { tenantRefusal, toSubject } from '../subjects.js'
 // the cause goes to the log only. `PASSWORD_TO_BE_CHANGED` stays distinct because it is reached
 // after the password verified, and it belongs to this method: a subject who identifies another way
 // has proven nothing about a password.
+//
+// Failures in a row on one address slow its next answers down, whether or not the address exists
+// (`../../util/passwordPace.ts`). The wait comes before the first row is read.
 //
 
 /** Upper bounds, not policies: a cheap guard against oversized payloads, per plane as before. */
@@ -53,6 +57,15 @@ export const passwordAuthenticator: Authenticator = {
     if (typeof password !== 'string' || !password || password.length > MAX_PASSWORD_LENGTH[ctx.plane]) {
       return { outcome: 'fail', reason: 'AUTH_INPUT_INVALID' }
     }
-    return ctx.plane === 'control' ? verifyControl(ctx, email, password) : verifyTenant(ctx, email, password)
+    const answer = await passwordPace.run(
+      { plane: ctx.plane, tenantId: ctx.tenant?.id ?? null, email, client: ctx.client, device: ctx.knownDevice?.(email), gone: ctx.gone },
+      () => (ctx.plane === 'control' ? verifyControl(ctx, email, password) : verifyTenant(ctx, email, password)),
+      // The refusal a blocked account gets with its right password counts too: a count it cleared
+      // would tell that the password was right.
+      (result) => result.outcome === 'fail' && result.reason === 'AUTH_INVALID_CREDENTIALS'
+    )
+    if (!answer.paced) return answer.result
+    if (log.w) log.warn(`Login refused (AUTH_TOO_MANY_ATTEMPTS) for ${email}`)
+    return { outcome: 'fail', reason: 'AUTH_TOO_MANY_ATTEMPTS', retryAt: answer.retryAt.toISOString() }
   }
 }

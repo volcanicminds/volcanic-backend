@@ -106,7 +106,7 @@ single `'*'` flow with an optional `totp` stage.
 | `flows[].roles` | role codes of the plane's catalogue (`config/roles.ts`, `config/systemRoles.ts`), or `'*'` |
 | `flows[].identifiers` | the identifiers this flow accepts, a subset of `identify`. Absent: all of them |
 | `flows[].stages` | verifiers only. `idp-mfa` is allowed where `identify` lists `oidc` (§6.3) |
-| `returnUrl` | where the return from an external provider sends the browser (§5.5): an absolute `http` or `https` address, or the boot is refused. Without it the return answers 200 `{ ok }` and the console must be reached some other way |
+| `returnUrl` | where the return from an external provider sends the browser (§5.5): an absolute `http` or `https` address, or the boot is refused; it may already have a query or a fragment. Without it the return answers 200 `{ ok, returnCode }` and the console must be reached some other way |
 | `providers` | identity providers declared by the deployment (§6.1) |
 
 ### 2.2 Limits
@@ -124,6 +124,71 @@ when `email-otp` verifies a known subject and 8 when the address alone asked for
 behind the second, an estimate and not a measurement: as an identifier an attacker needs only the
 address, so they get at most 20 sends a day with 5 attempts each, 100 guesses a day; over 10⁶
 six-digit codes that is about 3.6% in a year, over 10⁸ eight-digit codes about 0.04%.
+
+The ceiling per subject is counted **twice, apart**: the codes asked by knowing the address
+(`identify`) and those that follow a proven factor (`verify`). A stranger who uses up the first
+leaves the second whole, so a login with the right password still receives its code.
+
+The answer to a request by address takes the same work whether or not the address is an account:
+the same writes, the same lock and the same sums, under a name no account has when it is nobody. Past
+the ceiling it still answers as a send, and nothing is delivered: the flow records a code nobody
+receives and counts the send on itself, so the ceiling does not say that the address is somebody's.
+
+**Anybody who knows an address can use up its codes by address, by design.** The ceiling protects the
+mailbox, and in bearer mode nothing tells the owner from a stranger. The owner still has the password
+and the provider, whose codes are counted apart, and the wait: 15 minutes for the short window, up to
+24 hours for the long one. Where `email-otp` is the only identifier, the wait is all that is left.
+
+**Wrong second-factor codes have a ceiling per subject**, across every flow and on both planes: 10 in
+15 minutes and 50 in 24 hours, fixed in code. `otpMaxAttempts` alone bounds no guessing, because
+whoever holds the password opens as many flows as they like. At the ceiling every step with a code
+answers `FLOW_ATTEMPTS_EXHAUSTED` with a `retryAt`, a right code included, and the access log has one
+`mfa.blocked`: the event to alert on, since somebody holds the first factor. The first factor is still
+asked before it, so a stranger without the password cannot shut the owner out. A login that succeeds
+clears the short window and not the day's; removing the factor, by its owner or by an administrator's
+reset, clears both. A code asked by address alone (`email-otp` as identifier) is not counted here:
+the ceiling on sends bounds it, and counting it would let whoever knows an address block its owner.
+
+**Wrong passwords slow an address down.** The first 5 failures in a row cost nothing. After them the
+passwords tried on one address are checked one at a time, each at the end of a wait: 250 ms, then double
+each time, up to 5 seconds. However many requests arrive together, then, an address has one check
+every 5 seconds: 86,400 / 5 = 17,280 a day, per address and per process. A right password clears the
+count, and waits its turn like the others. The count is kept per plane, tenant and address, whether or
+not the address is an account, so the wait says nothing about it. The wait comes before any row is
+read, so it holds no database connection. The old password of `POST /auth/change-password` goes
+through the same count: a session left open is no place to guess it from.
+
+At most 5 requests wait on one address; the next one gets 429 `AUTH_TOO_MANY_ATTEMPTS` with
+`Retry-After` and `retryAt`. The account itself is never locked.
+
+**The turn goes to the client that failed least on the address**, and a full queue gives its last place
+up to it. A stranger who keeps failing therefore waits behind the owner, who has failed once or never. A
+client is what the rate limits count (docs/TUNING.md): an IPv4 address, or an IPv6 /64. The last 1,000
+clients that failed are remembered for each address; past those, the one that failed longest ago counts as
+new again.
+
+A stranger holds the turn once for each client that has not failed yet, so N fresh clients delay the owner
+by at most N turns of 5 seconds: 25 of them about two minutes, 400 about half an hour. A login that
+succeeds starts the count again, and with it the delay of the next one. The bound does not hold in two
+cases: more than 1,000 clients in rotation, and a stranger who comes from the same client as the owner (the
+same office, or a proxy that `TRUSTED_PROXIES` does not name).
+
+**In cookie mode the browsers the owner has already used have a count of their own**, a way in that no
+stranger can hold up. There are two counts for each address in all: those browsers share one, and
+everybody else shares the other, so many old cookies buy no more attempts than one. A login that
+completes, and a reset through the mailed token, leave a signed httpOnly cookie, `auth_device` (path
+`/auth`) or `control_device` (path `/system/auth`), for 90 days. It names a random device and
+carries a MAC over the device, the plane, the tenant and the address, so it is good for that address
+alone; a forged one, or one of another address, counts as none. It opens nothing and lowers nothing:
+the password is still asked, and what fails in one of those browsers slows them all down. A logout
+leaves it.
+
+A client that hangs up while it waits leaves its place, and its password is not checked. For the order
+it counts as one that failed, so hanging up and coming back does not put it ahead of the owner; the
+delay of the address does not grow for it.
+
+**The count is per process**: two instances count apart, a restart forgets, and an attacker spread
+over N instances has N times the free attempts and N times the pace (docs/TUNING.md).
 
 ### 2.3 Custom authenticators
 
@@ -198,7 +263,9 @@ tenant), `subject` (null before identification), `policy` (the effective MFA pol
 `flow`, `limits`, and four bound operations: `challenges` (`record`, `consume`, `nominate` a
 sent code, without ever seeing the flow secret that keys it), `roundTrip` (`begin`, which stores
 what a return will need and answers the `state` to send), `provider(key)` and `accountCreation()`.
-`record(entry)` writes to the access log on the flow's behalf.
+`record(entry)` writes to the access log on the flow's behalf. Two more are optional and serve the pace of
+the passwords (§2.2): `client`, the network client as the rate limits count it, and `knownDevice(email)`,
+which answers the device this browser is known by for an address, or null.
 
 `AuthResult` is one of:
 
@@ -223,8 +290,8 @@ engine before `verify` runs, so parallel guesses meet the ceiling instead of rac
 
 | `id` | Kind | Planes | Input | Notes |
 |---|---|---|---|---|
-| `password` | identifier | both | `email`, `password` | every failure before a verified password is `AUTH_INVALID_CREDENTIALS` (docs/API_V5.md §2.1); `PASSWORD_TO_BE_CHANGED` after it |
-| `totp` | verifier | both | `code` | a replayed code answers as a wrong one. Enrolled when the subject has `mfaEnabled` |
+| `password` | identifier | both | `email`, `password` | every failure before a verified password is `AUTH_INVALID_CREDENTIALS` (docs/API_V5.md §2.1), or 429 `AUTH_TOO_MANY_ATTEMPTS` when the address is slowed down (§2.2), which checks no password; `PASSWORD_TO_BE_CHANGED` after it |
+| `totp` | verifier | both | `code` | a code presented again after it was accepted answers as a wrong one, and either counts for the ceiling of the subject (§2.2). Enrolled when the subject has `mfaEnabled` |
 | `email-otp` | both | both | identifier: `email` on `start`, `code` on `step`; verifier: `code` | needs `challengeDeliveryManager`. Enrolled when the address is confirmed |
 | `oidc` | identifier | both | `provider` (a key), optional `returnTo` (a path) on `start`; nothing on `step` | needs `openid-client`. PKCE `S256` and `nonce` always |
 
@@ -324,10 +391,12 @@ delivers nothing.
 **OIDC.** `start { method: 'oidc', provider: 'google', returnTo: '/orders' }` answers 202 with
 `action: { type: 'redirect', url }`. The browser goes to the provider and comes back to
 `/auth/flow/return/oidc`, which records the validated claims in the row and answers **303** to the
-plane's `returnUrl`, with `?returnTo=/orders` when one was given. The console then calls
-`step { method: 'oidc' }` with its flow credential, and only there is the subject resolved (§7) and
-the session issued, or the next stage asked. A step that arrives before the browser does answers
-409 `IDP_RETURN_PENDING` and may be repeated.
+plane's `returnUrl`, with `?returnTo=/orders` when one was given and `#returnCode=<code>` in the
+fragment. The console reads the code from the fragment, removes it from the address, and calls
+`step { method: 'oidc', returnCode }` with its flow credential; only there is the subject resolved
+(§7) and the session issued, or the next stage asked. A step that arrives before the browser does
+answers 409 `IDP_RETURN_PENDING` and may be repeated; one without the code, or with another, is a
+wrong code (§5.5).
 
 ### 5.4 The flow credential
 
@@ -353,12 +422,21 @@ session.
 proven (the first stage passed); from then on a new proven flow of the same subject evicts the old
 one in the same statement, and the old credential finds nothing. A flow not yet proven (an
 `email-otp` identifier with only an address, an OIDC login waiting for the return) evicts nobody.
-Every change to the row is one conditional statement on its `version`, so two steps racing each
-other have one winner and the loser gets `FLOW_REQUIRED`.
+Every write that changes what a flow stands for moves its `version`: a stage that advances, a round
+trip that begins, a `state` that is spent, the result of a return, the end and the cancellation. A
+step goes on only with the row its own write returned, so two steps racing each other have one winner
+and the loser gets `FLOW_REQUIRED`. The counts of sends and attempts leave `version` where it is: their
+condition is the ceiling.
 
 **A flow is good for one session.** It is retired before the session is issued, whatever happens
 next. A retired row keeps no secret and no subject slot, and stays until its sends leave the
 24-hour window, because deleting it would reset the count a restart must not reset.
+
+**A flow ends with the sessions of its account.** Whatever renews the `external_id` (a new password by
+any route, `invalidate-tokens`, an unregister) and the block of an account or of an operator retire
+its logins and step-ups in progress in the same transaction: a stranger who had proven the old
+password and still owed the second factor finds `FLOW_REQUIRED`. The sends and the wrong codes stay
+counted, under the new identifier, so ending the sessions resets no ceiling.
 
 ### 5.5 The return from a provider
 
@@ -373,18 +451,48 @@ that was a declaration believed, this is an address checked against a row writte
 was resolved the normal way.
 
 The return **never issues a session**. It records what the method validated in the row and answers
-303 to `returnUrl`, with nothing in the URL but the optional `returnTo` path. The session is issued
-by the next `step`, which only the browser holding the flow credential can make: a login CSRF (an
-attacker landing their own code on the victim's browser) ends in the attacker's row. `returnTo` is
-kept as a path only (no scheme, no `//host`, no backslash, no control character), so the redirect
-cannot leave the configured console.
+303 to `returnUrl`. The session is issued by the next `step`, which needs two things together: the
+flow credential, and the **return code** the return has just made.
+
+**Why the credential alone is not enough.** The address of the provider can be sent to somebody
+else. Whoever starts a flow, sends its address to a victim and waits holds the flow and not the code:
+the victim signs in at the provider, and the code lands in the victim's browser. That browser holds
+the code and no flow, so it cannot spend it either. In the other direction, a login CSRF (an attacker
+landing their own provider code on the victim's browser) ends in the attacker's row. Only the browser
+that started the flow and came back from the provider holds both.
+
+**The return code** is 32 random bytes in base64url (43 characters), made by a return that succeeded.
+The row keeps its SHA-256 alone, inside the encrypted `external`. It travels in the **fragment** of
+the redirect, always last: `https://console/login#returnCode=<code>`. A fragment never reaches a
+server, a proxy log or a `Referer`. A `returnUrl` that already has a fragment keeps it: a route takes
+the code as its query (`#/login?returnCode=<code>`), a list of parameters as one more
+(`#tab=1&returnCode=<code>`). The answer is never cached, and neither the flow, nor a log line, nor
+the access log shows the code. `returnTo` is kept as a path only (no scheme, no `//host`, no
+backslash, no control character), so the redirect cannot leave the configured console.
+
+**Every method that comes back from a provider asks for it**, on both planes: a login, a stage after
+the identifier, a step-up. The check is the engine's, before the method sees the return, so a
+consumer's own authenticator with a `complete` has it without writing a line.
+
+- A missing or wrong code answers 401 `FLOW_CODE_INVALID` with `remaining`, as a wrong OTP does, and
+  is an attempt of the flow: at `otpMaxAttempts` the flow ends with `FLOW_ATTEMPTS_EXHAUSTED`. Nothing
+  of the identity behind the return is read or written.
+- The right code is spent before the return is looked at. Of two steps at the same instant one goes
+  on and the other gets `FLOW_CODE_INVALID`.
+- A page that reloads the return address gets `FLOW_REQUIRED` and no second code: the `state` is
+  spent before the provider is asked, so two returns at the same instant make one exchange. It stays
+  spent when the `complete` of a method of your own throws: the flow is still open, and `challenge`
+  starts another round trip. If the first code is lost with the page, `challenge { method: 'oidc', provider }` with the
+  same flow credential goes out again, and drops the earlier result and its code; a new `start` works
+  too.
 
 A failed return (the person declined, the provider refused, a claim did not validate) still
-redirects, and spends the `state` as a success does. The navigation cannot carry an answer the
-console reads, so the refusal is written in the row: the next `step` answers it (`IDP_DENIED`,
-`IDP_RETURN_INVALID`, or a consumer method's own code) and ends the flow, and the access log has
-`stage.failed` at the return and `login.failed` at the step. Without a `returnUrl` the return answers
-200 `{ ok }` instead of redirecting.
+redirects, spends the `state` as a success does, and makes no code. The refusal is written in the
+row: the next `step`, which needs no code, answers it (`IDP_DENIED`, `IDP_RETURN_INVALID`, or a
+consumer method's own code) and ends the flow, and the access log has `stage.failed` at the return and
+`login.failed` at the step. A console that lands without a `returnCode` therefore calls `step` all the
+same, to read why. Without a `returnUrl` the return answers 200 `{ ok, returnCode }` (`{ ok: false }`
+on a failure) instead of redirecting, to whoever made that request and to nobody else.
 
 ---
 
@@ -409,7 +517,8 @@ with the `tenants` capability:
 | DELETE | `/tenants/:id/identity-providers/:key` | removes the row and its secret |
 
 The secret is encrypted by the data layer with the key of the MFA secrets (`MFA_DB_SECRET`, falling
-back to `JWT_SECRET`), and the manager hands it back decrypted only to the login. **Never in
+back to `JWT_SECRET`; docs/SECURITY_MFA.md says how to change it), and the manager hands it back
+decrypted only to the login. **Never in
 `tenant.config`**: that object is serialized to whoever reads the tenant.
 
 The settings of a provider, the same rules for both sources:
@@ -516,18 +625,19 @@ only.
 as account management, and they need a **complete session**: no temporary token exists any more.
 `enable` no longer issues a session, because the forced enrolment it served now happens inside the
 flow. Enrolling, replacing or removing a factor is an operation on an account already
-authenticated; only the enrolment `MANDATORY` imposes lives in the login. `setup` and `disable`
-(and `/system/auth/mfa/setup`) also need a fresh one (§8.5); `enable` follows a `setup` made inside
-the window.
+authenticated; only the enrolment `MANDATORY` imposes lives in the login. All of them also need a
+fresh one (§8.5). `setup` keeps its secret on the server, encrypted, for ten minutes, and `enable`
+takes only the code: 400 `MFA_SETUP_EXPIRED` when no secret is waiting.
 
 ### 8.5 Step-up
 
 A route declared with `freshAuth: true` (docs/AUTHORIZATION_V5.md §10) answers only to a session
 whose person proved to be there within the last `STEP_UP_MAX_AGE` seconds (300 by default,
 docs/CONFIGURATION_V5.md). The framework marks `POST /tenants/:id/impersonate`, `/auth/mfa/setup`,
-`/auth/mfa/disable` and `/system/auth/mfa/setup`: the operations that give a stolen session a power
-that outlives it. `POST /auth/unregister` is marked too, since the person cannot undo it alone. Its
-step-up asks for the second factor of whoever has one, so the password by itself closes no account.
+`/auth/mfa/enable`, `/auth/mfa/disable` and `/system/auth/mfa/setup` and `/enable`: the operations
+that give a stolen session a power that outlives it. `POST /auth/unregister` is marked too, since
+the person cannot undo it alone. Its step-up asks for the second factor of whoever has one, so the
+password by itself closes no account.
 
 **The moment.** `session.authenticated_at` is written by the login and moved only by a step-up. The
 access token carries it as `auth_time`, in seconds, so the check reads a signed claim and costs no
@@ -567,17 +677,20 @@ the route as `auth.flowStepUp` (docs/API_V5.md §7).
 A table, `access_log`, in every container: the events of a tenant's users in that tenant's
 container, the platform's in the control plane, with `scope` telling them apart where both share a
 container. Exporting or destroying a tenant carries its accesses with it, and an operator reads a
-customer's accesses only by impersonating, which leaves its own trace.
+customer's accesses only by impersonating, which leaves its own trace. A row written while an operator
+acts as a user carries the `impersonation_id`, whose request names the operator.
 
 **Events**, a closed list that the manager enforces: `login.succeeded`, `login.failed`,
 `flow.started`, `stage.passed`, `stage.failed`, `challenge.sent`, `challenge.refused`,
 `flow.expired`, `flow.exhausted`, `idp.linked`, `idp.unlinked`, `idp.provisioned`, `idp.rejected`,
-`account.pending`, `account.approved`, `mfa.enrolled`, `mfa.disabled`, `mfa.emergency_reset`,
-`logout`, `session.revoked`, `session.reuse_detected`, `tokens.invalidated`, `step-up.succeeded`,
-`step-up.failed`. A step-up writes `step-up.*` where a login would write `login.*`, with the `sid`
-it confirms. `mfa.emergency_reset` is the reset at boot (docs/SECURITY_MFA.md), written without an
-address because no request carries it. A successful renewal is deliberately not an event:
-it happens every hour for every live session, and the session row keeps `last_used_at`.
+`account.pending`, `account.approved`, `mfa.enrolled`, `mfa.disabled`, `mfa.blocked`,
+`mfa.emergency_reset`, `logout`, `session.revoked`, `session.reuse_detected`, `tokens.invalidated`,
+`step-up.succeeded`, `step-up.failed`. A step-up writes `step-up.*` where a login would write
+`login.*`, with the `sid` it confirms. `mfa.blocked` is one row when a subject reaches the ceiling of
+wrong codes across flows (§2.2), not one per refusal after it. `mfa.emergency_reset` is the reset at
+boot (docs/SECURITY_MFA.md), written without an address because no request carries it. A successful
+renewal is deliberately not an event: it happens every hour for every live session, and the session
+row keeps `last_used_at`.
 
 **Columns**: `id` (UUID v7), `occurred_at`, `scope`, `event`, `outcome` (`success` or `failure`),
 `code`, `subject_id` (the `externalId`, null when the subject is unknown), `methods`, `provider`,
@@ -619,15 +732,16 @@ always the consumer's, because the backend emits data, not presentation.
 | Code | Status | Ends the flow | When |
 |---|---|:---:|---|
 | `AUTH_INVALID_CREDENTIALS` | 401 | yes | any failure of an identifier before the subject is proven, and a subject that may no longer log in |
+| `AUTH_TOO_MANY_ATTEMPTS` | 429 | | five passwords already wait their turn on this address (§2.2); `retryAt` and `Retry-After` say when |
 | `AUTH_INPUT_INVALID` | 400 | when a flow exists | a malformed address, password or `returnTo` |
 | `PASSWORD_TO_BE_CHANGED` | 403 | | the password verified and has expired |
 | `FLOW_REQUIRED` | 401 | yes | no credential, a malformed or unknown one, a retired flow, a race lost to another step, a configuration changed under the flow |
 | `FLOW_EXPIRED` | 401 | yes | the flow outlived `flowTtl` |
 | `FLOW_METHOD_NOT_ALLOWED` | 403 | on a refused identifier | a method the plane or the stage does not offer, or an identifier the chosen flow does not accept |
-| `FLOW_CODE_INVALID` | 401 | | a wrong or replayed code; `remaining` says how many are left. The last one answers `FLOW_ATTEMPTS_EXHAUSTED` |
+| `FLOW_CODE_INVALID` | 401 | | a wrong or replayed code, or a provider's return without its `returnCode` (§5.5); `remaining` says how many are left. The last one answers `FLOW_ATTEMPTS_EXHAUSTED` |
 | `FLOW_CODE_EXPIRED` | 401 | | the sent code expired or was used: ask for another |
 | `FLOW_SEND_LIMIT` | 429 | | a send over a ceiling; `retryAt` says when |
-| `FLOW_ATTEMPTS_EXHAUSTED` | 401 | yes | `otpMaxAttempts` wrong codes |
+| `FLOW_ATTEMPTS_EXHAUSTED` | 401 | yes | `otpMaxAttempts` wrong codes in this flow, or the ceiling of the subject across flows (§2.2), and only then with a `retryAt` |
 | `FLOW_ENROLMENT_REFUSED` | 403 | yes | the stage demands an enrolment the policy or the subject's factors do not allow |
 | `AUTH_FLOW_NOT_AVAILABLE` | 503 | | the step needs a flow row and the build has no flow store (§10) |
 | `MFA_NOT_AVAILABLE` | 503 | | a TOTP step in a build without an MFA manager |

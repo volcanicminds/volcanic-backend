@@ -382,9 +382,10 @@ export default {
       roles: ['public'],
       handler: 'systemAuth.mfaEnable',
       middlewares: ['global.isAuthenticated'],
+      freshAuth: true,
       // The code is six digits, as on the tenant plane: throttled against online guessing.
       rateLimit: { max: 10, timeWindow: 60000 },
-      config: { title: 'Finish MFA enrolment', description: 'Body: the code from the authenticator' }
+      config: { title: 'Finish MFA enrolment', description: 'Body: the code from the authenticator, within ten minutes of the setup' }
     },
     {
       method: 'GET',

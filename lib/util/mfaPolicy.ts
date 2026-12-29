@@ -10,6 +10,7 @@
 // ignored when it is read.
 //
 import { MfaPolicy } from '../config/constants.js'
+import { httpError } from './httpError.js'
 
 /**
  * From the weakest to the strongest.
@@ -75,6 +76,14 @@ export function mfaAvailable(manager: unknown): boolean {
   const candidate = manager as { isImplemented?: () => boolean } | undefined
   return typeof candidate?.isImplemented === 'function' ? candidate.isImplemented() : Boolean(candidate)
 }
+
+/** How long the secret of a setup waits on the server for its first code. */
+const SETUP_TTL_MS = 10 * 60_000
+
+export const setupDeadline = (): Date => new Date(Date.now() + SETUP_TTL_MS)
+
+/** The answer to a code with no setup behind it, on both planes. */
+export const setupExpired = () => httpError(400, 'No setup is waiting for this code: start it again', 'MFA_SETUP_EXPIRED')
 
 /**
  * The boot refusal: a policy that demands a factor the build cannot issue locks everyone out at

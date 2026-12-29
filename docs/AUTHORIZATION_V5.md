@@ -278,8 +278,9 @@ vs1.<routing>.<sid>.<secret>
 
 Four segments, of which exactly one is a credential. `vs1` is the version, so a later format can
 be told apart instead of guessed. `routing` is the tenant id, or `ctl` for the control plane.
-`sid` names the session. `secret` is 32 bytes from the CSPRNG in base64url, and the container
-keeps only its SHA-256.
+`sid` names the session. `secret` is `<random>.<tag>`: 32 bytes from the CSPRNG in base64url, and
+a MAC of the `sid` and those bytes, which §9.3 needs. The container keeps only the SHA-256 of the
+whole secret, and that hash alone renews: a tag by itself opens nothing.
 
 **Why it is not a JWT.** A signature is worth having when the receiver can decide alone. Here it
 cannot: the renewal has to read the session row anyway, to learn whether that generation was
@@ -297,32 +298,57 @@ where to look, it is checked against the tenant the request resolved to, and a m
 `403 TENANT_MISMATCH`, the same refusal the access token meets.
 
 A malformed credential is a refusal and never an exception. The parser answers null for anything
-that is not four well-formed segments, because it runs on a string a stranger chose.
+that does not have those well-formed segments, because it runs on a string a stranger chose.
 
 ### 9.2 Rotation, and the window that keeps honest tabs alive
 
-Every renewal mints a new secret, writes it as the current generation, keeps the spent one in
-`previous_secret_hash`, increments `generation` and moves `last_used_at` and the idle clock. The
-client therefore holds a different credential after every call, in **both** modes and on **both**
-planes: a bearer client has no reason to carry a weaker session than a browser.
+A rotation writes a new secret as the current generation, keeps the spent one in
+`previous_secret_hash`, increments `generation` and moves `last_used_at` and the idle clock, in
+**both** modes and on **both** planes: a bearer client has no reason to carry a weaker session than a
+browser.
 
-Rotation does not prevent theft. What it buys is that a stolen copy stops working the moment the
-owner renews, and that the theft becomes visible instead of silent.
+Rotation does not prevent theft. What it buys is that a stolen copy stops working once the owner has
+renewed, and that the theft becomes visible instead of silent.
 
-Two tabs of the same browser renew in the same instant, though, and they present the same secret.
-So the generation just replaced stays acceptable for `graceSeconds` (10 by default) measured from
-`rotated_at`, and a renewal inside that window is answered with a fresh access token while the
-credential is left alone: the caller's copy is the previous generation, which the window still
-accepts, and minting a second live secret is what would be wrong. The comparison is strict, so
-`graceSeconds: 0` really means no tolerance.
+**One rotation in a window, whoever asks and however many times.** Several tabs of one browser renew in
+the same instant with the same secret, and an answer can be lost on the way. So for `graceSeconds` (10
+by default) from `rotated_at` the session does not rotate again, and every renewal is answered with a
+fresh access token **and the credential to keep**: the spent secret gets its successor, the current
+one gets itself. The window opens on the generation just replaced alone, and the comparison is
+strict, so `graceSeconds: 0` really means no tolerance.
+
+The successor is a function of the secret it replaces, an HMAC of the `sid` and the spent secret under
+a key of its own derived from `JWT_SECRET`: the server hands it again without having kept it, the row
+still holds hashes only, and nobody computes it without the key. If `JWT_SECRET` changes inside the
+window, the successor cannot be told again and the answer carries the access token alone, with
+`refreshToken: null`: the caller keeps the credential it holds, which the window still accepts.
+
+Two consequences. The idle clock lags by one window at the most, so `graceSeconds` belongs in seconds
+and `idleTtl` far above it. And whoever steals a spent secret and presents it inside the window
+receives the successor, the same the owner holds, because the server cannot tell the two apart: it is
+worth what a stolen current secret is worth. After the window the first of the two to renew spends it,
+and the next renewal of the other is a reuse, which closes the session (§9.3).
 
 ### 9.3 Reuse detection
 
-A secret that belongs to the previous generation and arrives **outside** the window is a
-credential that should no longer exist anywhere. The server cannot tell which of the two holders
-is the thief, so it does not try: the whole session is revoked with the reason written in the row,
-a warning is logged, and the answer is `401 SESSION_REUSE_DETECTED`. The legitimate user logs in
-again; the thief gets nothing.
+A spent secret that arrives **outside** the window is a credential nobody should hold any more. The
+server cannot tell which of the two holders is the thief, so it does not try: the whole session is
+revoked with the reason written in the row, a warning is logged, and the answer is
+`401 SESSION_REUSE_DETECTED`. The legitimate user logs in again; the thief gets nothing.
+
+**It holds for every generation, not only for the last one.** The row remembers two hashes, the
+current and the previous. An older secret matches neither, and its tag is what recognises it:
+`HMAC-SHA256(key, sid + '.' + random)`, compared in constant time. When no hash matches, a tag that
+verifies proves the server minted that secret for the session it names, so it is one of its spent
+secrets and the session is revoked. A tag that does not verify revokes nothing: a `sid` is not a
+secret (`GET /auth/sessions` lists it), and knowing one must not be enough to end somebody's
+session.
+
+The key is derived from `JWT_SECRET` with HKDF under a label of its own, so there is no other secret
+to configure. **Rotating `JWT_SECRET`** makes the tags already issued unverifiable. The sessions go
+on renewing, because a renewal matches a hash, and the next one mints a tag under the new key. The
+previous generation is still recognised, by its hash. Older secrets issued before the rotation
+answer `REFRESH_REQUIRED` and close nothing.
 
 Everything else the renewal refuses (an unknown secret, an expired session, a revoked one) answers
 the same `401 REFRESH_REQUIRED`. They are one actionable fact, "log in again", and telling them
@@ -347,8 +373,17 @@ default).
 | Level | How | What it ends | When it is the right one |
 |---|---|---|---|
 | one session | `POST /auth/logout`, or `DELETE /auth/sessions/:id` with a `sid` read from `GET /auth/sessions` | that one session, by `sid` | the everyday case: this device now, or a device left logged in somewhere else |
-| every session of a subject | `POST /auth/invalidate-tokens` | every live row of that `external_id`, each with a reason | "log me out everywhere", a password change, a support call |
-| the identity itself | the same route, immediately after | rotates `external_id`, so every access token already signed for it stops resolving | a compromised account |
+| every session of a subject | `POST /auth/invalidate-tokens`, a password change, a password reset by email or by an administrator | every live row of that `external_id`, each with a reason | "log me out everywhere", a password somebody else may know, a support call |
+| the identity itself | the same operations, immediately after | rotates `external_id`, so every access token already signed for it stops resolving | a compromised account |
+
+A password change spares one session, the one it is asked from: its row moves to the new
+`external_id` and the answer carries a new access token (`docs/API_V5.md` §2.3). A reset spares none.
+
+The new password, the end of the sessions, the new `external_id` and the end of the logins in progress
+(docs/AUTH_FLOW_V5.md §5.4) are one transaction, the user manager's `within`: a failure in between
+leaves the old password and every session as they were. A custom manager without `within` gets the
+other order, the sessions first and the password after, so a failure in between signs everybody out
+and leaves nobody inside.
 
 The first level is a surface of its own, on both planes (`docs/API_V5.md` §2.4): a caller lists
 its own sessions and closes one by `sid`. Two rules make that safe to expose. A `sid` is a handle

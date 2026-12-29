@@ -49,7 +49,7 @@ export function fakeSessionStore() {
       minted += 1
       const row: FakeSession = {
         id: `sess-${minted}`,
-        sid: `sid-${minted}`,
+        sid: String(data.sid),
         subjectId: String(data.subjectId),
         scope: data.scope,
         secretHash: hash(data.secret),
@@ -72,7 +72,7 @@ export function fakeSessionStore() {
       return row
     },
 
-    async findBySecret(_ctx: any, secret: string, graceSeconds: number) {
+    async findBySecret(_ctx: any, secret: string, graceSeconds: number, sid?: string) {
       const digest = hash(secret ?? '')
       const now = new Date()
 
@@ -85,7 +85,12 @@ export function fakeSessionStore() {
       }
 
       const previous = [...rows.values()].find((row) => row.previousSecretHash === digest)
-      if (!previous) return { outcome: 'unknown' }
+      if (!previous) {
+        const session = sid ? rows.get(sid) : undefined
+        if (!session) return { outcome: 'unknown' }
+        const found = state(session, now)
+        return { outcome: found === 'live' ? 'named' : found, session }
+      }
       if (previous.revokedAt) return { outcome: 'revoked', session: previous }
 
       const rotatedAt = previous.rotatedAt
@@ -118,18 +123,30 @@ export function fakeSessionStore() {
       return row
     },
 
-    async revokeSession(_ctx: any, sid: string, reason: string) {
+    async revokeSession(_ctx: any, sid: string, reason: string, subjectId?: string) {
       const row = rows.get(sid)
-      if (!row || row.revokedAt) return false
+      if (!row || row.revokedAt || (subjectId !== undefined && row.subjectId !== subjectId)) return false
       row.revokedAt = new Date()
       row.revokedReason = reason
       return true
     },
 
-    async revokeAllOfSubject(_ctx: any, subjectId: string, reason: string) {
+    async moveSession(_ctx: any, sid: string, from: string, to: string, secret: string) {
+      const row = rows.get(sid)
+      if (!row || row.subjectId !== from || row.revokedAt) return null
+      row.subjectId = to
+      row.secretHash = hash(secret)
+      row.previousSecretHash = null
+      row.generation += 1
+      row.rotatedAt = new Date()
+      row.lastUsedAt = new Date()
+      return row
+    },
+
+    async revokeAllOfSubject(_ctx: any, subjectId: string, reason: string, exceptSid?: string) {
       let closed = 0
       for (const row of rows.values()) {
-        if (row.subjectId !== subjectId || row.revokedAt) continue
+        if (row.subjectId !== subjectId || row.revokedAt || row.sid === exceptSid) continue
         row.revokedAt = new Date()
         row.revokedReason = reason
         closed += 1

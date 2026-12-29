@@ -663,6 +663,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "mfa_enrolment": {
+          "name": "mfa_enrolment",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "version": {
           "name": "version",
           "type": "integer",

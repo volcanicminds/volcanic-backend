@@ -106,7 +106,9 @@ export interface UserManagement {
   // An address another account holds throws EMAIL_ALREADY_REGISTERED, as on a creation.
   updateUserById(ctx: DataHandle, id: string, data: Partial<User>): Promise<User | null>
   deleteUser(ctx: DataHandle, id: string): Promise<boolean>            // soft delete: sets deleted_at
-  resetExternalId(ctx: DataHandle, id: string): Promise<string>        // invalidates every token of the user
+  /** Invalidates every token of the user, and a pending reset code. Null when nobody has `id`, or when
+   *  `from` is given and is not the identifier of the row any more. */
+  resetExternalId(ctx: DataHandle, id: string, options?: { from?: string | null }): Promise<string | null>
 
   retrieveUserById(ctx: DataHandle, id: string): Promise<User | null>
   retrieveUserByExternalId(ctx: DataHandle, externalId: string): Promise<User | null>
@@ -118,9 +120,15 @@ export interface UserManagement {
   retrieveUserByPassword(ctx: DataHandle, email: string, password: string): Promise<User | null>
 
   changePassword(ctx: DataHandle, email: string, password: string, oldPassword: string): Promise<boolean>
-  forgotPassword(ctx: DataHandle, email: string, ttlSeconds?: number): Promise<string | null>
-  resetPassword(ctx: DataHandle, user: User, password: string): Promise<boolean>
-  userConfirmation(ctx: DataHandle, user: User): Promise<boolean>
+  /** With `spaced`, null while the token before is younger than a minute: it stays good. */
+  forgotPassword(ctx: DataHandle, email: string, ttlSeconds?: number, options?: { spaced?: boolean }): Promise<string | null>
+  // The tokens that travel by mail are stored as SHA-256: createUser and forgotPassword return the
+  // clear one, once. With `token`, these two spend it in the same UPDATE, and false means that
+  // another request spent it first.
+  resetPassword(ctx: DataHandle, user: User, password: string, token?: string): Promise<boolean>
+  userConfirmation(ctx: DataHandle, user: User, token?: string): Promise<boolean>
+  /** Another confirmation token for an account that waits for one, or null; one a minute at the most. */
+  renewConfirmationToken(ctx: DataHandle, email: string, ttlSeconds?: number): Promise<string | null>
 
   blockUserById(ctx: DataHandle, id: string, reason: string): Promise<boolean>
   unblockUserById(ctx: DataHandle, id: string): Promise<boolean>
@@ -128,11 +136,17 @@ export interface UserManagement {
   approveUserById(ctx: DataHandle, id: string): Promise<boolean>
   /** Runs `change` on the account `id`; throws `LAST_ROLE_HOLDER` when nobody who can sign in holds `role` after it. */
   keepingLastHolder<T>(ctx: DataHandle, id: string, role: string, change: (tx: DataHandle) => Promise<T>): Promise<T>
+  /** Runs `change` in one transaction. Optional: left out where there is none to offer. */
+  within?<H extends DataHandle, T>(ctx: H, change: (tx: H) => Promise<T>): Promise<T>
 
   countQuery(ctx: DataHandle, data: VQuery): Promise<number>
   findQuery(ctx: DataHandle, data: VQuery): Promise<VFindResult<User>>
 
-  saveMfaSecret(ctx: DataHandle, userId: string, secret: string): Promise<boolean>
+  /** The secret of a setup, encrypted, until `expiresAt`; `saveMfaSecret` and `disableMfa` close it. */
+  saveMfaEnrolment(ctx: DataHandle, userId: string, secret: string, expiresAt: Date): Promise<boolean>
+  retrieveMfaEnrolment(ctx: DataHandle, userId: string): Promise<string | null>
+  /** False over a factor that is on, or when `from` is given and is not the `externalId` of the row. */
+  saveMfaSecret(ctx: DataHandle, userId: string, secret: string, options?: { from?: string | null }): Promise<boolean>
   retrieveMfaSecret(ctx: DataHandle, userId: string): Promise<string | null>
   enableMfa(ctx: DataHandle, userId: string): Promise<boolean>
   disableMfa(ctx: DataHandle, userId: string): Promise<boolean>
@@ -158,10 +172,34 @@ undoes the change. The change writes through the `tx` it receives: a write on an
 of the transaction, and a refusal does not undo it. The core calls it for an update, a removal, a
 block and an unregister.
 
+`within` is how the core writes a new password and ends the sessions together: it calls `changePassword`
+or `resetPassword`, then `resetExternalId`, `revokeAllOfSubject` and `moveSession`, all with the `tx`
+that `within` hands out, so the session manager must take that handle too. A manager that leaves it out
+gets the sessions ended first and the password written after (docs/AUTHORIZATION_V5.md §9.5). On both
+planes `saveMfaSecret` and `enableMfa` run in it too, so a factor is on with its secret or not at all;
+without it a failure in between leaves a secret on an account whose factor is off.
+
+`resetExternalId` ends every login and step-up in progress of the account with its tokens, on
+both planes, and both block routes call it: a flow whose first factor is proven must not outlive the
+password that proved it.
+
+`renewConfirmationToken` answers null, and writes nothing, for an address without an account, for one
+confirmed, blocked or removed, and for one whose last token is less than a minute old, two calls
+together included. The framework's row keeps `<epochSeconds>.<SHA-256>` of the confirmation token: the
+deadline beside the hash tells how old the token is.
+
 **Changes from v4**: `disableUserById` is removed (it duplicated `blockUserById`);
 `forceDisableMfaForAdmin(email)` becomes `forceDisableMfa(ctx, userId)` (the old name described
 the caller, not the action, and taking an email invited enumeration);
 `forgotPassword` loses its `runner?` parameter, replaced by `ctx`.
+
+**A write that follows a check is conditional on what was checked.** `changePassword` writes only over the
+hash it verified, on an account neither blocked nor deleted, and answers false otherwise; a secret
+resealed under a new key is written only over the value that was read.
+
+**A taken address must not be told from a free one.** The identifiers of `createUser` come from one
+generator for both outcomes: the error of a taken address carries the `id` and `externalId` the row would
+have had, and the registration answers with those. A manager of your own attaches them too.
 
 ---
 
@@ -270,8 +308,12 @@ export interface SystemUserManagement {
   retrieveSystemUserByPassword(ctx: ControlHandle, email: string, password: string): Promise<SystemUser | null>
   blockSystemUserById(ctx: ControlHandle, id: string, reason: string): Promise<boolean>
   unblockSystemUserById(ctx: ControlHandle, id: string): Promise<boolean>
+  /** As `UserManagement.resetExternalId`. */
+  resetExternalId(ctx: ControlHandle, id: string, options?: { from?: string | null }): Promise<string | null>
   /** As `UserManagement.keepingLastHolder`, on the control plane. */
   keepingLastHolder<T>(ctx: ControlHandle, id: string, role: string, change: (tx: ControlHandle) => Promise<T>): Promise<T>
+  /** Runs `change` in one transaction. Optional: left out where there is none to offer. */
+  within?<T>(ctx: ControlHandle, change: (tx: ControlHandle) => Promise<T>): Promise<T>
   countQuery(ctx: ControlHandle, data: VQuery): Promise<number>
   findQuery(ctx: ControlHandle, data: VQuery): Promise<VFindResult<SystemUser>>
   // MFA, same four methods as UserManagement
@@ -511,6 +553,8 @@ export interface SessionManagement {
   openSession(
     ctx: DataHandle,
     data: {
+      /** The identifier of the row, minted by the caller: the secret carries a tag of it. */
+      sid: string
       subjectId: string
       scope: SessionScope
       /** The clear secret. Only its hash is stored. */
@@ -527,8 +571,12 @@ export interface SessionManagement {
     }
   ): Promise<Session>
 
-  /** Classifies a presented secret. A malformed or unknown secret is an answer, not a throw. */
-  findBySecret(ctx: DataHandle, secret: string, graceSeconds: number): Promise<SessionLookup>
+  /**
+   * Classifies a presented secret. A malformed or unknown secret is an answer, not a throw.
+   * `sid` is the one the credential names: when no live secret matches, the row it points at comes
+   * back as `named`, and the caller decides whether the credential was minted for its subject.
+   */
+  findBySecret(ctx: DataHandle, secret: string, graceSeconds: number, sid?: string): Promise<SessionLookup>
 
   /** Spends the current generation and writes the next one. Null when the generation is stale. */
   rotate(
@@ -541,9 +589,13 @@ export interface SessionManagement {
   /** A step-up: the live, non-impersonated session `sid` of `subjectId` proven again now. Null otherwise. */
   markAuthenticated(ctx: DataHandle, sid: string, subjectId: string, methods: string[]): Promise<Session | null>
 
-  revokeSession(ctx: DataHandle, sid: string, reason: string): Promise<boolean>
-  /** Returns how many were closed. */
-  revokeAllOfSubject(ctx: DataHandle, subjectId: string, reason: string): Promise<number>
+  /** True only for the call that closed it. With `subjectId`, only while the row still names that subject. */
+  revokeSession(ctx: DataHandle, sid: string, reason: string, subjectId?: string): Promise<boolean>
+  /** Returns how many were closed. `exceptSid` is the one session to leave open. */
+  revokeAllOfSubject(ctx: DataHandle, subjectId: string, reason: string, exceptSid?: string): Promise<number>
+  /** The live session `sid` of `from` belongs to `to` from here on: a subject whose id was renewed. The
+   *  same statement gives it `secret`, forgets the one before and moves `generation`. */
+  moveSession(ctx: DataHandle, sid: string, from: string, to: string, secret: string): Promise<Session | null>
   listOfSubject(ctx: DataHandle, subjectId: string): Promise<Session[]>
   purgeExpired(ctx: DataHandle, before?: Date | string): Promise<number>
 }
@@ -560,11 +612,11 @@ shape of one has an outcome instead of an exception:
 | Outcome | What it means | What the renewal does |
 |---|---|---|
 | `current` | the secret is the live generation | renews |
-| `grace` | the generation just replaced, still inside the tolerance window | renews, and leaves the credential alone: another call of the same session rotated first |
-| `reused` | that same spent generation, outside the window | revokes the **whole** session: the server cannot tell the owner from the thief, and nobody can explain it innocently |
+| `grace` | the generation just replaced, still inside the tolerance window | renews without rotating, and hands the successor the rotation already wrote: another call of the same session came first |
+| `reused` | that same spent generation, outside the window, or an older one: no hash matches and `mintedFor` names a live session | revokes the **whole** session: the server cannot tell the owner from the thief, and nobody can explain it innocently |
 | `expired` | the right secret on a row past one of its clocks | refuses |
 | `revoked` | a secret of a session already closed | refuses |
-| `unknown` | no row carries that hash, in either generation | refuses |
+| `unknown` | no row carries that hash, in either generation, and `mintedFor` names none | refuses |
 
 The last three are deliberately **one** answer on the wire, `401 REFRESH_REQUIRED`: telling them
 apart tells whoever holds a stolen credential which of the three it is holding.
@@ -573,9 +625,10 @@ apart tells whoever holds a stolen credential which of the three it is holding.
 design. The update matches `sid` **and** that generation **and** a row not yet revoked, so of two
 renewals racing each other only one can win: the first moves the generation forward, the second
 matches no row. `null` is therefore **not an error and must not be raised as one**. It says "somebody
-else rotated first", and the correct answer is a fresh access token with the credential left
-untouched, because the caller's copy is now the previous generation and the grace window still
-accepts it. Minting a second live secret there is exactly the bug this signature exists to prevent.
+else rotated first": the core looks the secret up again, finds it in the grace window and answers the
+successor the winner wrote, which is a function of the spent secret and so the same for both
+(docs/AUTHORIZATION_V5.md §9.2). Minting a second live secret there is exactly the bug this signature
+exists to prevent. `rotatedAt` in the row it returns is what the window is measured from.
 
 **`markAuthenticated` is the end of a step-up** (docs/AUTH_FLOW_V5.md §8.5): it writes
 `authenticated_at` and `auth_methods` in one conditional `UPDATE` that matches the `sid`, its subject,
@@ -652,22 +705,37 @@ interface AuthFlowManagement {
   }): Promise<AuthFlow>
   /** A malformed or unknown secret is an answer, not a throw. */
   findBySecret(ctx: DataHandle, flowId: string, secret: string): Promise<AuthFlowLookup> // current | expired | unknown
-  findByState(ctx: DataHandle, state: string): Promise<AuthFlow | null>
+  /** The flow of a `state`, which this call spends: before the provider is asked. Null when it is spent. */
+  spendState(ctx: DataHandle, state: string, scope: SessionScope): Promise<AuthFlow | null>
   /** Optimistic on `version`: null when another step moved the flow first. */
   advance(ctx: DataHandle, flowId: string, version: number, patch: {
     subjectId?: string | null; candidateSubjectId?: string | null; flowName?: string | null
     stageIndex?: number; satisfied?: string[]
+    /** Gives back the attempt a reserved verification took, once the code proved right. */
+    refundAttempt?: boolean
+    /** Replaces what the flow holds from outside: how a return code is spent, once. */
+    external?: AuthFlowExternal
   }): Promise<AuthFlow | null>
   recordChallenge(ctx: DataHandle, flowId: string, data: {
     secret: string; method: string; code: string; expiresAt: Date | string; limits: ChallengeLimits
+    withhold?: boolean              // past the ceiling of the subject: `sent`, `withheld`, a code nobody has
   }): Promise<ChallengeRecord>      // sent | limit (flow or subject)
-  consumeChallenge(ctx: DataHandle, flowId: string, data: { secret: string; code: string; maxAttempts: number }): Promise<ChallengeConsumption>
-  recordAttempt(ctx: DataHandle, flowId: string, data: { secret: string; maxAttempts: number }): Promise<AttemptRecord>
-  bindExternal(ctx: DataHandle, flowId: string, data: { state?: string | null; external: AuthFlowExternal }): Promise<boolean>
-  recordExternalResult(ctx: DataHandle, flowId: string, result: ExternalAuthResult): Promise<boolean>
+  /** `perSubject`: the windows the wrong codes of the subject are counted in, across its flows. */
+  consumeChallenge(ctx: DataHandle, flowId: string, data: {
+    secret: string; code: string; maxAttempts: number; perSubject?: ReadonlyArray<SubjectWindow>
+  }): Promise<ChallengeConsumption>
+  recordAttempt(ctx: DataHandle, flowId: string, data: {
+    secret: string; maxAttempts: number; perSubject?: ReadonlyArray<SubjectWindow>
+  }): Promise<AttemptRecord>        // counted (blockedUntil) | exhausted (retryAt)
+  /** With a `state` a round trip begins, and the result of an earlier one is dropped. Answers the moved
+   *  row, which is the one to go on with; null when the flow is gone. */
+  bindExternal(ctx: DataHandle, flowId: string, data: { state?: string | null; external: AuthFlowExternal }): Promise<AuthFlow | null>
+  /** `external` replaces the stored one in the same statement: it carries the hash of the return code. */
+  recordExternalResult(ctx: DataHandle, flowId: string, version: number, result: ExternalAuthResult, external: AuthFlowExternal): Promise<boolean>
   /** What a failed return leaves for the next step: `{ method, code }`. */
-  recordExternalFailure(ctx: DataHandle, flowId: string, failure: ExternalAuthFailure): Promise<boolean>
-  completeFlow(ctx: DataHandle, flowId: string): Promise<boolean>
+  recordExternalFailure(ctx: DataHandle, flowId: string, version: number, failure: ExternalAuthFailure): Promise<boolean>
+  /** `forgiveSeconds` takes the attempts of the subject out of any window that short. */
+  completeFlow(ctx: DataHandle, flowId: string, options?: { forgiveSeconds?: number }): Promise<boolean>
   cancelFlow(ctx: DataHandle, flowId: string): Promise<boolean>
   purgeExpired(ctx: DataHandle, before?: Date | string): Promise<number>
 }
@@ -683,14 +751,16 @@ each other both win: `advance` names the `version` it moves, `consumeChallenge` 
 once and a wrong one costs an attempt in the same `UPDATE`, `recordAttempt` reserves an attempt
 **before** a TOTP code is tested, so a burst of parallel guesses meets the ceiling instead of racing
 past it, and `recordChallenge` applies the per-flow and per-subject ceilings in the statement that
-records the send. `recordExternalResult` and `recordExternalFailure` write once and spend the
-`state` in the same statement, so a return answers once, whether it succeeded or failed; the
-returned `AuthFlow` carries the failure as `externalFailure`.
+records the send. `spendState` lets one return in, and `recordExternalResult` and
+`recordExternalFailure` write only on the `version` it answered, so a round trip that another one
+replaced leaves nothing; the returned `AuthFlow` carries the failure as `externalFailure`. The
+comment of `AuthFlow.version` in the types lists the writes that move it.
 
 **No secret is stored in clear.** The flow secret and the `state` are stored as SHA-256, the code as
 an HMAC keyed by the flow secret, which the table does not hold, and `external` (PKCE verifier,
-`nonce`, enrolment secret) is encrypted by the manager with `MFA_DB_SECRET`. The manager hands
-`external` back decrypted; the returned `AuthFlow` carries none of the hashes.
+`nonce`, enrolment secret, the hash of the return code) is encrypted by the manager with
+`MFA_DB_SECRET`. The manager hands `external` back decrypted; the returned `AuthFlow` carries none of
+the hashes of the row.
 
 **Retiring is not deleting.** `completeFlow`, `cancelFlow` and an eviction clear every secret and
 release the subject slot; the row stays until its sends leave the per-subject window, and

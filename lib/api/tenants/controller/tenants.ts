@@ -25,7 +25,7 @@ import { checkTenantPolicy, demandsEnrolment, mfaAvailable, type PolicyVerdict }
 import { checkTenantOverride } from '../../../auth/accountCreation.js'
 import { absoluteStep, isReplay } from '../../../util/mfaCounter.js'
 import { envInt } from '../../../util/env.js'
-import { passwordRefusal } from '../../../util/regexp.js'
+import { isEmail, passwordRefusal } from '../../../util/regexp.js'
 import { createUserWith } from '../../../util/userCreation.js'
 import { ENROLMENT_METHOD, floorEnrollable, isImplemented } from '../../../auth/validate.js'
 import { maskEmail, newCode } from '../../../auth/authenticators/emailOtp.js'
@@ -240,7 +240,7 @@ export async function create(req: FastifyRequest, reply: FastifyReply) {
 
   const locator = declared || locatorFor(String(data.slug))
   const admin = data.admin ?? {}
-  const refused = passwordRefusal(admin.password, 'admin.password')
+  const refused = isEmail(admin.email) ? passwordRefusal(admin.password, 'admin.password') : 'admin.email is not a valid address'
   if (refused) return reply.status(400).send(httpError(400, refused))
 
   const existing = await managerOf(req).getTenantBySlug(control(req), String(data.slug))

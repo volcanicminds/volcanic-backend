@@ -165,7 +165,7 @@ describe('manifest · the framework own routes, through the loader', () => {
   })
 
   describe('the access log is a read-only resource on each plane (T-12.32)', () => {
-    const F44 = ['id', 'occurredAt', 'scope', 'event', 'outcome', 'code', 'subjectId', 'methods', 'provider', 'flowId', 'sid', 'ip']
+    const F44 = ['id', 'occurredAt', 'scope', 'event', 'outcome', 'code', 'subjectId', 'methods', 'provider', 'flowId', 'sid', 'ip', 'impersonationId']
     const kinds = (resource: any) => resource.capabilities.map((c: any) => `${c.kind} ${c.method} ${c.path}`)
 
     it('is announced by the platform manifest at its own path, readable by the auditor', () => {

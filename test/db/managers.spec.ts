@@ -12,6 +12,7 @@ import { createTokenManager } from '../../lib/database/managers/token.js'
 import { createTrackingManager } from '../../lib/database/managers/tracking.js'
 import { createTenantManager } from '../../lib/database/managers/tenant.js'
 import { createSystemUserManager } from '../../lib/database/managers/systemUser.js'
+import { enableFactor } from '../../lib/util/mfaEnrolment.js'
 import { migratedPglite, type Migrated } from './fixtures/migrated.js'
 
 process.env.MFA_DB_SECRET = process.env.MFA_DB_SECRET || 'unit-test-secret-please-change-32xyz'
@@ -82,7 +83,7 @@ describe('database/managers (T-2.5)', () => {
 
     it('mints the confirmation token of an unconfirmed account, and spends it on confirmation', async () => {
       const pending: any = await users.createUser(tenant, { email: 'pending@acme.test', password: 'Pend-pw-123456' })
-      expect(pending.confirmationToken).toMatch(/^[0-9a-f]{32}$/)
+      expect(pending.confirmationToken).toMatch(/^\d+\.[0-9a-f]{32}$/)
 
       const found: any = await users.retrieveUserByConfirmationToken(tenant, pending.confirmationToken)
       expect(found.id).toBe(pending.id)
@@ -140,6 +141,52 @@ describe('database/managers (T-2.5)', () => {
       const stored: any = await users.retrieveUserById(tenant, created.id)
       expect(stored.mfaSecret.startsWith('v2:')).toBe(true)
       expect(await users.retrieveMfaSecret(tenant, created.id)).toBe('JBSWY3DPEHPK3PXP')
+    })
+
+    it('keeps the secret of a setup encrypted until its deadline, and closes it with the factor', async () => {
+      const open: any = await users.createUser(tenant, { email: 'setup@acme.test', password: 'Set-pw-1234567' })
+      const operator: any = await systemUsers.createSystemUser(control, { email: 'setup@system.test', password: 'Set-pw-1234567' })
+      const minutes = (n: number) => new Date(Date.now() + n * 60_000)
+
+      for (const [manager, ctx, id, read] of [
+        [users, tenant, open.id, (i: string) => users.retrieveUserById(tenant, i)],
+        [systemUsers, control, operator.id, (i: string) => systemUsers.retrieveSystemUserById(control, i)]
+      ] as [any, any, string, (id: string) => Promise<any>][]) {
+        expect(await manager.retrieveMfaEnrolment(ctx, id)).toBeNull()
+        await manager.saveMfaEnrolment(ctx, id, 'JBSWY3DPEHPK3PXP', minutes(10))
+        const { mfaEnrolment, mfaSecret } = await read(id)
+        expect(mfaEnrolment.startsWith('v2:')).toBe(true)
+        expect(mfaEnrolment).not.toContain('JBSWY3DPEHPK3PXP')
+        expect(mfaSecret).toBeNull()
+        expect(await manager.retrieveMfaEnrolment(ctx, id)).toBe('JBSWY3DPEHPK3PXP')
+
+        await manager.saveMfaEnrolment(ctx, id, 'JBSWY3DPEHPK3PXP', minutes(-1))
+        expect(await manager.retrieveMfaEnrolment(ctx, id)).toBeNull()
+
+        await manager.saveMfaEnrolment(ctx, id, 'JBSWY3DPEHPK3PXP', minutes(10))
+        await manager.saveMfaSecret(ctx, id, 'JBSWY3DPEHPK3PXP')
+        expect((await read(id)).mfaEnrolment).toBeNull()
+
+        await manager.saveMfaEnrolment(ctx, id, 'JBSWY3DPEHPK3PXP', minutes(10))
+        await manager.disableMfa(ctx, id)
+        expect((await read(id)).mfaEnrolment).toBeNull()
+      }
+    })
+
+    it('turns a factor on only for the identifier that asked, and never over another one', async () => {
+      const person: any = await users.createUser(tenant, { email: 'factor@acme.test', password: 'Fac-pw-1234567' })
+      const operator: any = await systemUsers.createSystemUser(control, { email: 'factor@system.test', password: 'Fac-pw-1234567' })
+      for (const [manager, ctx, { id, externalId }] of [[users, tenant, person], [systemUsers, control, operator]] as [any, any, any][]) {
+        const enabled = async () => (await (manager === users ? users.retrieveUserById(ctx, id) : systemUsers.retrieveSystemUserById(ctx, id)) as any).mfaEnabled
+        expect(await enableFactor(manager, ctx, { id, externalId: 'x-renewed-meanwhile' }, 'JBSWY3DPEHPK3PXP')).toBe(false)
+        expect(await enabled()).toBe(false)
+        expect(await manager.retrieveMfaSecret(ctx, id)).toBeNull()
+
+        expect(await enableFactor(manager, ctx, { id, externalId }, 'JBSWY3DPEHPK3PXP')).toBe(true)
+        expect(await enabled()).toBe(true)
+        expect(await enableFactor(manager, ctx, { id, externalId }, 'KRSXG5CTMVRXEZLU')).toBe(false)
+        expect(await manager.retrieveMfaSecret(ctx, id)).toBe('JBSWY3DPEHPK3PXP')
+      }
     })
 
     it('never lets a password through a generic update', async () => {

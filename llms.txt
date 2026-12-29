@@ -682,9 +682,10 @@ it, and either case logs a warning.
 | `JWT_REFRESH_SECRET`, `JWT_REFRESH_EXPIRES_IN` | ignored | Read only to warn at boot: the refresh credential is opaque, and its two deadlines live in the `session` row. |
 | `COOKIE_SECRET` | none | **Required in cookie mode**, the default. Signs the session cookies. Missing refuses the boot; weak refuses it in production and warns elsewhere. |
 | `COOKIE_PATH_PREFIX` | unset | The path under which a proxy publishes the API when it strips it before forwarding (`/api`, for example), so the refresh cookie is limited to the renewal route as the browser sees it, and a DPoP proof's `htu` path is read with it. |
+| `COOKIE_INSECURE` | `false` | `true` sends the session cookies without `Secure`, for a deployment served over plain HTTP on purpose. They are `Secure` by themselves unless `NODE_ENV` is `development`, `memory` or `test`. |
 | `SESSION_IDLE_TTL` | `2592000` (30 days) | Seconds without a renewal before a session ends. Wins over `options.sessions.idleTtl`. |
 | `SESSION_ABSOLUTE_TTL` | `15552000` (180 days) | Seconds a session may live, however often it renews. Wins over `options.sessions.absoluteTtl`. |
-| `SESSION_GRACE_SECONDS` | `10` | Seconds the just-rotated credential stays acceptable, for tabs that renew together; `0` means no tolerance. Wins over `options.sessions.graceSeconds`. |
+| `SESSION_GRACE_SECONDS` | `10` | Seconds after a rotation in which the session does not rotate again and the spent credential is answered with its successor, for tabs that renew together; `0` means no tolerance. Wins over `options.sessions.graceSeconds`. |
 | `AUTH_FLOW_TTL` | `600` | Seconds a login in progress lives, never extended. Positive integer; wins over `limits` of `config/authFlows.ts`, as do the three below. |
 | `AUTH_OTP_TTL` | `300` | Seconds a sent sign-in code stays valid. |
 | `AUTH_OTP_MAX_ATTEMPTS` | `5` | Wrong codes before the login in progress ends. |
@@ -694,6 +695,7 @@ it, and either case logs a warning.
 | `AUTH_REGISTER_MIN_TIME` | `1000` | Milliseconds before `POST /auth/register` answers, whatever the outcome, so a taken address and a free one take the same time. At most 10000. A registration slower than it is logged once as a warning: raise it. |
 | `STEP_UP_MAX_AGE` | `300` | Seconds within which the person must have proved to be there for a `freshAuth: true` route to answer; otherwise 403 `STEP_UP_REQUIRED`. Not an integer from 60 to 3600: the boot refuses. |
 | `RESET_PASSWORD_TOKEN_TTL` | `3600` | Seconds a `/auth/forgot-password` token stays usable. Feeds `reset_password_token_ttl`. |
+| `CONFIRMATION_TOKEN_TTL` | `86400` | Seconds a confirmation token stays usable, the first or one asked again with `/auth/resend-confirmation`. Feeds `confirmation_token_ttl`. |
 | `PASSWORD_EXPIRATION_DAYS` | unset (never) | Days after which a password must be changed; past them a password login fails with `PASSWORD_TO_BE_CHANGED`. A value that is not a positive number makes every password login fail rather than read as "never". |
 | `IMPERSONATION_TTL` | `1800` | Seconds an impersonation token lasts, capped at 14400 whatever is written. Feeds `impersonation_ttl`. |
 | `ADMIN_EMAIL` | none | Read at every boot and never at request time.² Without tenants it creates this user with the admin role, or adds the role to an existing user only while nobody holds it. With a `tenants` block it creates a platform administrator (`system:admin`), or promotes an existing system user only while no superuser that can sign in exists. Otherwise an existing row is left as it is, with a warning. **Required** while no such identity exists: without one the boot fails fast. |
@@ -703,7 +705,8 @@ it, and either case logs a warning.
 | `MFA_POLICY` | `OPTIONAL` | Policy of the deployment, and the floor under the others: `OFF` (no new enrolments; whoever has a factor keeps being asked), `OPTIONAL`, `ONE_WAY` (no self-service removal), `MANDATORY` (login forces enrolment; without an MFA manager the boot refuses). Any other value refuses the boot. Feeds `mfa_policy`. |
 | `SYSTEM_MFA_POLICY` | `MFA_POLICY` | The control plane's own policy, for the operators who administer the platform. It may only tighten `MFA_POLICY`, never loosen it; a tenant does the same in the `config` of its registry row. Feeds `system_mfa_policy`. |
 | `MFA_APP_NAME` | `VolcanicApp` | Name shown in authenticator apps. |
-| `MFA_DB_SECRET` | `JWT_SECRET` | Key the MFA secrets are encrypted with. |
+| `MFA_DB_SECRET` | `JWT_SECRET` | Key the MFA secrets and the client secrets of the identity providers are encrypted with. Missing in production, the boot logs a warning: a new `JWT_SECRET` would make them unreadable. |
+| `MFA_DB_SECRET_PREVIOUS` | unset | Comma-separated keys that only decrypt, for a change of key. A value read with one is encrypted again with the current key at that moment; remove the variable when everybody enrolled has logged in once. |
 | `MFA_ADMIN_FORCED_RESET_EMAIL`, `MFA_ADMIN_FORCED_RESET_UNTIL` | unset | Break-glass reset, at boot, of one administrator's MFA (a system user with tenants, a user without). Both are needed. `UNTIL` is an ISO date at most 10 minutes ahead: further ahead stops the boot, a past or unreadable date is ignored. |
 | **Data** | | |
 | `CONTROL_ENGINE` | `postgres` | Engine of the control plane: `postgres`, or `pglite` as a test double (1.4). Feeds `control.engine`. |
@@ -920,8 +923,9 @@ option alone, because `req.rawBody` is the name every route reads.
 
 The framework enables `@fastify/rate-limit` with `global: false`: it limits only the routes that
 declare a `rateLimit`, which every framework route taking a secret does (`AUTH_RATELIMIT_MAX` and
-`AUTH_RATELIMIT_WINDOW` tune those). The store is in process memory, so behind several instances
-each one counts on its own. A route of yours opts in with `rateLimit` beside `method` and `path`,
+`AUTH_RATELIMIT_WINDOW` tune those). A client is an IPv4 address or an IPv6 /64, unless your options
+bring a `keyGenerator`. The store is in process memory, so behind several instances each one counts
+on its own. A route of yours opts in with `rateLimit` beside `method` and `path`,
 not inside `config`; the window key is `timeWindow`, in milliseconds:
 
 ```typescript
@@ -935,8 +939,8 @@ not inside `config`; the window key is `timeWindow`, in milliseconds:
 }
 ```
 
-To limit every route instead, replace the entry. Its `options` go to `@fastify/rate-limit`
-unchanged, so the plugin's own keys and defaults apply:
+To limit every route instead, replace the entry. Its `options` go to `@fastify/rate-limit` as they
+are, with the server's `keyGenerator` when yours has none:
 
 ```typescript
 // src/config/plugins.ts
@@ -1571,10 +1575,10 @@ with the path, the manifest hash, the slot and what it replaced.
   on the server is not a backup.
 
 - **No credential leaves.** The raw dump is loaded into a scratch database, and there every
-  password becomes a value no password matches, `mfa_secret`, `mfa_type` and the reset and
-  confirmation tokens are emptied, `mfa_enabled` turns false, and `session` and `auth_flow` lose
-  their rows, with the application's own triggers off meanwhile, on export and on restore. A user's
-  `external_id` stays. The identity providers in the envelope carry no client
+  password becomes a value no password matches, `mfa_secret`, `mfa_enrolment`, `mfa_type` and the
+  reset and confirmation tokens are emptied, `mfa_enabled` turns false, and `session` and
+  `auth_flow` lose their rows, with the application's own triggers off meanwhile, on export and on
+  restore. A user's `external_id` stays. The identity providers in the envelope carry no client
   secret. Nothing the framework encrypted leaves, so no package depends on the key of the machine
   that made it for the framework's part; the application's own columns are its `pack`'s (2.8).
 - **The customer's part names nothing of the platform.** The manifest carries no tenant id, no
@@ -1945,9 +1949,9 @@ manifest is for.
   ```
 
   A table built by a factory, one per container, calls it inside the factory. On every table,
-  declared or not, `DEFAULT_SENSITIVE_FIELDS` applies (`password`, `mfaSecret`, `resetPasswordToken`,
-  `confirmationToken`). `sensitiveFields` in `QueryOptions` **adds** to the two and never takes
-  away: an empty list changes nothing.
+  declared or not, `DEFAULT_SENSITIVE_FIELDS` applies (`password`, `mfaSecret`, `mfaEnrolment`,
+  `resetPasswordToken`, `confirmationToken`). `sensitiveFields` in `QueryOptions` **adds** to the
+  two and never takes away: an empty list changes nothing.
 - **`extraWhere` is AND-ed last**, after everything the URL asked for and `_logic` included, so no
   expression a client can write reaches around a row-level-security rule.
 - **`:raw` is removed**, and so is the environment flag that gated it.
@@ -2428,6 +2432,11 @@ With `HIDE_ERROR_DETAILS` a **5xx** says nothing about its cause, a database dri
 The error handler logs each error once: a 5xx at `error`, with its stack; a 400, 404 or 422 at `info`; any
 other status below 500 at `warn`. The framework's own errors use the same shape, with a machine-readable
 `code` (`UNAUTHORIZED`, `FORBIDDEN`, `STEP_UP_REQUIRED`, and so on).
+
+The authentication hook answers 401 only for a fault of the credential: a JWT or a DPoP proof that does not
+verify, or one of its own refusals (an error with a string `authCode`). Any other error it meets, a database that
+does not answer first of all, reaches the error handler and is a 500, on a public route too: a client keeps its
+session through an outage instead of dropping it.
 
 ---
 
@@ -3036,10 +3045,19 @@ Standard JWT problem is they cannot be revoked before expiration. Volcanic solve
 3.  At login/verification, system finds user via `externalId`.
 
 **How invalidation works (Global Logout / Password Change):**
-When user changes password or clicks "Logout from all devices", `/auth/invalidate-tokens` revokes every row of
-that subject in the `session` table **first**, then regenerates their `externalId`.
+Four operations end the sessions of a user: `/auth/invalidate-tokens` ("log out from all devices"),
+`/auth/change-password`, `/auth/reset-password` and `POST /users/:id/password/reset`. Each revokes every row of
+that subject in the `session` table **first**, then regenerates their `externalId`; the identities linked at a
+provider follow the new one, and the logins and step-ups in progress end. A new password and all of this are one
+transaction (`userManager.within`; without it, the sessions end first and the password is written after).
 _Result:_ no refresh credential of that user can be spent any more, and every access token already signed
 carries an `externalId` that matches no user, so it is rejected on sight.
+
+`/auth/change-password` keeps the session it is called from and answers `{ ok, token, refreshToken }`: in bearer mode
+they are the new credentials of that session, **which replace both of the ones in use**, and the old refresh token
+renews nothing; in cookie mode both are `null` and the cookies are rewritten. Without a registry `refreshToken` is
+`null`. An impersonation has no session to keep and ends like the others. A block, on either plane, revokes every
+session as well, with the reason `blocked`: an unblock brings none of them back.
 
 The rotation of `externalId` is the emergency level, not the routine one: it is a public identifier that
 appears in responses and that integrations store. The two levels below it are `/auth/logout`, which revokes the
@@ -3050,11 +3068,11 @@ a spent credential comes back. The mechanism in full: `docs/AUTHORIZATION_V5.md`
 
 `AUTH_MODE` decides where a **session** travels; integration tokens (`/token`) always travel in the `Authorization` header.
 
-1.  **Cookie Mode** (`AUTH_MODE=COOKIE`), **the default**: login sets two `HttpOnly`, `SameSite=Strict`, signed cookies (`Secure` in production), the access token (`Path=/`) and the refresh credential (limited to the renewal route); the body carries `token: null`, `refreshToken: null`. The access cookie's `Max-Age` is read from its `exp`, the refresh cookie's from the session row's earlier deadline. Renewal: `POST /auth/refresh-token` with an empty body, answered with a new access cookie **and a new refresh cookie**, or `401 REFRESH_REQUIRED`. The platform plane has its own pair (`control_token`, `control_refresh_token`). The tenant pair is `auth_token` and `refresh_token`. A login in progress is not a session: its flow credential (`vf1.`) has its own signed cookie per plane (`auth_flow` on `/auth/flow`, `control_flow` on `/system/auth/flow`), sent only to the flow routes and never read as a session. An impersonation is a tenant session: it is written to the tenant access cookie (the tenant refresh cookie is cleared, because an impersonation does not renew), while the operator's control pair stays. The header accepts integration tokens only: a session token there is `401 CREDENTIAL_CHANNEL`. Requires `COOKIE_SECRET`; admin and API on the same site. `COOKIE_PATH_PREFIX` when a proxy strips a path prefix.
+1.  **Cookie Mode** (`AUTH_MODE=COOKIE`), **the default**: login sets two `HttpOnly`, `SameSite=Strict`, signed cookies (`Secure` unless `NODE_ENV` is `development`, `memory` or `test`, or `COOKIE_INSECURE=true`), the access token (`Path=/`) and the refresh credential (limited to the renewal route); the body carries `token: null`, `refreshToken: null`. Both cookies live as long as the session, until the row's earlier deadline, while the access token inside keeps its own `exp`: once expired it counts as no token, and a logout still reads from it which session to close. A completed login also leaves `auth_device` (`/auth`) or `control_device` (`/system/auth`), signed, 90 days: no credential, it only gives that browser its own count of wrong passwords. Renewal: `POST /auth/refresh-token` with an empty body, answered with a new access cookie **and a new refresh cookie**, or `401 REFRESH_REQUIRED`. The platform plane has its own pair (`control_token`, `control_refresh_token`). The tenant pair is `auth_token` and `refresh_token`. A login in progress is not a session: its flow credential (`vf1.`) has its own signed cookie per plane (`auth_flow` on `/auth/flow`, `control_flow` on `/system/auth/flow`), sent only to the flow routes and never read as a session. An impersonation is a tenant session: it is written to the tenant access cookie (the tenant refresh cookie is cleared, because an impersonation does not renew), while the operator's control pair stays. The header accepts integration tokens only: a session token there is `401 CREDENTIAL_CHANNEL`. Requires `COOKIE_SECRET`; admin and API on the same site. `COOKIE_PATH_PREFIX` when a proxy strips a path prefix.
 2.  **Bearer Token Mode** (`AUTH_MODE=BEARER`): tokens in the login body, `Authorization: Bearer <token>` on every request, renewal with `{ refreshToken }` alone, answered with a new `token` and a new `refreshToken` that the client must store. For mobile apps and clients without a cookie jar.
-    - **Logout**: `/auth/logout` revokes the session row and, in cookie mode, clears both cookies of the tenant plane; `/system/auth/logout` does the same on the platform.
+    - **Logout**: `/auth/logout` revokes the session row and, in cookie mode, clears both cookies of the tenant plane; `/system/auth/logout` does the same on the platform. The session is the one named by a token this server signed, expired or not; any other token closes nothing. It answers 200 in every case.
     - **Session management**: `GET /auth/sessions` lists where the caller is logged in (`sid`, `current`, the two clocks, `ip`, `userAgent`, and no secret of any kind), `DELETE /auth/sessions/:id` closes one; a session of somebody else answers **404**, exactly as one that does not exist, so a `sid` is never an oracle. Closing the current one is a logout. The platform twins are `GET`/`DELETE /system/auth/sessions[/:id]`. Without a registry both answer `404`. Expired rows are cleared by `npx volcanic sessions --purge [--tenants]` and, opportunistically, by about one renewal in fifty.
-    - The refresh credential is **opaque** (`vs1.<routing>.<sid>.<secret>`) and means a row in the `session` table: it is consumed and rotated at every renewal, a spent one presented outside `SESSION_GRACE_SECONDS` is `401 SESSION_REUSE_DETECTED` and closes the session, and without a data layer the renewal routes answer `404`. The access token lasts `1h` by default (`JWT_EXPIRES_IN`) and carries `sid`.
+    - The refresh credential is **opaque** (`vs1.<routing>.<sid>.<secret>`) and means a row in the `session` table: a renewal consumes and rotates it, once in `SESSION_GRACE_SECONDS`: every other renewal in that window gets the same new credential, so a client always stores the one it receives. A spent one presented outside the window, however many renewals ago it was spent, is `401 SESSION_REUSE_DETECTED` and closes the session, and without a data layer the renewal routes answer `404`. The access token lasts `1h` by default (`JWT_EXPIRES_IN`) and carries `sid`.
 
 ### 6.1.2 Reset tokens on login
 
@@ -3135,7 +3153,10 @@ POST /auth/flow/step  { method: 'totp', code: '123456' }  (+ flow in bearer mode
   `enrol` (`true`, then `{ secret, uri, qrCode }` after `step { method, action: 'enrol' }`) or `action`
   (`{ type: 'redirect', url }` for a provider). Codes only: the console owns the labels.
 - **Limits**: a flow lives 600 s (`AUTH_FLOW_TTL`), a code 300 s, 5 wrong codes end the flow (never lock the
-  account), 3 sends per flow and 5 per 15 minutes / 20 per day per subject across flows.
+  account), 3 sends per flow and 5 per 15 minutes / 20 per day per subject across flows, counted apart for the
+  codes asked by address and for those that follow a proven factor. Anybody who knows an address can use up the
+  first, by design: past it the answer is the same and no code is delivered, and the owner has the password, the
+  provider or the wait.
 - `GET /auth/flow/options` lists the identifiers, the provider keys of `oidc` and the account creation mode, and
   writes nothing. `POST /auth/flow/challenge` sends a code again; `POST /auth/flow/cancel` ends the flow.
 
@@ -3151,8 +3172,10 @@ tenant's registry row, each allowed only to tighten the level below:
   says; a subject with no factor enrols in TOTP inside the login (`action: 'enrol'`).
 
 `/auth/mfa/setup`, `/enable` and `/disable` (and `/system/auth/mfa/setup`, `/enable`) are account management and
-need a complete session; `enable` issues no session. An administrator, or a role holding the `users` capability,
-removes a user's factor with `POST /users/:id/mfa/reset`.
+need a complete session, proven again within `STEP_UP_MAX_AGE`; `enable` issues no session. `setup` keeps the secret
+on the server, encrypted, for ten minutes, and `enable` takes `{ token }` alone: after that it answers
+400 `MFA_SETUP_EXPIRED` and the enrolment starts again from `setup`. An administrator, or a role holding the `users`
+capability, removes a user's factor with `POST /users/:id/mfa/reset`.
 
 ### Email codes and single sign-on
 
@@ -3163,7 +3186,12 @@ removes a user's factor with `POST /users/:id/mfa/reset`.
 - **`oidc`** providers are declared per plane in `authFlows.ts` (`providers`, with `clientSecretEnv` naming the
   variable that holds the secret) or per tenant by a platform operator (`/tenants/:id/identity-providers`, secret
   stored encrypted). PKCE and `nonce` always; the return lands on `/auth/flow/return/oidc`, which issues nothing
-  and redirects 303 to the plane's `returnUrl`; the console resumes with `step { method: 'oidc' }`. Identities are
+  and redirects 303 to the plane's `returnUrl` with `#returnCode=<code>`, a one-time code in the fragment. The
+  console reads it, removes it from the address and resumes with `step { method: 'oidc', returnCode }`: without the
+  code the step is a wrong code (401 `FLOW_CODE_INVALID`), because whoever only started the flow must not receive
+  the login of the person who signed in. If the page lost it, `challenge { method: 'oidc', provider }` goes out again.
+  A return without a code is a refusal: call `step` all the same, it says which. Any authenticator of yours with a
+  `complete` gets the same check from the engine. Identities are
   linked on `(provider, issuer, subject)`, by address only where the provider opts in for listed domains, and
   created just in time only where the provider enables it (tenant plane, never `admin`). The provider's own MFA
   counts (`idp-mfa`) only where the provider is declared trusted for it.
@@ -4549,7 +4577,7 @@ without saying which container it acts on.
 
 | Manager | Interface | Source | Enables (native routes / features) | Key methods (non-exhaustive) |
 | :--- | :--- | :--- | :--- | :--- |
-| `userManager` | `UserManagement` | `@volcanicminds/backend/db`, or your own | All of `/auth/*` and `/users/*`; user resolution in `onRequest` | `retrieveUserByPassword`, `retrieveUserByExternalId`, `createUser`, `changePassword`, `forgotPassword`, `resetPassword`, `userConfirmation`, `isValidUser`, `isPasswordToBeChanged`, `blockUserById`, `saveMfaSecret`/`retrieveMfaSecret`/`enableMfa`/`disableMfa`, `recordMfaCounter` (spends a TOTP step: `true` when it wrote, `false` when that step or a later one is already spent, and the caller refuses the code), `findQuery`/`countQuery`, `isImplemented` |
+| `userManager` | `UserManagement` | `@volcanicminds/backend/db`, or your own | All of `/auth/*` and `/users/*`; user resolution in `onRequest` | `retrieveUserByPassword`, `retrieveUserByExternalId`, `createUser`, `changePassword`, `forgotPassword`, `resetPassword`, `renewConfirmationToken`, `userConfirmation`, `isValidUser`, `isPasswordToBeChanged`, `blockUserById`, `saveMfaEnrolment`/`retrieveMfaEnrolment`, `saveMfaSecret`/`retrieveMfaSecret`/`enableMfa`/`disableMfa`, `recordMfaCounter` (spends a TOTP step: `true` when it wrote, `false` when that step or a later one is already spent, and the caller refuses the code), `findQuery`/`countQuery`, `isImplemented` |
 | `tokenManager` | `TokenManagement` | `@volcanicminds/backend/db` | `/token/*` (machine-to-machine API tokens); token-subject resolution in `onRequest` | `createToken`, `retrieveTokenByExternalId`, `isValidToken`, `blockTokenById`/`unblockTokenById`, `removeTokenById`, `findQuery`/`countQuery` |
 | `trackingManager` | `TrackingManagement` | `@volcanicminds/backend/db` | The audit trail: one `change_log` table **inside each container** | `addChange`, `retrieveBy`, `sensitiveFields` |
 | `mfaManager` | `MfaManagement` | `@volcanicminds/tools` (mfa) wrapped in an adapter | TOTP setup/verify used by `/auth/mfa/*` | `generateSetup(appName, email)`, `verify(token, secret)` |
@@ -4558,7 +4586,7 @@ without saying which container it acts on.
 | `systemUserManager` | `SystemUserManagement` | `@volcanicminds/backend/db` | `/system/auth/*` and `/system/users/*`: the platform's own identities | `retrieveSystemUserByEmail`/`ByExternalId`/`ById`, `createSystemUser`, `blockSystemUser`, `retrieveMfaSecret`, `recordMfaCounter`, `findQuery`/`countQuery` |
 | `impersonationManager` | `ImpersonationManagement` | `@volcanicminds/backend/db` | `/tenants/:id/impersonate`: a **persisted, revocable** session | `open`, `retrieveImpersonation`, `end` |
 | `destructionManager` | `DestructionManagement` | `@volcanicminds/backend/db` | The two-phase destruction of a container | `openRequest`, `findLiveRequest`, `spendAttempt`, `checkCode`, `consumeRequest` |
-| `sessionManager` | `SessionManagement` | `@volcanicminds/backend/db` — or your own (Redis, say) | The session registry: renewal, rotation, reuse detection, logout. Without it there is **no renewal** | `openSession`, `findBySecret`, `rotate`, `revokeSession`, `revokeAllOfSubject`, `listOfSubject`, `purgeExpired` |
+| `sessionManager` | `SessionManagement` | `@volcanicminds/backend/db`, or your own (Redis, say) | The session registry: renewal, rotation, reuse detection, logout. Without it there is **no renewal** | `openSession`, `findBySecret`, `rotate`, `revokeSession`, `revokeAllOfSubject`, `moveSession`, `listOfSubject`, `purgeExpired` |
 
 **Gone:** `dataBaseManager`, with `synchronizeSchemas` (schemas are versioned migrations) and the
 generic `retrieveBy` over `global.entity` (there is no registry of consumer entities to resolve a
@@ -4659,7 +4687,7 @@ each becomes *functional* only when its backing manager is implemented (Part 10.
 | Auth | `POST /auth/unregister` (fresh) | any authenticated | **yes** | `userManager`; no body: it blocks the account of the caller and ends its tokens. 403 for the founder and for the last admin who can sign in |
 | Auth (flow) | `GET /auth/flow/options` · `POST /auth/flow/start` · `/flow/step` · `/flow/challenge` · `/flow/cancel` · `GET /auth/flow/return/:method` | public (flow credential) | no² | `userManager` + `authFlowManager`, and per method `mfaManager`, `challengeDeliveryManager` |
 | Auth | `GET /auth/identities` · `DELETE /auth/identities/:id` | any authenticated | **yes** | `externalIdentityManager` |
-| Auth | `POST /auth/validate-password` · `/confirm-email` · `/forgot-password` · `/reset-password` | public | no | `userManager` |
+| Auth | `POST /auth/validate-password` · `/confirm-email` · `/resend-confirmation` · `/forgot-password` · `/reset-password` | public | no | `userManager` |
 | Auth | `POST /auth/change-password` · `/invalidate-tokens` | any authenticated | **yes** | `userManager`; `sessionManager` for `/invalidate-tokens` |
 | Auth | `GET /auth/sessions` · `DELETE /auth/sessions/:id` | any authenticated | **yes** | `sessionManager`⁸ |
 | Auth | `POST /auth/logout` · `/refresh-token` | public¹ | no | `sessionManager` |
@@ -4741,7 +4769,7 @@ map; `PUT /users/me` and `POST /auth/register` never do, because a person who wr
 attributes writes their own permissions. The framework grants nothing with them: the reader
 decides (the RAG opens a context from them). Shape and limits: `docs/SCHEMA_V5.md` §2.1.
 
-**Three behaviours of `/auth` a client has to know** (see `docs/API_V5.md` §2.1):
+**Five behaviours of `/auth` a client has to know** (see `docs/API_V5.md` §2.1):
 
 - Every login failure that happens **before** a verified password answers the same
   **401 `AUTH_INVALID_CREDENTIALS`**: unknown address, wrong password, unconfirmed, blocked.
@@ -4753,6 +4781,19 @@ decides (the RAG opens a context from them). Shape and limits: `docs/SCHEMA_V5.m
   a successful registration**, and creates nothing. It is the only way not to reveal that the
   account exists. A form that showed "that email is taken" has nothing to show; the confirmation
   email is the channel that tells the real owner and does not answer to a stranger.
+- `POST /auth/resend-confirmation` with `{ email }` answers `{ ok: true }` for every address. Only an
+  account that exists, is not confirmed and is not blocked gets another token, one a minute at the
+  most, which replaces the one before. The project delivers it from `global.postAuth`, where
+  `req.confirmationToken` is set as after a registration, and mails nothing when it is not.
+- Wrong passwords slow an address down: after 5 in a row they are checked one at a time, up to 5
+  seconds apart, and with 5 requests already waiting the next one is **429 `AUTH_TOO_MANY_ATTEMPTS`**
+  with `retryAt` and `Retry-After`, on the login and on `/auth/change-password`. Show the wait and let
+  the person try again: the account is never locked. The turn goes to the client that failed least on
+  the address (hanging up while it waits counts as a failure for the order), so a stranger who keeps
+  failing waits behind the owner, and one with N clients that have not failed yet delays them by at most
+  N turns of 5 seconds (up to 1,000 clients); in cookie mode the browsers the owner has signed in from
+  share a count of their own, a way in nobody else holds up. Name your proxies in `TRUSTED_PROXIES`, or
+  everybody behind one is the same client. Details: `docs/AUTH_FLOW_V5.md` §2.2.
 - **Registration is closed by default**. Three modes: `invite` (403 `REGISTRATION_CLOSED`;
   accounts made by an administrator), `approval` (account created with `approved: false`, login
   refused until `POST /users/:id/approve`) and `open`. The platform decides the set a tenant may use
@@ -4788,15 +4829,16 @@ The env var decides where a **session** travels: `COOKIE` (the default) or `BEAR
 refuses the boot. Integration tokens (`/token`) travel in the `Authorization` header in both modes.
 
 **Cookie mode** (`AUTH_MODE=COOKIE`) is the one for browser applications, the admin included. Login
-sets two signed, `HttpOnly`, `SameSite=Strict` cookies (`Secure` when `NODE_ENV=production`): the
+sets two signed, `HttpOnly`, `SameSite=Strict` cookies (`Secure` unless `NODE_ENV` is `development`, `memory` or `test`): the
 access token on `Path=/` and the refresh credential limited to the renewal route. The body answers
 `token: null` and `refreshToken: null`, so no script of the page can read the session and an XSS
 cannot carry it away. `COOKIE_SECRET` signs them and is asserted strong at boot, and the `cookie`
-plugin must stay enabled: with it disabled in `config/plugins.ts` the boot fails. The access
-cookie's `Max-Age` is read from the token's `exp`, so `JWT_EXPIRES_IN` is the only setting; the
-refresh credential carries no `exp`, and its cookie's `Max-Age` is the earlier of the session's two
-deadlines, read from the session row, so the browser never keeps a credential the server would
-already refuse.
+plugin must stay enabled: with it disabled in `config/plugins.ts` the boot fails. Both cookies live
+until the earlier of the session's two deadlines, read from the session row. The access token inside
+the first keeps its own `exp` (`JWT_EXPIRES_IN`): once expired it counts as no token, anonymous on a
+public route and 401 elsewhere, and only the logout still reads from it which session to close. A
+token no session row backs, an impersonation or a deployment without a registry, has a cookie that
+lives as long as its `exp`.
 
 The two planes have separate cookies: `auth_token` and `refresh_token` on the tenant plane (renewal
 at `/auth/refresh-token`), `control_token` and `control_refresh_token` on the platform (renewal at
@@ -4843,9 +4885,11 @@ old one.
 
 The refresh credential is **opaque**, `vs1.<routing>.<sid>.<secret>`, and verifies nothing by
 itself: it names a row in the `session` table of the subject's container, which holds the SHA-256
-of the secret, never the secret. Every renewal writes a new secret and keeps the spent one for
-`SESSION_GRACE_SECONDS`, so two tabs renewing in the same instant are both served; the spent
-credential presented later answers `401 SESSION_REUSE_DETECTED` and the session is revoked. A
+of the secret, never the secret. A renewal writes a new secret and keeps the hash of the spent one;
+for `SESSION_GRACE_SECONDS` the session does not rotate again, and every renewal, with the spent
+credential or the new one, is answered with the new one, so any number of tabs renewing together, or
+a client whose answer was lost, end with the same credential. The spent credential presented later
+answers `401 SESSION_REUSE_DETECTED` and the session is revoked. A
 session ends by inactivity (`SESSION_IDLE_TTL`) or at its absolute lifetime
 (`SESSION_ABSOLUTE_TTL`), whichever comes first.
 
@@ -4946,8 +4990,8 @@ UI. The full contract lives in the admin repo (`MANIFEST_DESIGN.md` + `manifest.
 - **`global.routes`** holds the mounted routes (`ConfiguredRoute[]`) for introspection — populated by the router on
   every boot.
 - **Sensitive policy** (always applied): `password` is write-only (in create/update bodies, never in read/list);
-  `token` / `externalId` / `mfaSecret` / `refreshToken` / `resetPasswordToken` / `confirmationToken` are always
-  excluded.
+  `token` / `externalId` / `mfaSecret` / `mfaEnrolment` / `refreshToken` / `resetPasswordToken` /
+  `confirmationToken` are always excluded.
 - **Snapshot for CI.** `MANIFEST_DUMP=<path>` writes the manifest to a file after boot; add `MANIFEST_DUMP_EXIT=true`
   to skip `listen()` and exit (a pure dump command, so the admin build is decoupled from a live backend).
   `MANIFEST_DUMP_PLANE=control` writes the platform console's manifest instead of the tenant one.

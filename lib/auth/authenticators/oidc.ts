@@ -19,8 +19,9 @@ import { resolveExternal } from '../external.js'
 // row and answers the `state` that carries the routing. `complete` receives the browser's return on
 // `/auth/flow/return/oidc`: it exchanges the code with the three checks (state, verifier, nonce),
 // validates the ID token, and leaves the claims in the row; it issues nothing. `verify`, on the next
-// step, cashes those claims with the flow credential that only the browser that started holds, and
-// resolves who they are here. A login CSRF therefore lands in the attacker's own row.
+// step, resolves who those claims are here. The three checks tie the provider's answer to the flow,
+// not to a browser: that the step comes from the browser that signed in is the engine's to ask, of
+// every method with a return (`claimReturn` in `../engine.ts`), before `verify` runs.
 //
 // `openid-client` is an optional peer, loaded on first use: a deployment that never lists
 // `oidc` never loads it, and one that lists it without installing it is refused at boot. Its types
@@ -165,9 +166,12 @@ async function initiate(ctx: AuthContext, input: AuthInput): Promise<AuthResult>
 async function complete(ctx: AuthContext, input: AuthReturnInput): Promise<AuthResult> {
   const external = ctx.flow?.external
   if (!external?.provider || !external.codeVerifier || !external.nonce) return fail('IDP_RETURN_INVALID')
-  // The person declined, or the provider refused: its words go to the log, never to the client.
+  // The person declined, or the provider refused: its code goes to the log, never to the client. The
+  // address of the return is public, so what is not shaped like a code of the protocol stays out:
+  // anybody could write lines of this log through it.
   if (input.error) {
-    if (log.w) log.warn(`OIDC return refused by provider ${external.provider}: ${input.error}`)
+    const said = /^[A-Za-z0-9_.-]{1,64}$/.test(String(input.error)) ? input.error : 'unreadable_error'
+    if (log.w) log.warn(`OIDC return refused by provider ${external.provider}: ${said}`)
     return fail('IDP_DENIED')
   }
   const provider = await providerOf(ctx, external.provider)

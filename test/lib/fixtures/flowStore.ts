@@ -1,9 +1,9 @@
 import crypto from 'crypto'
-import type { AuthFlow, AuthFlowExternal, AuthFlowManagement, ExternalAuthFailure, ExternalAuthResult } from '../../../types/global.js'
+import type { AuthFlow, AuthFlowExternal, AuthFlowManagement, ExternalAuthFailure, ExternalAuthResult, SubjectWindow } from '../../../types/global.js'
 
 //
 // An in-memory flow store with the semantics of the real one (lib/database/managers/authFlow.ts):
-// hashed secrets, one proven flow per subject, `version` moved only by `advance` and retirement,
+// hashed secrets, one proven flow per subject, `version` moved by the writes its contract lists,
 // retirement instead of deletion, the attempts ceiling shared by codes and reservations. The SQL
 // is exercised on real engines in test/db/authFlow.spec.ts; this is what the engine and the routes
 // run on in memory.
@@ -15,13 +15,15 @@ export interface FakeFlowRow extends AuthFlow {
   secretHash: string
   stateHash: string | null
   challengeHash: string | null
+  lastAttemptAt: Date | null
 }
 
 export function fakeFlowStore() {
   const rows = new Map<string, FakeFlowRow>()
   const live = (row: FakeFlowRow | undefined, now = new Date()) => !!row && row.secretHash !== '' && new Date(row.expiresAt) > now
   const view = (row: FakeFlowRow): AuthFlow => {
-    const { secretHash, stateHash, challengeHash, ...flow } = row
+    const { secretHash, stateHash, challengeHash, lastAttemptAt, ...flow } = row
+    void lastAttemptAt
     void secretHash
     void stateHash
     void challengeHash
@@ -43,6 +45,22 @@ export function fakeFlowStore() {
   const mine = (flowId: string, secret: string) => {
     const row = rows.get(flowId)
     return row && row.secretHash === hash(secret) && live(row) ? row : undefined
+  }
+  const ofSubject = (subjectId: string, scope: string) =>
+    [...rows.values()].filter((r) => r.scope === scope && (r.subjectId === subjectId || r.candidateSubjectId === subjectId))
+  /** When a full window of the subject's attempts has room again, or null: the first to leave is the oldest row. */
+  const blockedUntil = (row: FakeFlowRow | undefined, windows: ReadonlyArray<SubjectWindow> = []): Date | null => {
+    if (!row?.subjectId) return null
+    let latest: Date | null = null
+    for (const { max, windowSeconds } of windows) {
+      const since = new Date(Date.now() - windowSeconds * 1000)
+      const counted = ofSubject(row.subjectId, row.scope).filter((r) => r.lastAttemptAt && r.lastAttemptAt > since)
+      if (counted.reduce((sum, r) => sum + r.challengeAttempts, 0) < max) continue
+      const oldest = Math.min(...counted.map((r) => (r.lastAttemptAt as Date).getTime()))
+      const free = new Date(oldest + windowSeconds * 1000)
+      if (!latest || free > latest) latest = free
+    }
+    return latest
   }
 
   const manager: AuthFlowManagement = {
@@ -77,7 +95,8 @@ export function fakeFlowStore() {
         expiresAt: new Date(data.expiresAt),
         secretHash: hash(data.secret),
         stateHash: null,
-        challengeHash: null
+        challengeHash: null,
+        lastAttemptAt: null
       }
       rows.set(row.flowId, row)
       return view(row)
@@ -89,9 +108,12 @@ export function fakeFlowStore() {
       return new Date(row.expiresAt) > new Date() ? { outcome: 'current', flow: view(row) } : { outcome: 'expired', flow: view(row) }
     },
 
-    async findByState(_ctx, state) {
-      const row = [...rows.values()].find((r) => r.stateHash === hash(state))
-      return row && live(row) ? view(row) : null
+    async spendState(_ctx, state, scope) {
+      const row = [...rows.values()].find((r) => r.stateHash === hash(state) && r.scope === scope)
+      if (!row || !live(row)) return null
+      row.stateHash = null
+      row.version += 1
+      return view(row)
     },
 
     async advance(_ctx, flowId, version, patch) {
@@ -103,6 +125,8 @@ export function fakeFlowStore() {
       if (patch.flowName !== undefined) row.flowName = patch.flowName
       if (patch.stageIndex !== undefined) row.stageIndex = patch.stageIndex
       if (patch.satisfied !== undefined) row.satisfied = [...patch.satisfied]
+      if (patch.refundAttempt) row.challengeAttempts = Math.max(row.challengeAttempts - 1, 0)
+      if (patch.external !== undefined) row.external = structuredClone(patch.external)
       row.version += 1
       return view(row)
     },
@@ -120,6 +144,8 @@ export function fakeFlowStore() {
 
     async consumeChallenge(_ctx, flowId, data) {
       const row = mine(flowId, data.secret)
+      const met = blockedUntil(row, data.perSubject)
+      if (met) return { outcome: 'exhausted', retryAt: met, reached: false }
       if (!row || !row.challengeHash || !(new Date(row.challengeExpiresAt as Date) > new Date())) return { outcome: 'expired' }
       if (row.challengeAttempts >= data.maxAttempts) return { outcome: 'exhausted' }
       if (row.challengeHash === mac(data.secret, data.code)) {
@@ -128,45 +154,62 @@ export function fakeFlowStore() {
         return { outcome: 'ok' }
       }
       row.challengeAttempts += 1
+      if (data.perSubject) row.lastAttemptAt = new Date()
+      const until = blockedUntil(row, data.perSubject)
+      if (until) return { outcome: 'exhausted', retryAt: until, reached: true }
       const remaining = data.maxAttempts - row.challengeAttempts
       return remaining > 0 ? { outcome: 'invalid', remaining } : { outcome: 'exhausted' }
     },
 
     async recordAttempt(_ctx, flowId, data) {
       const row = mine(flowId, data.secret)
+      const met = blockedUntil(row, data.perSubject)
+      if (met) return { outcome: 'exhausted', retryAt: met }
       if (!row || row.challengeAttempts >= data.maxAttempts) return { outcome: 'exhausted' }
       row.challengeAttempts += 1
-      return { outcome: 'counted', remaining: data.maxAttempts - row.challengeAttempts }
+      if (data.perSubject) row.lastAttemptAt = new Date()
+      const until = blockedUntil(row, data.perSubject)
+      return { outcome: 'counted', remaining: data.maxAttempts - row.challengeAttempts, ...(until ? { blockedUntil: until } : {}) }
     },
 
     async bindExternal(_ctx, flowId, data: { state?: string | null; external: AuthFlowExternal }) {
       const row = rows.get(flowId)
-      if (!live(row)) return false
+      if (!live(row)) return null
       row!.external = structuredClone(data.external)
-      if (data.state !== undefined) row!.stateHash = data.state === null ? null : hash(data.state)
-      return true
+      row!.version += 1
+      if (data.state !== undefined) {
+        row!.stateHash = data.state === null ? null : hash(data.state)
+        row!.externalResult = null
+        row!.externalFailure = null
+      }
+      return view(row!)
     },
 
-    async recordExternalResult(_ctx, flowId, result: ExternalAuthResult) {
+    async recordExternalResult(_ctx, flowId, version, result: ExternalAuthResult, external: AuthFlowExternal) {
       const row = rows.get(flowId)
-      if (!live(row) || row!.externalResult || row!.externalFailure) return false
+      if (!live(row) || row!.version !== version || row!.externalResult || row!.externalFailure) return false
       row!.externalResult = structuredClone(result)
-      row!.stateHash = null
+      row!.external = structuredClone(external)
+      row!.version += 1
       return true
     },
 
-    async recordExternalFailure(_ctx, flowId, failure: ExternalAuthFailure) {
+    async recordExternalFailure(_ctx, flowId, version, failure: ExternalAuthFailure) {
       const row = rows.get(flowId)
-      if (!live(row) || row!.externalResult || row!.externalFailure) return false
+      if (!live(row) || row!.version !== version || row!.externalResult || row!.externalFailure) return false
       row!.externalFailure = { method: failure.method, code: failure.code }
-      row!.stateHash = null
+      row!.version += 1
       return true
     },
 
-    async completeFlow(_ctx, flowId) {
+    async completeFlow(_ctx, flowId, options = {}) {
       const row = rows.get(flowId)
       if (!row || row.secretHash === '') return false
       retire(row)
+      if (options.forgiveSeconds && row.candidateSubjectId) {
+        const edge = new Date(Date.now() - options.forgiveSeconds * 1000)
+        for (const other of ofSubject(row.candidateSubjectId, row.scope)) if (other.lastAttemptAt && other.lastAttemptAt > edge) other.lastAttemptAt = edge
+      }
       return true
     },
 

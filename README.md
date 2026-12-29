@@ -138,9 +138,11 @@ export function sayHello(req: FastifyRequest, reply: FastifyReply) {
 }
 ```
 
-The `.env` needs two signing secrets of at least 32 characters, and the database:
+The `.env` needs two signing secrets of at least 32 characters, the database, and the name of the environment:
+outside `development` the session cookies are sent over HTTPS only.
 
 ```sh
+NODE_ENV=development
 JWT_SECRET=...
 COOKIE_SECRET=...
 DATABASE_URL=postgres://user:password@localhost:5432/app   # or CONTROL_ENGINE=pglite

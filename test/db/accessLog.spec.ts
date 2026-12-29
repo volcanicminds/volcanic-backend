@@ -7,7 +7,8 @@ import { expect } from 'expect'
 import { eq } from 'drizzle-orm'
 import type { AccessLogEntry } from '../../types/global.js'
 import { createAccessLogManager, truncateIp } from '../../lib/database/managers/accessLog.js'
-import { column } from '../../lib/database/managers/runtime.js'
+import { column, table } from '../../lib/database/managers/runtime.js'
+import { recordAccess } from '../../lib/util/accessLog.js'
 import { DATABASE_URL, migratedPglite, migratedPostgres, type Migrated } from './fixtures/migrated.js'
 
 ;(global as unknown as { log: object }).log = {}
@@ -63,6 +64,15 @@ function behaviours(name: string, open: () => Promise<Migrated>) {
       expect(row).toMatchObject({ event: 'login.failed', outcome: 'failure', scope: 'tenant', ip: '203.0.113.0', methods: ['password'] })
       expect(row.id).toBeTruthy()
       expect(row.occurredAt).toBeTruthy()
+    })
+
+    it('names the impersonation a request ran under, and none where the subject acted', async () => {
+      const request = (impersonation?: { id: string }) => ({ ip: '203.0.113.77', server: { accessLogManager: accessLog }, impersonation }) as any
+      await recordAccess(request({ id: 'impersonation-1' }), db.tenant, { ...entry, subjectId: 'impersonated' })
+      await recordAccess(request(), db.tenant, { ...entry, subjectId: 'alone' })
+      const rows: any[] = await db.raw.db.select().from(table(db.raw, 'accessLog'))
+      const actorOf = (subjectId: string) => rows.filter((row) => row.subjectId === subjectId).map((row) => row.impersonationId)
+      expect([actorOf('impersonated'), actorOf('alone')]).toEqual([['impersonation-1'], [null]])
     })
 
     it('drops the address entirely with ACCESS_LOG_IP=none', async () => {

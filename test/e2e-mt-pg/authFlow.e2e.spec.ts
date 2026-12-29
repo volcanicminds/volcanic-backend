@@ -68,6 +68,9 @@ describe('The login flow across containers on real Postgres (T-12.39)', function
     await teardown()
   })
 
+  /** The one-time code the return leaves in the fragment of the address it redirects to. */
+  const returnCodeOf = (back: { headers: Record<string, unknown> }) => String(back.headers.location).split('#returnCode=')[1]
+
   /** Starts an OIDC login on `slug` and plays the browser at the provider: the flow credential and the return. */
   async function toProvider(slug: string, idp: ReturnType<typeof fakeIdp>, email: string) {
     const started = await flowStart(slug, { method: 'oidc', provider: 'sso' })
@@ -99,7 +102,8 @@ describe('The login flow across containers on real Postgres (T-12.39)', function
 
   it("refuses acme's flow credential presented as globex, and the flow survives for acme", async () => {
     const { flow, code, state } = await toProvider(ACME.slug, acmeIdp, ACME.adminEmail)
-    const step = (slug: string) => inject({ method: 'POST', url: '/auth/flow/step', headers: { [HEADER]: slug }, payload: { flow, method: 'oidc' } })
+    const step = (slug: string, payload = {}) =>
+      inject({ method: 'POST', url: '/auth/flow/step', headers: { [HEADER]: slug }, payload: { flow, method: 'oidc', ...payload } })
 
     const crossed = await step(GLOBEX.slug)
     expect(crossed.statusCode).toBe(403)
@@ -108,8 +112,8 @@ describe('The login flow across containers on real Postgres (T-12.39)', function
     // Still acme's, and still waiting for its provider: the refusal cost the honest flow nothing.
     const waiting = await step(ACME.slug)
     expect([waiting.statusCode, body(waiting).code]).toEqual([409, 'IDP_RETURN_PENDING'])
-    await inject({ method: 'GET', url: `/auth/flow/return/oidc?code=${code}&state=${encodeURIComponent(state)}` })
-    const done = await step(ACME.slug)
+    const back = await inject({ method: 'GET', url: `/auth/flow/return/oidc?code=${code}&state=${encodeURIComponent(state)}` })
+    const done = await step(ACME.slug, { returnCode: returnCodeOf(back) })
     expect([done.statusCode, body(done).email]).toEqual([200, ACME.adminEmail])
   })
 
@@ -133,7 +137,8 @@ describe('The login flow across containers on real Postgres (T-12.39)', function
       // The navigation back carries no header: the state alone names the container.
       const back = await inject({ method: 'GET', url: `/auth/flow/return/oidc?code=${code}&state=${encodeURIComponent(state)}` })
       expect(back.statusCode).toBe(303)
-      const done = await inject({ method: 'POST', url: '/auth/flow/step', headers: { [HEADER]: t.slug }, payload: { flow, method: 'oidc' } })
+      const payload = { flow, method: 'oidc', returnCode: returnCodeOf(back) }
+      const done = await inject({ method: 'POST', url: '/auth/flow/step', headers: { [HEADER]: t.slug }, payload })
       expect(done.statusCode).toBe(200)
       expect(body(done).email).toBe(t.adminEmail)
 

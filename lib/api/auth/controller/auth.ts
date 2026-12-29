@@ -3,52 +3,36 @@ import { FastifyReply, FastifyRequest } from 'fastify'
 import { isEmail, passwordRefusal } from '../../../util/regexp.js'
 import { normalizeEmail } from '../../../util/email.js'
 import { accountActRefusal } from '../../../util/authz.js'
-import { allowsEnrolment, allowsSelfDisable, mfaAvailable, tenantPolicy } from '../../../util/mfaPolicy.js'
+import { enableFactor } from '../../../util/mfaEnrolment.js'
+import { allowsEnrolment, allowsSelfDisable, mfaAvailable, setupDeadline, setupExpired, tenantPolicy } from '../../../util/mfaPolicy.js'
 import { httpError } from '../../../util/httpError.js'
 import { dataContext, isTenancyEnabled } from '../../../util/tenancy.js'
-import { uuidv7 } from '../../../util/uuid.js'
 import { EMAIL_ALREADY_REGISTERED, LAST_ROLE_HOLDER } from '../../../config/constants.js'
 import { authRegisterBodySchema } from '../../../schemas/auth.js'
 import { createUserWith, projectFields } from '../../../util/userCreation.js'
 import { envInt } from '../../../util/env.js'
-import { clearSessionCookies, sessionTokenOf } from '../../../util/credential.js'
+import { accessTokenOf, clearSessionCookies, deliverSession, reissueAccess, sessionClaimsOf } from '../../../util/credential.js'
+import { logoutSession } from '../../../util/logout.js'
+import { clientGone } from '../../../util/clientGone.js'
+import { clientKey } from '../../../util/clientKey.js'
+import { isKnownDevice, rememberDevice } from '../../../util/knownDevice.js'
+import { confirmationTokenTtl, isMailedTokenExpired, resetPasswordTokenTtl } from '../../../util/mailedToken.js'
+import { passwordPace, retryAfterSeconds } from '../../../util/passwordPace.js'
 import { renew } from '../../../util/renewal.js'
 import { recordTenantAccess } from '../../../util/accessLog.js'
-import { CONTROL_ROUTING, sessionRegistryEnabled } from '../../../util/session.js'
+import {
+  CONTROL_ROUTING,
+  composeRefreshCredential,
+  endSessions,
+  sessionRegistryEnabled,
+  signOutAccount,
+  tenantRouting
+} from '../../../util/session.js'
 import { mayLogIn } from '../../../auth/subjects.js'
 import { accountCreationOf } from '../../../auth/accountCreation.js'
 import type { ControlHandle } from '../../../../types/global.js'
 // The delta-to-step conversion, one rule in one place, shared with the control plane.
 import { absoluteStep as evaluateMfaResult } from '../../../util/mfaCounter.js'
-
-const DEFAULT_RESET_PASSWORD_TOKEN_TTL = 3600
-
-/** Reset-token TTL in seconds, applied when /auth/forgot-password mints the token. */
-export function resetPasswordTokenTtl(): number {
-  return Number(global.config?.options?.reset_password_token_ttl) || DEFAULT_RESET_PASSWORD_TOKEN_TTL
-}
-
-/** The session the access token of this request belongs to, when it carries one. */
-function currentSid(req: FastifyRequest): string | undefined {
-  const raw = sessionTokenOf(req, 'tenant')
-  if (!raw) return undefined
-  const claims = req.server.jwt.decode(raw) as { sid?: string } | null
-  return typeof claims?.sid === 'string' ? claims.sid : undefined
-}
-
-/**
- * True when a reset token is past the deadline it carries in its own
- * `<epochSeconds>.<random>` prefix (see `userManager.forgotPassword`, which
- * explains why the deadline is not read back from the DB).
- *
- * Fails closed: a token without a parsable epoch counts as expired. Tampering is
- * a non-issue — the token is the lookup key, so an edited epoch matches no row.
- */
-function isResetTokenExpired(code: string): boolean {
-  const expiresAt = Number(String(code ?? '').split('.')[0])
-  if (!Number.isFinite(expiresAt)) return true
-  return Date.now() / 1000 > expiresAt
-}
 
 const REGISTER_MIN_TIME_DEFAULT = 1000
 let registerOverrunWarned = false
@@ -145,10 +129,8 @@ async function registerOnce(req: FastifyRequest, reply: FastifyReply) {
 
     // An address that is already registered gets the answer a new one gets.
     // Anything else — a different status, a different body, a different latency — walks a
-    // list of addresses and learns which of them have accounts here. Nothing is created; the
-    // identifiers below are minted for this response alone and are stored nowhere, in the
-    // same v7 shape the database mints so the version nibble does not answer the question
-    // either.
+    // list of addresses and learns which of them have accounts here. Nothing is created: the
+    // identifiers are the ones the account would have had, which the error carries.
     if (log.w) log.warn(`Registration refused (AUTH_EMAIL_TAKEN) for ${data.email}`)
     // Under `approval` a real registration writes an access row; this one writes its refusal, so
     // the two paths still touch the database the same number of times.
@@ -156,8 +138,8 @@ async function registerOnce(req: FastifyRequest, reply: FastifyReply) {
       await recordTenantAccess(req, { event: 'account.pending', outcome: 'failure', code: 'AUTH_EMAIL_TAKEN', methods: ['password'] })
     }
     return {
-      id: uuidv7(),
-      externalId: uuidv7(),
+      id: err.id,
+      externalId: err.externalId,
       username: data.username ?? null,
       email: normalizeEmail(data.email),
       roles: data.roles
@@ -201,8 +183,8 @@ export async function unregister(req: FastifyRequest, reply: FastifyReply) {
   try {
     await users.keepingLastHolder(dataContext(req), user.id, roles.admin.code, async (tx) => {
       await users.blockUserById(tx, user.id, 'unregistered by the user')
-      // An unblock brings the account back, not the tokens signed before.
-      await users.resetExternalId(tx, user.id)
+      // An unblock brings the account back, not the sessions and tokens of before.
+      await signOutAccount(req, 'tenant', tx, user, 'blocked')
     })
   } catch (err: any) {
     if (err?.code !== LAST_ROLE_HOLDER) throw err
@@ -228,6 +210,13 @@ export async function validatePassword(req: FastifyRequest, reply: FastifyReply)
   return { ok: true }
 }
 
+/**
+ * Every other session of the account ends with the old password. The one that changed it goes on with
+ * new credentials: `token` and `refreshToken` in bearer mode, null in cookie mode, where the cookies
+ * are rewritten, and null with the cookies cleared when there is no session to carry on. Whoever
+ * holds a copy of the refresh credential of before holds nothing. An impersonation is not the
+ * person's own session and ends like the others.
+ */
 export async function changePassword(req: FastifyRequest, reply: FastifyReply) {
   if (!req.server['userManager'].isImplemented()) {
     throw new Error('Not implemented')
@@ -253,7 +242,26 @@ export async function changePassword(req: FastifyRequest, reply: FastifyReply) {
     return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'Repeated new password not match' })
   }
 
-  const user = await req.server['userManager'].retrieveUserByPassword(dataContext(req), email, oldPassword)
+  // At the pace of a login: a session somebody else got hold of is no place to guess its password from.
+  const answer = await passwordPace.run(
+    {
+      plane: 'tenant',
+      tenantId: req.tenantInfo?.id ?? null,
+      email,
+      client: clientKey(req.ip),
+      device: isKnownDevice(req, 'tenant', email),
+      gone: clientGone(reply)
+    },
+    () => req.server['userManager'].retrieveUserByPassword(dataContext(req), email, oldPassword),
+    (found) => !found
+  )
+  if (answer.paced) {
+    const { retryAt } = answer
+    reply.header('retry-after', retryAfterSeconds(retryAt))
+    const refusal = httpError(429, 'Too many passwords are waiting on this address', 'AUTH_TOO_MANY_ATTEMPTS')
+    return reply.status(429).send({ ...refusal, retryAt: retryAt.toISOString() })
+  }
+  const user = answer.result
   const isValid = await req.server['userManager'].isValidUser(user)
 
   // A blocked account answers as a wrong secret does: telling the two apart tells whoever holds
@@ -262,7 +270,30 @@ export async function changePassword(req: FastifyRequest, reply: FastifyReply) {
     return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'Wrong credentials' })
   }
 
-  return { ok: await req.server['userManager'].changePassword(dataContext(req), email, newPassword1, oldPassword) }
+  const claims = sessionClaimsOf(req, 'tenant')
+  const own = claims && !claims.imp && claims.sub === _user.externalId ? claims : null
+  const ended = await endSessions(req, user, 'password changed', {
+    keepSid: own?.sid,
+    change: (tx) => req.server['userManager'].changePassword(tx, email, newPassword1, oldPassword)
+  })
+  // Another password or a block landed while this one was being hashed: the old one is wrong.
+  if (!ended) {
+    return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'Wrong credentials' })
+  }
+
+  const { externalId, kept } = ended
+  const identity = { sub: externalId, tid: req.tenantInfo?.id }
+  if (kept) {
+    const token = await accessTokenOf(reply, identity, kept.session)
+    const refreshToken = composeRefreshCredential(tenantRouting(req), kept.session.sid, kept.secret).raw
+    return { ok: true, ...deliverSession(reply, 'tenant', { token, refreshToken }, kept.session) }
+  }
+  // Without a registry the token names no session, and the proof is read from the token itself.
+  if (own && !own.sid) {
+    return { ok: true, token: await reissueAccess(reply, 'tenant', identity, { authenticatedAt: own.authenticatedAt }), refreshToken: null }
+  }
+  clearSessionCookies(reply, 'tenant')
+  return { ok: true, token: null, refreshToken: null }
 }
 
 export async function forgotPassword(req: FastifyRequest, reply: FastifyReply) {
@@ -290,7 +321,9 @@ export async function forgotPassword(req: FastifyRequest, reply: FastifyReply) {
   // trigger the reset flow when the user exists, is valid and not blocked.
   // (A residual timing side-channel remains since the valid path does a DB write.)
   if (isValid && !user?.blocked) {
-    const updated = await req.server['userManager'].forgotPassword(dataContext(req), user.email, resetPasswordTokenTtl())
+    // Spaced, because anybody can ask: a stranger who repeats the request would otherwise replace the
+    // token of the link in the owner's mailbox before it is opened.
+    const updated = await req.server['userManager'].forgotPassword(dataContext(req), user.email, resetPasswordTokenTtl(), { spaced: true })
     // The token never reaches the response: it is handed to the
     // `global.postForgotPassword` middleware, which the consumer implements to
     // deliver it (the core has no mailer and cannot know the frontend URL).
@@ -319,7 +352,39 @@ export async function confirmEmail(req: FastifyRequest, reply: FastifyReply) {
     return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'Wrong credentials' })
   }
 
-  return { ok: await req.server['userManager'].userConfirmation(dataContext(req), user) }
+  if (isMailedTokenExpired(code)) {
+    return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'Confirmation token expired' })
+  }
+
+  // Of two requests with one token the first spends it, and the second holds nothing.
+  if (!(await req.server['userManager'].userConfirmation(dataContext(req), user, code))) {
+    return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'Wrong credentials' })
+  }
+  return { ok: true }
+}
+
+/**
+ * Another confirmation token, for the person whose first one ran out or never arrived.
+ *
+ * The answer says nothing about the address: whether it has no account, a confirmed or a blocked
+ * one, or a token less than a minute old, is known to the server alone. As with `forgotPassword`,
+ * the account that gets a token costs one write more.
+ */
+export async function resendConfirmation(req: FastifyRequest, reply: FastifyReply) {
+  const { email } = req.data()
+  const users = req.server['userManager']
+
+  if (!users.isImplemented()) {
+    throw new Error('Not implemented')
+  }
+
+  if (!isEmail(email)) {
+    return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'Email not valid' })
+  }
+
+  // Delivered by `global.postAuth`, as the token of a registration is.
+  req.confirmationToken = (await users.renewConfirmationToken(dataContext(req), email, confirmationTokenTtl())) ?? undefined
+  return { ok: true }
 }
 
 export async function resetPassword(req: FastifyRequest, reply: FastifyReply) {
@@ -349,32 +414,26 @@ export async function resetPassword(req: FastifyRequest, reply: FastifyReply) {
 
   // Distinct message on purpose: the caller already holds a token that matched a
   // row, so telling them it aged out reveals nothing and lets the UI offer a new link.
-  if (isResetTokenExpired(code)) {
+  if (isMailedTokenExpired(code)) {
     return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'Reset token expired' })
   }
 
-  return { ok: await req.server['userManager'].resetPassword(dataContext(req), user, newPassword1) }
+  // Whoever made the person reset the password may be signed in with the old one. Of two requests
+  // with one token the first spends it, and the second holds nothing.
+  const ended = await endSessions(req, user, 'password reset', {
+    change: (tx) => req.server['userManager'].resetPassword(tx, user, newPassword1, code)
+  })
+  if (!ended) {
+    return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'Wrong credentials' })
+  }
+  // The token came by mail to this address, so the browser that spent it is its owner's.
+  rememberDevice(reply, 'tenant', user.email)
+  return { ok: true }
 }
 
-/**
- * Ends the session, instead of only forgetting it.
- *
- * Clearing the browser's cookies alone is not a logout: anyone holding a copy of the refresh
- * cookie keeps renewing afterwards, because nothing on the server has changed. The row is
- * revoked first, and the cookies go after: the user's belief and the server's state describe
- * the same thing.
- */
+/** Ends the session of the caller, the same code as the platform's (lib/util/logout.ts). */
 export async function logout(req: FastifyRequest, reply: FastifyReply) {
-  const manager = req.server['sessionManager']
-  const sid = currentSid(req)
-  if (sid && sessionRegistryEnabled(manager)) {
-    await manager.revokeSession(dataContext(req), sid, 'logout')
-  }
-  // Only a logout that names a session is an access worth a row: an anonymous call to this route
-  // ends nothing, and writing it would let anybody fill the table.
-  if (sid) await recordTenantAccess(req, { event: 'logout', outcome: 'success', subjectId: req.user?.externalId ?? null, sid })
-  clearSessionCookies(reply, 'tenant')
-  return { ok: true }
+  return logoutSession(req, reply, 'tenant', () => dataContext(req))
 }
 
 /**
@@ -418,23 +477,9 @@ export async function invalidateTokens(req: FastifyRequest, reply: FastifyReply)
     return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'User not linked' })
   }
 
-  // Two levels, and they are not the same act. The sessions are closed first, by name, so
-  // the registry says when each one ended and why; then the identity is rotated, which is the
-  // hammer that also kills every access token already signed for the old `externalId`.
-  //
-  // The order matters: after the rotation the rows would be keyed to an `externalId` nobody
-  // carries any more, and they would sit there live until their own expiry.
-  const sessions = req.server['sessionManager']
-  if (req.user.externalId && sessionRegistryEnabled(sessions)) {
-    await sessions.revokeAllOfSubject(dataContext(req), req.user.externalId, 'tokens invalidated by the user')
-  }
-  // Written under the identifier being retired, which is the one every earlier row of this
-  // subject carries: the next rows will carry the new one.
-  await recordTenantAccess(req, { event: 'tokens.invalidated', outcome: 'success', subjectId: req.user.externalId ?? null })
-
-  const externalId = await req.server['userManager'].resetExternalId(dataContext(req), req.user.id)
+  const ended = await endSessions(req, req.user, 'tokens invalidated by the user')
   clearSessionCookies(reply, 'tenant')
-  return { ok: Boolean(externalId) }
+  return { ok: Boolean(ended?.externalId) }
 }
 
 /**
@@ -454,7 +499,7 @@ export async function listSessions(req: FastifyRequest, reply: FastifyReply) {
     return reply.status(401).send(httpError(401, 'Unauthorized', 'UNAUTHORIZED'))
   }
 
-  const sid = currentSid(req)
+  const sid = sessionClaimsOf(req, 'tenant')?.sid
   const rows = await sessions.listOfSubject(dataContext(req), req.user.externalId)
   return rows.map((row) => ({
     sid: row.sid,
@@ -496,7 +541,7 @@ export async function revokeSession(req: FastifyRequest, reply: FastifyReply) {
   await sessions.revokeSession(ctx, sid, 'closed by the user')
   await recordTenantAccess(req, { event: 'session.revoked', outcome: 'success', subjectId: req.user.externalId, sid })
   // Closing the session you are speaking from is a logout, so it has to look like one here too.
-  if (sid === currentSid(req)) clearSessionCookies(reply, 'tenant')
+  if (sid === sessionClaimsOf(req, 'tenant')?.sid) clearSessionCookies(reply, 'tenant')
   return { ok: true }
 }
 
@@ -523,6 +568,7 @@ export async function mfaSetup(req: FastifyRequest, reply: FastifyReply) {
     // Use mfaManager (injected) for logic
     const appName = process.env.MFA_APP_NAME || 'VolcanicApp'
     const setupData = await req.server['mfaManager'].generateSetup(appName, user.email)
+    await req.server['userManager'].saveMfaEnrolment(dataContext(req), user.id, setupData.secret, setupDeadline())
     return setupData
   } catch (error: any) {
     req.log.error({ err: error }, 'MFA Setup failed')
@@ -530,12 +576,16 @@ export async function mfaSetup(req: FastifyRequest, reply: FastifyReply) {
   }
 }
 
+/**
+ * The body carries the code alone. The secret is the one the setup left on the server: taken from
+ * the request, it would let whoever holds the session enrol a factor of their own choosing.
+ */
 export async function mfaEnable(req: FastifyRequest, reply: FastifyReply) {
   const user = req.user
-  const { secret, token } = req.data()
+  const { token } = req.data()
   const mfa_policy = tenantPolicy(req.tenantInfo)
 
-  if (!user || !secret || !token) return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'Missing parameters' })
+  if (!user || !token) return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'Missing parameters' })
   if (user.mfaEnabled) return alreadyEnrolled(reply)
   if (!allowsEnrolment(mfa_policy)) {
     return reply.status(403).send(httpError(403, 'This policy accepts no new second factors', 'MFA_DISABLED'))
@@ -545,6 +595,9 @@ export async function mfaEnable(req: FastifyRequest, reply: FastifyReply) {
   }
 
   try {
+    const secret = await req.server['userManager'].retrieveMfaEnrolment(dataContext(req), user.id)
+    if (!secret) return reply.status(400).send(setupExpired())
+
     // 1. Verify using mfaManager (tools)
     // Awaited: the contract allows a manager whose `verify` is async, and an unawaited Promise is
     // neither a number nor null, so it falls through to the legacy "valid, no step" branch: with an
@@ -561,8 +614,7 @@ export async function mfaEnable(req: FastifyRequest, reply: FastifyReply) {
     }
 
     // 3. Store the secret and turn the factor on
-    await req.server['userManager'].saveMfaSecret(dataContext(req), user.id, secret)
-    await req.server['userManager'].enableMfa(dataContext(req), user.id)
+    if (!(await enableFactor(req.server['userManager'], dataContext(req), user, secret))) return reply.status(400).send(setupExpired())
     await recordTenantAccess(req, { event: 'mfa.enrolled', outcome: 'success', subjectId: user.externalId ?? null, methods: ['totp'] })
 
     // No session is issued here: the caller already holds a complete one, and the

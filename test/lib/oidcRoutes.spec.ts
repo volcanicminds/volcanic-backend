@@ -18,6 +18,7 @@ import frameworkFlows from '../../lib/config/authFlows.js'
 import { resolveAuthFlows } from '../../lib/loader/authFlows.js'
 import { buildAuthenticatorRegistry } from '../../lib/auth/registry.js'
 import { captureDeploymentSecrets } from '../../lib/auth/providers.js'
+import { landing } from '../../lib/auth/http.js'
 import { useOidcFetch } from '../../lib/auth/authenticators/oidc.js'
 import { fakeSessionStore } from './fixtures/sessionStore.js'
 import { fakeFlowStore } from './fixtures/flowStore.js'
@@ -160,16 +161,72 @@ describe('auth · OIDC over the flow routes (T-12.29)', () => {
     const { code, state } = idp.authorize(action.url, { sub: 'sub-anna', email: 'anna@acme.test', email_verified: true })
     const back = await server.inject({ method: 'GET', url: `/auth/flow/return/oidc?code=${code}&state=${encodeURIComponent(state)}` })
     expect(back.statusCode).toBe(303)
-    expect(back.headers.location).toBe(`${CONSOLE}?returnTo=%2Forders%2F42`)
+    // The code is in the fragment, which the browser sends to no server, and nowhere else.
+    const [address, fragment] = String(back.headers.location).split('#')
+    expect(address).toBe(`${CONSOLE}?returnTo=%2Forders%2F42`)
+    expect(fragment).toMatch(/^returnCode=[A-Za-z0-9_-]{43}$/)
+    const returnCode = fragment.slice('returnCode='.length)
+    expect(back.body).not.toContain(returnCode)
+    expect(back.headers['cache-control']).toBe('no-store')
     // Nothing is issued by the return: no cookie, no token.
     expect(back.headers['set-cookie']).toBeUndefined()
     expect(back.body).not.toContain('token')
 
-    const done = await server.inject({ method: 'POST', url: '/auth/flow/step', payload: { flow: flow.raw ?? flow, method: 'oidc' } })
+    const step = (payload: object) => server.inject({ method: 'POST', url: '/auth/flow/step', payload: { flow, method: 'oidc', ...payload } })
+    const blind = await step({})
+    expect([blind.statusCode, json(blind).code, json(blind).remaining]).toEqual([401, 'FLOW_CODE_INVALID', 4])
+    expect(users).toHaveLength(0)
+    const done = await step({ returnCode })
     expect(done.statusCode).toBe(200)
     expect(json(done).token).toBeTruthy()
     expect(users.map((u) => u.email)).toEqual(['anna@acme.test'])
     await server.close()
+  })
+
+  it('answers the code in the body where the plane has no returnUrl, and none when the provider refuses', async () => {
+    const { server } = await build()
+    const flows = bag.authFlows
+    const lines: string[] = []
+    const write = (line: unknown) => lines.push(String(line))
+    bag.log = { t: true, d: true, i: true, w: true, e: true, trace: write, debug: write, info: write, warn: write, error: write }
+    try {
+      const goOut = async () => {
+        const { flow, stage } = json(await server.inject({ method: 'POST', url: '/auth/flow/start', payload: { method: 'oidc', provider: 'acme-sso' } }))
+        return { flow, ...idp.authorize(stage.options[0].action.url, { sub: 'sub-bea', email: 'bea@acme.test', email_verified: true }) }
+      }
+      const back = (query: string) => server.inject({ method: 'GET', url: `/auth/flow/return/oidc?${query}` })
+      const denied = await goOut()
+      const refused = await back(`error=access_denied&state=${encodeURIComponent(denied.state)}`)
+      expect(refused.headers.location).toBe(CONSOLE)
+
+      bag.authFlows = { ...flows, tenant: { ...flows.tenant, returnUrl: undefined } }
+      const { flow, code, state } = await goOut()
+      const res = await back(`code=${code}&state=${encodeURIComponent(state)}`)
+      expect(res.statusCode).toBe(200)
+      expect(json(res)).toEqual({ ok: true, returnCode: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/) })
+      expect(res.headers['cache-control']).toBe('no-store')
+      const { returnCode } = json(res)
+      const done = await server.inject({ method: 'POST', url: '/auth/flow/step', payload: { flow, method: 'oidc', returnCode } })
+      expect(done.statusCode).toBe(200)
+      expect(done.body + lines.join('\n')).not.toContain(returnCode)
+    } finally {
+      bag.authFlows = flows
+      bag.log = {}
+      await server.close()
+    }
+  })
+
+  it('lands on any returnUrl a console may have, with the code last in the fragment', () => {
+    const go = (returnUrl: string, returnTo?: string) => landing(returnUrl, { returnTo, returnCode: 'CODE' })
+    expect(go('https://c.test/in')).toBe('https://c.test/in#returnCode=CODE')
+    expect(go('https://c.test/in?tab=1', '/x?a=1#b')).toBe('https://c.test/in?tab=1&returnTo=%2Fx%3Fa%3D1%23b#returnCode=CODE')
+    expect(go('https://c.test/#/login')).toBe('https://c.test/#/login?returnCode=CODE')
+    expect(go('https://c.test/#!/login?a=1')).toBe('https://c.test/#!/login?a=1&returnCode=CODE')
+    expect(go('https://c.test/#section=2')).toBe('https://c.test/#section=2&returnCode=CODE')
+    expect(go('/login', '/after')).toBe('/login?returnTo=%2Fafter#returnCode=CODE')
+    // A refusal carries no code, and leaves the address as the deployment wrote it.
+    expect(landing('https://c.test/#/login', {})).toBe('https://c.test/#/login')
+    expect(landing('https://c.test/in', { returnTo: '/after' })).toBe('https://c.test/in?returnTo=%2Fafter')
   })
 
   it('refuses a provider this tenant switched off, even where the deployment declares it', async () => {

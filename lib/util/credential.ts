@@ -24,12 +24,16 @@
 import type { FastifyReply, FastifyRequest } from 'fastify'
 import type { DataHandle, SessionManagement, SessionScope } from '../../types/global.js'
 import { authTimeClaim } from './stepUp.js'
+import { uuidv7 } from './uuid.js'
+import yn from './yn.js'
 import {
   CONTROL_ROUTING,
   composeRefreshCredential,
   newSessionSecret,
   sessionExpiries,
-  sessionRegistryEnabled
+  sessionRegistryEnabled,
+  sessionSecondsLeft,
+  type SessionDeadlines
 } from './session.js'
 
 export type AuthMode = 'COOKIE' | 'BEARER'
@@ -134,16 +138,46 @@ export function accessCookieOf(req: FastifyRequest, plane: Plane): string | unde
  * the cookie in cookie mode, the header in bearer mode, never the other channel. Reading
  * `credentialOf` here would let the header carry a session in cookie mode after all.
  */
-export function sessionTokenOf(req: FastifyRequest, plane: Plane): string | undefined {
+function sessionTokenOf(req: FastifyRequest, plane: Plane): string | undefined {
   return isCookieMode() ? accessCookieOf(req, plane) : headerToken(req)
+}
+
+/** What a session token says of its session. */
+export interface SessionTokenClaims {
+  sub?: string
+  sid?: string
+  imp?: string
+  /** `auth_time`: the moment of the proof, when the token carries it. */
+  authenticatedAt?: Date
+}
+
+/**
+ * The claims of the session token of this request, or null for one this server did not sign. The
+ * signature is always checked: a public route is reached with any string in the header, and an
+ * unchecked `sid` would name somebody else's session. The expiry is not: whoever leaves with a
+ * token that has just expired still means the session it belongs to.
+ */
+export function sessionClaimsOf(req: FastifyRequest, plane: Plane): SessionTokenClaims | null {
+  const raw = sessionTokenOf(req, plane)
+  if (!raw) return null
+  try {
+    const { sub, sid, imp, auth_time: provenAt } = req.server.jwt.verify<Record<string, unknown>>(raw, { ignoreExpiration: true })
+    const text = (value: unknown) => (typeof value === 'string' && value ? value : undefined)
+    const authenticatedAt = typeof provenAt === 'number' ? new Date(provenAt * 1000) : undefined
+    return { sub: text(sub), sid: text(sid), imp: text(imp), authenticatedAt }
+  } catch {
+    return null
+  }
 }
 
 //
 // Writing.
 //
-// The cookie lives exactly as long as the token it carries. The lifetime is read back from
-// the token's own `exp`, so the only setting is the one that signs it, and a token that
-// cannot expire is never written here.
+// The cookies of a session live as long as the session: both carry the earlier of the two deadlines
+// of its row. The token in the access cookie expires by itself, long before, and from then on it
+// authenticates nothing; what it still does is name the session, so that a logout closes the row it
+// belongs to whenever it comes. A session without a row has only its token, and the cookie lives
+// exactly as long as that. A token that cannot expire is never written here.
 //
 
 /**
@@ -180,33 +214,64 @@ export function flowCookieOf(req: FastifyRequest, plane: Plane): string | undefi
   return isCookieMode() ? signedCookie(req, FLOW_COOKIES[plane].name) : undefined
 }
 
+/**
+ * The cookie of a known device (`knownDevice.ts`), sent to every authentication route of its plane:
+ * it is not a credential, and no route takes it for one.
+ */
+export const DEVICE_COOKIES: Record<Plane, { name: string; route: string }> = {
+  tenant: { name: 'auth_device', route: '/auth' },
+  control: { name: 'control_device', route: '/system/auth' }
+}
+const DEVICE_COOKIE_SECONDS = 90 * 24 * 60 * 60
+
+/** What the device cookie of `plane` holds, unverified. Cookie mode only. */
+export function deviceCookieOf(req: FastifyRequest, plane: Plane): string | undefined {
+  return isCookieMode() ? signedCookie(req, DEVICE_COOKIES[plane].name) : undefined
+}
+
+/** The seconds a token has left, read from its own `exp`. It refuses a token without one. */
 function secondsLeft(reply: FastifyReply, token: string): number {
   const claims = reply.server.jwt.decode<{ exp?: number }>(token)
   if (!claims?.exp) throw new Error('A session cookie must carry a token that expires')
   return Math.max(0, claims.exp - Math.floor(Date.now() / 1000))
 }
 
+/** The environments served over plain HTTP, on the developer's machine or in a test. */
+const PLAIN_HTTP_ENVIRONMENTS = ['development', 'memory', 'test']
+
+/**
+ * `Secure` unless this is one of the environments above, so that a deployment named in any other
+ * way, or not named at all, never sends a session in clear. `COOKIE_INSECURE=true` is the one way
+ * out, for a deployment that knows it is served over plain HTTP.
+ */
+function secureCookies(): boolean {
+  if (yn(process.env.COOKIE_INSECURE, false)) return false
+  return !PLAIN_HTTP_ENVIRONMENTS.includes(process.env.NODE_ENV ?? '')
+}
+
 function write(reply: FastifyReply, name: string, token: string, path: string, maxAge: number) {
   reply.setCookie(name, token, {
     path,
     httpOnly: true,
-    secure: process.env.NODE_ENV === 'production',
+    secure: secureCookies(),
     sameSite: 'strict',
     signed: true,
     maxAge
   })
 }
 
-export function setAccessCookie(reply: FastifyReply, plane: Plane, token: string) {
-  write(reply, SESSION_COOKIES[plane].access, token, '/', secondsLeft(reply, token))
+/**
+ * The access cookie. `session` is the row the token names, and the cookie lasts as long as it does.
+ * Without one (no registry, or an impersonation, which nothing renews) it lasts as long as the token.
+ */
+export function setAccessCookie(reply: FastifyReply, plane: Plane, token: string, session?: SessionDeadlines | null) {
+  const ofToken = secondsLeft(reply, token)
+  write(reply, SESSION_COOKIES[plane].access, token, '/', session ? sessionSecondsLeft(session) : ofToken)
 }
 
 /**
- * The refresh cookie, whose lifetime is passed in rather than read out of the token.
- *
- * The browser must never keep a cookie longer than the credential inside it. The refresh
- * credential is not a JWT and carries no `exp`: the deadline lives in the session row, and the
- * caller reads it from there.
+ * The refresh cookie. The credential inside is opaque and says nothing of its deadline, which is in
+ * the row of its session: the caller reads it from there.
  */
 export function setRefreshCookie(reply: FastifyReply, plane: Plane, refreshToken: string, maxAgeSeconds: number) {
   write(reply, SESSION_COOKIES[plane].refresh, refreshToken, refreshCookiePath(plane), Math.max(0, Math.floor(maxAgeSeconds)))
@@ -226,6 +291,11 @@ export function setFlowCookie(reply: FastifyReply, plane: Plane, credential: str
 
 export function clearFlowCookie(reply: FastifyReply, plane: Plane) {
   if (isCookieMode()) reply.clearCookie(FLOW_COOKIES[plane].name, { path: flowCookiePath(plane) })
+}
+
+export function setDeviceCookie(reply: FastifyReply, plane: Plane, value: string) {
+  const { name, route } = DEVICE_COOKIES[plane]
+  write(reply, name, value, pathPrefix() + route, DEVICE_COOKIE_SECONDS)
 }
 
 export function clearSessionCookies(reply: FastifyReply, plane: Plane) {
@@ -279,55 +349,78 @@ export async function issueSession(
   origin?: SessionOrigin
 ): Promise<{ token: string | null; refreshToken: string | null | undefined }> {
   let refreshToken: string | undefined
-  let refreshMaxAge = 0
+  let deadlines: SessionDeadlines | undefined
   let sid: string | undefined
   const authenticatedAt = new Date()
 
   if (origin && sessionRegistryEnabled(origin.manager)) {
-    const secret = newSessionSecret()
-    const { idleExpiresAt, absoluteExpiresAt } = sessionExpiries()
-    const session = await origin.manager.openSession(origin.ctx, {
+    // Minted here and not by the store, because the secret carries a tag of it.
+    sid = uuidv7()
+    const secret = newSessionSecret({ sid, subjectId: origin.subjectId })
+    deadlines = sessionExpiries()
+    await origin.manager.openSession(origin.ctx, {
+      sid,
       subjectId: origin.subjectId,
       scope: origin.scope,
       secret,
-      idleExpiresAt,
-      absoluteExpiresAt,
+      ...deadlines,
       ip: origin.ip ?? null,
       userAgent: origin.userAgent ?? null,
       authMethods: origin.authMethods ?? null,
       authenticatedAt
     })
-    sid = session.sid
-    refreshToken = composeRefreshCredential(origin.routing || CONTROL_ROUTING, session.sid, secret).raw
-    // The cookie dies with the earlier of the two clocks: a browser that keeps a credential the
-    // server would refuse is a browser that logs the user out by surprise instead of on time.
-    refreshMaxAge = Math.floor((Math.min(idleExpiresAt.getTime(), absoluteExpiresAt.getTime()) - Date.now()) / 1000)
+    refreshToken = composeRefreshCredential(origin.routing || CONTROL_ROUTING, sid, secret).raw
   }
 
   const token = await reply.jwtSign({ ...claims, ...authTimeClaim(authenticatedAt), ...(sid ? { sid } : {}) })
 
   if (!isCookieMode()) return { token, refreshToken }
 
-  setAccessCookie(reply, plane, token)
-  if (refreshToken) setRefreshCookie(reply, plane, refreshToken, refreshMaxAge)
+  setAccessCookie(reply, plane, token, deadlines)
+  if (refreshToken && deadlines) setRefreshCookie(reply, plane, refreshToken, sessionSecondsLeft(deadlines))
   else clearRefreshCookie(reply, plane)
   return { token: null, refreshToken: null }
 }
 
+/** The access token of a session that goes on: its `sid`, when it has a row, and the `auth_time` of its last proof. */
+export async function accessTokenOf(
+  reply: FastifyReply,
+  claims: Record<string, unknown>,
+  { sid, authenticatedAt }: { sid?: string; authenticatedAt?: Date | string | null }
+): Promise<string> {
+  return await reply.jwtSign({ ...claims, ...authTimeClaim(authenticatedAt), ...(sid ? { sid } : {}) })
+}
+
 /**
- * The access token of a session just proven again by a step-up: same `sid`, the new
- * `auth_time` read from the row. The refresh credential does not rotate, because nothing about
- * the session's ownership changed; only the access token does, so the proof reaches the next
- * request without waiting for a renewal.
+ * Hands the credentials of a session that goes on over the channel of the configured mode: the
+ * cookies, which last as long as its row, and null for both fields, or the two tokens for the body.
+ * A null `refreshToken` leaves the client the one it holds.
+ */
+export function deliverSession(
+  reply: FastifyReply,
+  plane: Plane,
+  { token, refreshToken }: { token: string; refreshToken: string | null },
+  session: SessionDeadlines
+): { token: string | null; refreshToken: string | null } {
+  if (!isCookieMode()) return { token, refreshToken }
+  setAccessCookie(reply, plane, token, session)
+  if (refreshToken) setRefreshCookie(reply, plane, refreshToken, sessionSecondsLeft(session))
+  return { token: null, refreshToken: null }
+}
+
+/**
+ * A new access token, and nothing else, for a session that goes on: one just proven again by a
+ * step-up, whose refresh credential does not rotate, because nothing about its ownership changed, or
+ * one of a deployment without a registry, which has no `sid` and no refresh credential.
  */
 export async function reissueAccess(
   reply: FastifyReply,
   plane: Plane,
   claims: Record<string, unknown>,
-  session: { sid: string; authenticatedAt?: Date | string | null }
+  session: { authenticatedAt?: Date | string | null } & ({ sid?: undefined } | ({ sid: string } & SessionDeadlines))
 ): Promise<string | null> {
-  const token = await reply.jwtSign({ ...claims, ...authTimeClaim(session.authenticatedAt), sid: session.sid })
+  const token = await accessTokenOf(reply, claims, session)
   if (!isCookieMode()) return token
-  setAccessCookie(reply, plane, token)
+  setAccessCookie(reply, plane, token, session.sid ? session : null)
   return null
 }

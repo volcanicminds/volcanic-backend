@@ -1,7 +1,7 @@
 # volcanic-backend, piano operativo
 
-Ultimo aggiornamento: 29 dicembre 2026, chiuse la 4.4 e la 4.6, fatta la 4.3 tranne un punto e la 4.5
-tranne la prova su Postgres, riaperta la 4.1;
+Ultimo aggiornamento: 29 dicembre 2026, chiuse la 4.2, la 4.4 e la 4.6, fatta la 4.3 tranne un punto
+e la 4.5 tranne la prova su Postgres, riaperta la 4.1;
 28 dicembre 2026, fase 4 dalla revisione del codice; 2 dicembre 2026, piano creato.
 
 ## Contesto
@@ -108,24 +108,34 @@ che possiede la tabella.
   - L'indice unico sull'indirizzo sta nelle migrazioni iniziali: i database locali si ricreano. Un
     `ADMIN_PASSWORD` che la regola rifiuta ferma l'avvio quando il primo amministratore va creato. Un
     progetto con un `userManager` o `systemUserManager` proprio implementa `keepingLastHolder`.
-- [ ] **4.2 Sessioni, flussi di accesso e segreti.** Una sessione appartiene al browser che l'ha
+- [x] **4.2 Sessioni, flussi di accesso e segreti.** Una sessione appartiene al browser che l'ha
   aperta, ogni segreto si può ruotare, ogni tentativo ha un tetto. Verifica: `npm run test:lib` e
   `npm run test:db` verdi con i casi nuovi; flusso OIDC provato con un provider finto.
-  - [ ] AUTH-4: il ritorno da un provider esterno vale solo per il browser che lo ha completato
+  - [x] AUTH-4: il ritorno da un provider esterno vale solo per il browser che lo ha completato
     (`returnCode` monouso).
-  - [ ] AUTH-5: cambiare o ripristinare la password chiude le altre sessioni.
-  - [ ] AUTH-9: i tentativi sul codice TOTP hanno un tetto per account.
-  - [ ] AUTH-10: ogni riuso di un refresh token speso chiude la sessione.
-  - [ ] AUTH-13: attivare il secondo fattore richiede un'autenticazione recente.
-  - [ ] AUTH-14: il logout verifica la firma del token.
-  - [ ] AUTH-15: i tempi di risposta del login non distinguono un indirizzo noto da uno ignoto.
-  - [ ] AUTH-16: le richieste anonime non esauriscono i codici di una persona.
-  - [ ] AUTH-18 (con DATA-12): token di ripristino e conferma salvati come hash, con scadenza, a uso
+  - [x] AUTH-5: cambiare o ripristinare la password chiude le altre sessioni.
+  - [x] AUTH-9: i tentativi sul codice TOTP hanno un tetto per account.
+  - [x] AUTH-10: ogni riuso di un refresh token speso chiude la sessione.
+  - [x] AUTH-13: attivare il secondo fattore richiede un'autenticazione recente.
+  - [x] AUTH-14: il logout verifica la firma del token.
+  - [x] AUTH-15: i tempi di risposta del login non distinguono un indirizzo noto da uno ignoto.
+  - [x] AUTH-16: le richieste anonime non esauriscono i codici di una persona.
+  - [x] AUTH-18 (con DATA-12): token di ripristino e conferma salvati come hash, con scadenza, a uso
     singolo.
-  - [ ] AUTH-19: la chiave dei segreti MFA si può ruotare (`MFA_DB_SECRET_PREVIOUS`).
-  - [ ] AUTH-21: cookie di sessione `Secure` fuori da sviluppo e test.
-  - [ ] CORE-3 (con AUTH-17): un guasto del livello dati durante l'autenticazione è un errore del
+  - [x] AUTH-19: la chiave dei segreti MFA si può ruotare (`MFA_DB_SECRET_PREVIOUS`).
+  - [x] AUTH-21: cookie di sessione `Secure` fuori da sviluppo e test.
+  - [x] CORE-3 (con AUTH-17): un guasto del livello dati durante l'autenticazione è un errore del
     server, mai un 401 o un accesso anonimo.
+  - 29 dicembre 2026: `test:lib` 1.042 prove verdi, `test:db` 524 (24 saltate, chiedono
+    `DATABASE_URL`), `test:migrations` 27 (22 saltate), `check-all` verde. Con l'applicazione avviata
+    e un provider finto, il ritorno compiuto da un altro browser non dà una sessione a chi ha iniziato
+    il flusso, e quello del proprietario la dà. I difetti piantati nel codice sono colti dalle prove.
+  - Non eseguiti: su Postgres le corse fra due richieste, l'ordine dei blocchi e `test:e2e:mt:pg`; un
+    browser e un provider veri. Le migrazioni iniziali dei due piani cambiano: i database locali si
+    ricreano.
+  - In modalità bearer chi tenta password dallo stesso indirizzo del proprietario, o da molti
+    indirizzi nuovi, ne ritarda l'accesso finché dura; chi chiede codici per posta a nome di un altro
+    può chiudere quella via per un po', a difesa della casella.
 - [~] **4.3 Registro delle modifiche, hook, cache e log.** Il registro vede ogni cambio di privilegi
   e non conserva segreti; hook e cache rispettano l'ordine dei controlli. Verifica: `npm run
   test:lib` e `npm run test:db` verdi con i casi nuovi.

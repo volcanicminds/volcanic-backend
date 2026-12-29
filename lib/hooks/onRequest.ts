@@ -23,26 +23,65 @@ import type { Credential, Plane } from '../util/credential.js'
 import { finishFreshness } from '../util/stepUp.js'
 import { DpopError, verifyProof } from '../util/dpop.js'
 import { withoutQuery } from '../util/logger.js'
+import { isLiveSession } from '../util/session.js'
 import { systemUserMayLogIn } from '../auth/subjects.js'
 
 /** A refusal the catch below answers as 401, or tolerates on a public route. */
 const refusal = (message: string, authCode: string) => Object.assign(new Error(message), { authCode })
 
+/** What `jwt.verify` throws about the key and the options of this server, and not about the token. */
+const JWT_SETUP_FAULTS = ['FAST_JWT_INVALID_KEY', 'FAST_JWT_MISSING_KEY', 'FAST_JWT_KEY_FETCHING_ERROR', 'FAST_JWT_INVALID_OPTION']
+
 /**
- * A good signature naming nobody. A session cookie carrying it would get this answer to every
- * request the browser sends, the login included, and only the server can remove an httpOnly
- * cookie: the answer clears the plane's session cookies. A header token is the client's to drop.
+ * The credential is at fault: a refusal of this hook, of the DPoP proof or of the JWT verifier.
+ * Anything else, a database that does not answer first of all, says nothing of who is calling.
  */
-const subjectNotFound = (reply: FastifyReply, credential: Credential, plane: Plane) => {
-  if (credential.channel === 'cookie') clearSessionCookies(reply, plane)
-  return reply.status(404).send(httpError(404, 'Subject not found', 'SUBJECT_NOT_FOUND'))
+const isCredentialFault = (error: unknown): error is Error & { authCode?: string; code?: string } => {
+  const { authCode, code } = (error ?? {}) as { authCode?: unknown; code?: unknown }
+  if (typeof authCode === 'string') return true
+  return typeof code === 'string' && code.startsWith('FAST_JWT_') && !JWT_SETUP_FAULTS.includes(code)
 }
 
-/** A good signature naming somebody who may not act. The cookies go for the reason written above. */
-const subjectNotValid = (reply: FastifyReply, credential: Credential, plane: Plane) => {
-  if (credential.channel === 'cookie') clearSessionCookies(reply, plane)
-  return reply.status(403).send(httpError(403, 'User is not valid or blocked', 'USER_NOT_VALID'))
+/**
+ * A good signature naming nobody, or somebody who may not act. A session cookie carrying it would
+ * get this answer to every request the browser sends, and only the server can remove an httpOnly
+ * cookie: the answer clears the plane's session cookies, and a public route serves the request as
+ * anybody's, or the browser could not even log in. A header token is the client's to drop, and is
+ * refused everywhere.
+ *
+ * The cookies stay while the session they name goes on. A password change renews the identifier and
+ * keeps the session, and a request the browser sent just before it still carries the old token: the
+ * browser holds the new cookies by the time this answer reaches it, and clearing would erase those.
+ * Cookies that are dead all the same go at the next renewal.
+ */
+const refuseSubject = async (
+  req: FastifyRequest,
+  reply: FastifyReply,
+  cfg: FastifyContextConfig,
+  {
+    credential,
+    plane,
+    claims,
+    refusal
+  }: { credential: Credential; plane: Plane; claims: SessionClaims; refusal: ReturnType<typeof httpError> }
+) => {
+  if (credential.channel === 'cookie') {
+    const ctx = plane === 'control' ? (req.control as ControlHandle) : dataContext(req)
+    if (!claims.sid || !(await isLiveSession(req, ctx, claims.sid))) clearSessionCookies(reply, plane)
+    if (isPublicRoute(cfg)) {
+      req.impersonation = undefined
+      return finishGates(req, reply, cfg, null)
+    }
+  }
+  return reply.status(refusal.statusCode).send(refusal)
 }
+
+const isPublicRoute = (cfg: FastifyContextConfig): boolean =>
+  (cfg.requiredRoles || []).some((role: Role) => role.code === roles.public.code)
+
+const SUBJECT_NOT_FOUND = httpError(404, 'Subject not found', 'SUBJECT_NOT_FOUND')
+const SUBJECT_NOT_VALID = httpError(403, 'User is not valid or blocked', 'USER_NOT_VALID')
+const IMPERSONATION_ENDED = httpError(403, 'This impersonation session is over', 'IMPERSONATION_ENDED')
 
 const normalizeRoles = (rolesArray: any[] | undefined): string[] => {
   if (!rolesArray || rolesArray.length === 0) {
@@ -154,7 +193,7 @@ export default async (req: FastifyRequest, reply: FastifyReply) => {
         const subjectId = tokenData?.sub
 
         if (!subjectId) {
-          throw new Error('Invalid token subject')
+          throw refusal('Invalid token subject', 'UNAUTHORIZED')
         }
 
         // A labelled credential is a row of the tokens of the container this route works on, the
@@ -164,7 +203,7 @@ export default async (req: FastifyRequest, reply: FastifyReply) => {
           const tokens = req.server['tokenManager']
           const token = tokens?.isImplemented() ? await tokens.retrieveTokenByExternalId(dataContext(req), subjectId) : null
           if (!token) {
-            return subjectNotFound(reply, credential, plane)
+            return refuseSubject(req, reply, cfg, { credential, plane, claims, refusal: SUBJECT_NOT_FOUND })
           }
           if (!(await tokens.isValidToken(token))) {
             return reply.status(403).send(httpError(403, 'Token is not valid or blocked', 'TOKEN_NOT_VALID'))
@@ -191,7 +230,7 @@ export default async (req: FastifyRequest, reply: FastifyReply) => {
           const session = await im.getImpersonation(req.control as ControlHandle, tokenData.imp)
           if (!session) {
             if (log.w) log.warn(`Impersonation ${tokenData.imp} is revoked or expired: refusing ${req.method} ${withoutQuery(req.url)}`)
-            return reply.status(403).send(httpError(403, 'This impersonation session is over', 'IMPERSONATION_ENDED'))
+            return refuseSubject(req, reply, cfg, { credential, plane, claims, refusal: IMPERSONATION_ENDED })
           }
           if (session.tenantId !== req.tenantInfo?.id) {
             return reply.status(403).send(httpError(403, 'This impersonation session belongs to another tenant', 'TENANT_MISMATCH'))
@@ -213,10 +252,10 @@ export default async (req: FastifyRequest, reply: FastifyReply) => {
 
           const systemUser = await sm.retrieveSystemUserByExternalId(req.control as ControlHandle, subjectId)
           if (!systemUser) {
-            return subjectNotFound(reply, credential, plane)
+            return refuseSubject(req, reply, cfg, { credential, plane, claims, refusal: SUBJECT_NOT_FOUND })
           }
           if (!systemUserMayLogIn(systemUser)) {
-            return subjectNotValid(reply, credential, plane)
+            return refuseSubject(req, reply, cfg, { credential, plane, claims, refusal: SUBJECT_NOT_VALID })
           }
 
           req.systemUser = systemUser
@@ -229,28 +268,33 @@ export default async (req: FastifyRequest, reply: FastifyReply) => {
           ? await req.server['userManager'].retrieveUserByExternalId(dataContext(req), subjectId)
           : null
         if (!user) {
-          return subjectNotFound(reply, credential, plane)
+          return refuseSubject(req, reply, cfg, { credential, plane, claims, refusal: SUBJECT_NOT_FOUND })
         }
         // The row decides at every request, whoever wrote the block and whatever was signed before it.
         if (user.blocked || !(await req.server['userManager'].isValidUser(user))) {
-          return subjectNotValid(reply, credential, plane)
+          return refuseSubject(req, reply, cfg, { credential, plane, claims, refusal: SUBJECT_NOT_VALID })
         }
         req.user = user
 
         const freshNormalizedRoles = normalizeRoles(user.roles)
         req.roles = () => freshNormalizedRoles
       } catch (error) {
+        // A failure of the server goes to the error handler, on a public route too: a 401 would
+        // sign everybody out, and a public route would serve a logged-in person as a stranger.
+        if (!isCredentialFault(error)) throw error
+
         // A credential that did not authenticate proves nothing, fresh or not.
         claims = null
-        const isRoutePublic = (cfg.requiredRoles || []).some((role: Role) => role.code === roles.public.code)
         // Said out loud even when it is tolerated. A public route treats a bad token as no
-        // token, which is right, but swallowing the reason turns "the subject could not be
-        // resolved" into an unexplained 401 from a middleware three layers down.
-        if (log.w) log.warn(`Authentication: ${(error as any)?.message} on ${req.method} ${withoutQuery(req.url)}`)
-        if (!isRoutePublic) {
-          return reply
-            .status(401)
-            .send(httpError(401, (error as any)?.message || 'Invalid or expired token', (error as any)?.authCode || 'UNAUTHORIZED'))
+        // token, which is right, but swallowing the reason leaves an unexplained 401 from a
+        // middleware three layers down. The one ordinary case is a browser between two renewals: its
+        // cookie lasts as long as the session and the token inside does not.
+        const between = credential.channel === 'cookie' && error.code === 'FAST_JWT_EXPIRED'
+        const line = `Authentication: ${error.message} on ${req.method} ${withoutQuery(req.url)}`
+        if (between && log.d) log.debug(line)
+        if (!between && log.w) log.warn(line)
+        if (!isPublicRoute(cfg)) {
+          return reply.status(401).send(httpError(401, error.message || 'Invalid or expired token', error.authCode || 'UNAUTHORIZED'))
         }
       }
     }

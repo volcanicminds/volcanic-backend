@@ -347,7 +347,9 @@ describe('auth · account creation, the registration and the wait (F49, T-12.48)
       requiredRoles: ['admin', 'member']
     }
     await register(fakeRequest({ server, data: { ...body, ...forged } }), fakeReply())
-    expect(Object.keys(created[0]).sort()).toEqual(['approved', 'email', 'password', 'roles', 'username'])
+    // The lifetime of the confirmation token is the framework's own, from its configuration.
+    expect(Object.keys(created[0]).sort()).toEqual(['approved', 'confirmationTokenTtl', 'email', 'password', 'roles', 'username'])
+    expect(created[0].confirmationTokenTtl).toBe(86_400)
     expect(created[0].roles).toEqual(['public'])
     expect(Object.keys(authRegisterBodySchema.properties)).toEqual(['username', 'email', 'password1', 'password2'])
   })

@@ -80,6 +80,7 @@ async function build(over: any = {}) {
       store(id, { blocked: true })
       return true
     },
+    resetExternalId: async (_c: any, id: string) => `renewed-${id}`,
     unblockSystemUserById: async (_c: any, id: string) => {
       unblocked.push(id)
       return true

@@ -83,6 +83,8 @@ export function appTables(schemaName: string) {
       mfaType: text('mfa_type'),
       // Absolute TOTP step already consumed: rejects a replay inside the validity window.
       mfaLastUsedCounter: integer('mfa_last_used_counter'),
+      // An enrolment between its two requests: the secret and its deadline, encrypted together.
+      mfaEnrolment: text('mfa_enrolment'),
       version: integer('version').notNull().default(1),
       ...stamps()
     },
@@ -96,7 +98,7 @@ export function appTables(schemaName: string) {
       index('user_deleted_at_idx').on(t.deletedAt)
     ]
   )
-  sensitive(user, 'password', 'mfaSecret', 'resetPasswordToken', 'confirmationToken')
+  sensitive(user, 'password', 'mfaSecret', 'mfaEnrolment', 'resetPasswordToken', 'confirmationToken')
 
   const token = table(
     'token',
@@ -264,6 +266,7 @@ export function appTables(schemaName: string) {
       challengeAttempts: integer('challenge_attempts').notNull().default(0),
       challengeSends: integer('challenge_sends').notNull().default(0),
       lastSentAt: timestamp('last_sent_at', { withTimezone: true }),
+      lastAttemptAt: timestamp('last_attempt_at', { withTimezone: true }),
       stateHash: text('state_hash'),
       external: text('external'),
       externalResult: jsonb('external_result'),
@@ -325,7 +328,8 @@ export function appTables(schemaName: string) {
       provider: text('provider'),
       flowId: text('flow_id'),
       sid: text('sid'),
-      ip: text('ip')
+      ip: text('ip'),
+      impersonationId: text('impersonation_id')
     },
     (t) => [
       index('access_log_occurred_idx').on(t.occurredAt),
@@ -442,6 +446,8 @@ export function registryTables(schemaName: string) {
       mfaSecret: text('mfa_secret'),
       mfaType: text('mfa_type'),
       mfaLastUsedCounter: integer('mfa_last_used_counter'),
+      // An enrolment between its two requests: the secret and its deadline, encrypted together.
+      mfaEnrolment: text('mfa_enrolment'),
       version: integer('version').notNull().default(1),
       ...stamps()
     },
@@ -450,7 +456,7 @@ export function registryTables(schemaName: string) {
       uniqueIndex('system_user_external_id_uq').on(t.externalId)
     ]
   )
-  sensitive(systemUser, 'password', 'mfaSecret')
+  sensitive(systemUser, 'password', 'mfaSecret', 'mfaEnrolment')
 
   const impersonation = table(
     'impersonation',

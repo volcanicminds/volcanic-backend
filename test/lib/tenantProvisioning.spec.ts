@@ -317,6 +317,16 @@ describe('tenants · what provisioning refuses (T-9.5)', () => {
     await server.close()
   })
 
+  it("refuses a founder's address that is not one, before anything is provisioned", async () => {
+    const { server, created, started } = await build({ validated: true })
+    for (const email of ['not-an-address', 'admin@', '@acme.test']) {
+      const res = await provision(server, { slug: 'acme', name: 'Acme', admin: { email, password: 'Str0ng-passw0rd!' } })
+      expect([email, res.statusCode, JSON.parse(res.body).message]).toEqual([email, 400, 'admin.email is not a valid address'])
+    }
+    expect({ created, started }).toEqual({ created: [], started: [] })
+    await server.close()
+  })
+
   it('refuses an engine other than postgres, before anything is provisioned (F59)', async () => {
     // The registry still records the engine, and there is one: a body naming another is
     // refused at the edge instead of being written into the row.

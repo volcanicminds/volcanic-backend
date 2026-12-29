@@ -1,7 +1,7 @@
 import crypto from 'crypto'
 import type { FastifyReply, FastifyRequest } from 'fastify'
 import { clearFlowCookie, flowCookieOf, isCookieMode, setFlowCookie, type Plane } from './credential.js'
-import { newSessionSecret } from './session.js'
+import { randomSecret } from './session.js'
 
 //
 // The flow credential and the return `state`.
@@ -63,8 +63,24 @@ export function parseFlowState(raw: unknown): FlowState | null {
   return { routing, secret, raw }
 }
 
-/** The secret of a new flow: the same 32 bytes from the CSPRNG as a session's. */
-export const newFlowSecret = newSessionSecret
+/** The secret of a new flow: 32 bytes from the CSPRNG. */
+export const newFlowSecret = randomSecret
+
+const returnCodeHash = (code: string): string => crypto.createHash('sha256').update(code).digest('base64url')
+
+/** The one-time code of a return from a provider, and what the flow keeps of it. */
+export function newReturnCode(): { code: string; hash: string } {
+  const code = randomSecret()
+  return { code, hash: returnCodeHash(code) }
+}
+
+/** Whether `presented` is the code `hash` was kept for. False without a hash: the code was spent, or never minted. */
+export function isReturnCode(presented: unknown, hash: string | undefined): boolean {
+  if (typeof presented !== 'string' || !presented || !hash) return false
+  const given = Buffer.from(returnCodeHash(presented))
+  const expected = Buffer.from(hash)
+  return given.length === expected.length && crypto.timingSafeEqual(given, expected)
+}
 
 /**
  * The credential of this request: the plane's cookie in cookie mode, the body's `flow` in bearer

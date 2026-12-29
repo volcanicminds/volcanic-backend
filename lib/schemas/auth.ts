@@ -121,6 +121,25 @@ export const authChangePasswordBodySchema = {
   }
 }
 
+export const authChangePasswordResponseSchema = {
+  $id: 'authChangePasswordResponseSchema',
+  type: 'object',
+  properties: {
+    ok: { type: 'boolean' },
+    token: {
+      type: 'string',
+      nullable: true,
+      description: 'The access token that replaces the one of the request. Null in cookie mode, where the cookie is rewritten.'
+    },
+    refreshToken: {
+      type: 'string',
+      nullable: true,
+      description:
+        'The refresh credential that replaces the one of this session, which opens nothing from here on. Null in cookie mode, where the cookie is rewritten, and without a session registry.'
+    }
+  }
+}
+
 export const resetPasswordBodySchema = {
   $id: 'resetPasswordBodySchema',
   type: 'object',
@@ -147,9 +166,8 @@ export const authMfaEnableBodySchema = {
   $id: 'authMfaEnableBodySchema',
   type: 'object',
   nullable: true,
-  required: ['secret', 'token'],
+  required: ['token'],
   properties: {
-    secret: { type: 'string' },
     token: { type: 'string' }
   }
 }
@@ -202,7 +220,12 @@ export const authFlowStepBodySchema = {
     method: { type: 'string', maxLength: 64 },
     flow: { type: 'string', maxLength: 512 },
     action: { type: 'string', enum: ['enrol'] },
-    code: { type: 'string', maxLength: 64 }
+    code: { type: 'string', maxLength: 64 },
+    returnCode: {
+      type: 'string',
+      maxLength: 64,
+      description: 'The one-time code of a return from a provider, required by the step that follows it'
+    }
   }
 }
 

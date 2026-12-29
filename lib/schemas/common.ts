@@ -42,6 +42,16 @@ export const onlyCodeSchema = {
   required: ['code']
 }
 
+export const onlyEmailSchema = {
+  $id: 'onlyEmailSchema',
+  type: 'object',
+  nullable: true,
+  properties: {
+    email: { type: 'string', description: 'Email address' }
+  },
+  required: ['email']
+}
+
 export const onlyPasswordSchema = {
   $id: 'onlyPasswordSchema',
   type: 'object',

@@ -11,10 +11,9 @@ import { randomBytes } from 'crypto'
  * shared module has nowhere to live that both sides may reach. Twenty lines of a stable,
  * specified algorithm is the cheaper of the two prices.
  *
- * The core needs it for identifiers that are never stored (the decoy registration), which
- * must be indistinguishable from the ones the database mints. A v4 uuid would carry a
- * different version nibble, and that nibble alone would answer the question the decoy exists
- * to leave unanswered.
+ * The core needs it for the rows whose identifier it must know before the insert: a session, whose
+ * secret carries a tag of it, and a flow. The identifiers of an account are minted by the data
+ * layer alone, those of a registration that finds the address taken included.
  */
 export function uuidv7(): string {
   const now = Date.now()

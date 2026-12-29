@@ -39,6 +39,15 @@ async function build() {
   const users = [{ ...USER }, { ...MFA_USER }]
   const operators = [{ ...OPERATOR }, { ...MFA_OPERATOR }]
   const written: Array<{ plane: string; id: string; secret: string }> = []
+  // What `setup` leaves on the server for `enable`, as the managers keep it.
+  const pending = new Map<string, { secret: string; expiresAt: Date }>()
+  const enrolment = {
+    saveMfaEnrolment: async (_c: any, id: string, secret: string, expiresAt: Date) => (pending.set(id, { secret, expiresAt }), true),
+    retrieveMfaEnrolment: async (_c: any, id: string) => {
+      const open = pending.get(id)
+      return open && open.expiresAt.getTime() > Date.now() ? open.secret : null
+    }
+  }
 
   const server: any = fastify()
   await server.register(cookie, { secret: 'mfa-enrolment-cookie-secret-32-chars' })
@@ -50,19 +59,21 @@ async function build() {
     retrieveUserByExternalId: async (_c: any, ext: string) => users.find((u) => u.externalId === ext) ?? null,
     updateUserById: async () => ({}),
     recordMfaCounter: async () => true,
+    ...enrolment,
     saveMfaSecret: async (_c: any, id: string, secret: string) => written.push({ plane: 'tenant', id, secret }),
     enableMfa: async (_c: any, id: string) => ((users.find((u) => u.id === id)!.mfaEnabled = true), true)
   })
   server.decorate('systemUserManager', {
     isImplemented: () => true,
     retrieveSystemUserByExternalId: async (_c: any, ext: string) => operators.find((o) => o.externalId === ext) ?? null,
+    ...enrolment,
     saveMfaSecret: async (_c: any, id: string, secret: string) => written.push({ plane: 'control', id, secret }),
     enableMfa: async (_c: any, id: string) => ((operators.find((o) => o.id === id)!.mfaEnabled = true), true),
     recordMfaCounter: async () => true
   })
   server.decorate('mfaManager', {
     generateSetup: async () => ({ secret: 'NEW-SECRET', qrCode: 'data:' }),
-    verify: (code: string) => (code === '123456' ? 1 : null)
+    verify: (code: string, secret: string) => (code === `code-of-${secret}` ? 1 : null)
   })
 
   server.addHook('onRequest', async (req: any) => {
@@ -83,7 +94,7 @@ async function build() {
       server.route({
         method: route.method,
         url: prefix + route.path,
-        config: { tenantContext, requiredRoles: PUBLIC },
+        config: { tenantContext, requiredRoles: PUBLIC, freshAuth: route.freshAuth },
         preHandler: (route.middlewares ?? []).includes('global.isAuthenticated') ? isAuthenticated : undefined,
         handler: CONTROLLERS[controller][handler]
       })
@@ -96,15 +107,21 @@ async function build() {
   server.get('/system/orders', { config: { tenantContext: false, requiredRoles: [{ code: 'system:admin' }] } }, async () => ({ ok: true }))
 
   await server.ready()
-  return { server, written, users, operators }
+  return { server, written, users, operators, pending }
 }
 
 const codeOf = (res: any) => JSON.parse(res.body)?.code
 const cookieOf = (res: any, name: string) => res.cookies.find((c: any) => c.name === name)
 
-/** A complete session of each plane, in its cookie, as the flow would have left it. */
-const tenantSession = (server: any, user: any) => ({ auth_token: server.signCookie(server.jwt.sign({ sub: user.externalId, tid: ACME.id })) })
-const controlSession = (server: any, op: any) => ({ control_token: server.signCookie(server.jwt.sign({ sub: op.externalId, scp: 'control' })) })
+const nowSeconds = () => Math.floor(Date.now() / 1000)
+
+/** A complete session of each plane, in its cookie, as the flow would have left it; `authTime` is the moment of its proof. */
+const tenantSession = (server: any, user: any, authTime = nowSeconds()) => ({
+  auth_token: server.signCookie(server.jwt.sign({ sub: user.externalId, tid: ACME.id, sid: 'sid-1', auth_time: authTime }))
+})
+const controlSession = (server: any, op: any, authTime = nowSeconds()) => ({
+  control_token: server.signCookie(server.jwt.sign({ sub: op.externalId, scp: 'control', sid: 'sid-2', auth_time: authTime }))
+})
 
 /** What the v4 login signed between the two factors, with the secret this server still uses. */
 const preAuthToken = (server: any, claims: Record<string, unknown>) => server.jwt.sign({ ...claims, role: 'pre-auth-mfa' }, { expiresIn: '5m' })
@@ -194,7 +211,7 @@ describe('mfa · the account routes of the second factor, on both planes', () =>
     it('answers 401 to an anonymous caller on setup and enable, on both planes', async () => {
       const { server, written } = await build()
       for (const url of ['/auth/mfa/setup', '/auth/mfa/enable', '/auth/mfa/disable', '/system/auth/mfa/setup', '/system/auth/mfa/enable']) {
-        const res = await server.inject({ method: 'POST', url, payload: { secret: 'NEW-SECRET', token: '123456' } })
+        const res = await server.inject({ method: 'POST', url, payload: { token: 'code-of-NEW-SECRET' } })
         expect([url, res.statusCode, codeOf(res)]).toEqual([url, 401, 'UNAUTHORIZED'])
       }
       expect(written).toEqual([])
@@ -216,7 +233,7 @@ describe('mfa · the account routes of the second factor, on both planes', () =>
       const setup = await server.inject({ method: 'POST', url: '/auth/mfa/setup', cookies })
       expect([setup.statusCode, codeOf(setup)]).toEqual([409, 'MFA_ALREADY_ENABLED'])
 
-      const enable = await server.inject({ method: 'POST', url: '/auth/mfa/enable', cookies, payload: { secret: 'ATTACKER-SECRET', token: '123456' } })
+      const enable = await server.inject({ method: 'POST', url: '/auth/mfa/enable', cookies, payload: { token: 'code-of-NEW-SECRET' } })
       expect([enable.statusCode, codeOf(enable)]).toEqual([409, 'MFA_ALREADY_ENABLED'])
       expect(written).toEqual([])
       await server.close()
@@ -224,12 +241,14 @@ describe('mfa · the account routes of the second factor, on both planes', () =>
 
     it('enables nothing with a code another request has spent, on either plane', async () => {
       const { server, written, users, operators } = await build()
-      const payload = { secret: 'NEW-SECRET', token: '123456' }
+      const payload = { token: 'code-of-NEW-SECRET' }
       const calls = [
-        { manager: server.userManager, url: '/auth/mfa/enable', cookies: tenantSession(server, USER), row: users[0] },
-        { manager: server.systemUserManager, url: '/system/auth/mfa/enable', cookies: controlSession(server, OPERATOR), row: operators[0] }
+        { manager: server.userManager, routes: '/auth/mfa', cookies: tenantSession(server, USER), row: users[0] },
+        { manager: server.systemUserManager, routes: '/system/auth/mfa', cookies: controlSession(server, OPERATOR), row: operators[0] }
       ]
-      for (const { manager, url, cookies, row } of calls) {
+      for (const { manager, routes, cookies, row } of calls) {
+        const url = `${routes}/enable`
+        expect((await server.inject({ method: 'POST', url: `${routes}/setup`, cookies })).statusCode).toBe(200)
         manager.recordMfaCounter = async () => false
         expect([url, (await server.inject({ method: 'POST', url, cookies, payload })).statusCode]).toEqual([url, 400])
         expect([row.mfaEnabled, written]).toEqual([undefined, []])
@@ -251,7 +270,7 @@ describe('mfa · the account routes of the second factor, on both planes', () =>
         method: 'POST',
         url: '/system/auth/mfa/enable',
         cookies,
-        payload: { secret: 'ATTACKER-SECRET', token: '123456' }
+        payload: { token: 'code-of-NEW-SECRET' }
       })
       expect([enable.statusCode, codeOf(enable)]).toEqual([409, 'MFA_ALREADY_ENABLED'])
       expect(written).toEqual([])
@@ -262,12 +281,9 @@ describe('mfa · the account routes of the second factor, on both planes', () =>
   describe('enabling issues no session (T-12.36, F45)', () => {
     it('enrols a tenant subject without a factor and answers { ok: true }, with no cookie written', async () => {
       const { server, written, users } = await build()
-      const res = await server.inject({
-        method: 'POST',
-        url: '/auth/mfa/enable',
-        cookies: tenantSession(server, USER),
-        payload: { secret: 'NEW-SECRET', token: '123456' }
-      })
+      const cookies = tenantSession(server, USER)
+      await server.inject({ method: 'POST', url: '/auth/mfa/setup', cookies })
+      const res = await server.inject({ method: 'POST', url: '/auth/mfa/enable', cookies, payload: { token: 'code-of-NEW-SECRET' } })
       expect(res.statusCode).toBe(200)
       expect(JSON.parse(res.body)).toEqual({ ok: true })
       expect(cookieOf(res, 'auth_token')).toBeUndefined()
@@ -279,12 +295,9 @@ describe('mfa · the account routes of the second factor, on both planes', () =>
 
     it('does the same for an operator', async () => {
       const { server, written } = await build()
-      const res = await server.inject({
-        method: 'POST',
-        url: '/system/auth/mfa/enable',
-        cookies: controlSession(server, OPERATOR),
-        payload: { secret: 'NEW-SECRET', token: '123456' }
-      })
+      const cookies = controlSession(server, OPERATOR)
+      await server.inject({ method: 'POST', url: '/system/auth/mfa/setup', cookies })
+      const res = await server.inject({ method: 'POST', url: '/system/auth/mfa/enable', cookies, payload: { token: 'code-of-NEW-SECRET' } })
       expect(res.statusCode).toBe(200)
       expect(JSON.parse(res.body)).toEqual({ ok: true })
       expect(cookieOf(res, 'control_token')).toBeUndefined()
@@ -297,16 +310,67 @@ describe('mfa · the account routes of the second factor, on both planes', () =>
       process.env.AUTH_MODE = 'BEARER'
       loadAuthMode()
       const { server } = await build()
-      const token = server.jwt.sign({ sub: USER.externalId, tid: ACME.id })
-      const res = await server.inject({
-        method: 'POST',
-        url: '/auth/mfa/enable',
-        headers: { authorization: `Bearer ${token}` },
-        payload: { secret: 'NEW-SECRET', token: '123456' }
-      })
+      const headers = { authorization: `Bearer ${server.jwt.sign({ sub: USER.externalId, tid: ACME.id, auth_time: nowSeconds() })}` }
+      await server.inject({ method: 'POST', url: '/auth/mfa/setup', headers })
+      const res = await server.inject({ method: 'POST', url: '/auth/mfa/enable', headers, payload: { token: 'code-of-NEW-SECRET' } })
       expect(res.statusCode).toBe(200)
       expect(JSON.parse(res.body)).toEqual({ ok: true })
       await server.close()
     })
   })
+
+  // Whoever holds a session and nothing else must not be able to choose the factor that stands
+  // behind the next login: neither the secret nor a stale proof is taken from the request.
+  for (const plane of [
+    { name: 'tenant', prefix: '/auth', subject: USER, session: tenantSession },
+    { name: 'control', prefix: '/system/auth', subject: OPERATOR, session: controlSession }
+  ]) {
+    describe(`the secret of an enrolment stays on the server (${plane.name})`, () => {
+      const enable = (server: any, cookies: any, payload: any) =>
+        server.inject({ method: 'POST', url: `${plane.prefix}/mfa/enable`, cookies, payload })
+
+      it('asks for a fresh proof on enable, as on setup', async () => {
+        const { server, written } = await build()
+        await server.inject({ method: 'POST', url: `${plane.prefix}/mfa/setup`, cookies: plane.session(server, plane.subject) })
+        const res = await enable(server, plane.session(server, plane.subject, nowSeconds() - 3600), { token: 'code-of-NEW-SECRET' })
+        expect([res.statusCode, codeOf(res)]).toEqual([403, 'STEP_UP_REQUIRED'])
+        expect(written).toEqual([])
+        await server.close()
+      })
+
+      it('enables the secret of the setup, whatever secret the body names', async () => {
+        const { server, written } = await build()
+        const cookies = plane.session(server, plane.subject)
+        const bare = await enable(server, cookies, { secret: 'ATTACKER', token: 'code-of-ATTACKER' })
+        expect([bare.statusCode, codeOf(bare)]).toEqual([400, 'MFA_SETUP_EXPIRED'])
+
+        await server.inject({ method: 'POST', url: `${plane.prefix}/mfa/setup`, cookies })
+        const swapped = await enable(server, cookies, { secret: 'ATTACKER', token: 'code-of-ATTACKER' })
+        expect(swapped.statusCode).toBe(400)
+        expect(written).toEqual([])
+
+        const right = await enable(server, cookies, { token: 'code-of-NEW-SECRET' })
+        expect(right.statusCode).toBe(200)
+        expect(written).toEqual([{ plane: plane.name, id: plane.subject.id, secret: 'NEW-SECRET' }])
+        await server.close()
+      })
+
+      it('refuses the right code of a setup that expired, ten minutes after it', async () => {
+        const { server, written, pending } = await build()
+        const cookies = plane.session(server, plane.subject)
+        const before = Date.now()
+        await server.inject({ method: 'POST', url: `${plane.prefix}/mfa/setup`, cookies })
+        const open = pending.get(plane.subject.id)!
+        const minutes = (open.expiresAt.getTime() - before) / 60_000
+        expect(minutes).toBeGreaterThanOrEqual(10)
+        expect(minutes).toBeLessThan(10.5)
+
+        open.expiresAt = new Date(Date.now() - 1)
+        const res = await enable(server, cookies, { token: 'code-of-NEW-SECRET' })
+        expect([res.statusCode, codeOf(res)]).toEqual([400, 'MFA_SETUP_EXPIRED'])
+        expect(written).toEqual([])
+        await server.close()
+      })
+    })
+  }
 })

@@ -52,8 +52,10 @@ POST /auth/flow/step   { method: 'totp', code: '123456' }        -> 200, the ses
 
 The flow credential travels in the `auth_flow` cookie (cookie mode) or in the `flow` field of the
 body (bearer mode), never in `Authorization`. Five wrong codes end the flow with
-`FLOW_ATTEMPTS_EXHAUSTED`; the account is never locked by them. A replayed TOTP code answers as a
-wrong one.
+`FLOW_ATTEMPTS_EXHAUSTED`. The wrong codes of a person are counted across flows too: after 10 in 15
+minutes, or 50 in 24 hours, every step with a code answers `FLOW_ATTEMPTS_EXHAUSTED` with `retryAt`,
+the right code included, until the window lets them in again (docs/AUTH_FLOW_V5.md §2.2). A TOTP code
+presented again after it was accepted answers as a wrong one.
 
 **Forced enrolment.** Under `MANDATORY`, a subject with no factor is offered
 `{ id: 'totp', kind: 'verifier', enrol: true }`. `step { method: 'totp', action: 'enrol' }` answers
@@ -64,15 +66,45 @@ a stolen password can never replace a victim's factor.
 
 ## Managing one's own factor
 
-With a complete session, and never during a login:
+With a complete session confirmed in the last `STEP_UP_MAX_AGE` seconds (403 `STEP_UP_REQUIRED`
+otherwise), and never during a login:
 
 | Tenant plane | Control plane | |
 |---|---|---|
 | `POST /auth/mfa/setup` | `POST /system/auth/mfa/setup` | generates a secret and a QR code; 409 `MFA_ALREADY_ENABLED` when a factor is active |
-| `POST /auth/mfa/enable` | `POST /system/auth/mfa/enable` | `{ secret, token }`: confirms with a code. Issues no session |
+| `POST /auth/mfa/enable` | `POST /system/auth/mfa/enable` | `{ token }`: confirms with a code. 400 `MFA_SETUP_EXPIRED` when no setup of the last ten minutes is waiting. Issues no session |
 | `POST /auth/mfa/disable` | | only under `OPTIONAL` |
 
+Between the two calls the secret stays on the server, encrypted, and a second setup replaces it.
+`enable` reads no secret from the request: whoever holds a session could otherwise enrol a factor of
+their own choosing.
+
 Replacing a factor goes through disable, or through a reset by an administrator.
+
+## The key of the stored secrets
+
+The TOTP secrets of both planes and the client secrets of the per-tenant identity providers are
+encrypted with `MFA_DB_SECRET`. To change it:
+
+1. set `MFA_DB_SECRET` to the new value and `MFA_DB_SECRET_PREVIOUS` to the old one, and restart;
+2. leave both. A value read with a previous key is encrypted again with the current one at that
+   moment: an MFA secret at the next login with a TOTP code, a client secret at the next login through
+   that provider. The write replaces only the value that was read, and one that fails is a WARN in the
+   log and never a failed login;
+3. remove `MFA_DB_SECRET_PREVIOUS` when every enrolled person has logged in once and every provider has
+   been used. A value still under the old key is unreadable from then on: reset that person's factor,
+   or write that provider's client secret again.
+
+`MFA_DB_SECRET_PREVIOUS` takes several keys, separated by commas, and only decrypts: nothing is ever
+written with one. **Without `MFA_DB_SECRET` the key is `JWT_SECRET`**, and the boot says so with a
+WARN in production, since replacing `JWT_SECRET` after a leak would make every second factor
+unreadable. To give the stored secrets a key of their own, set `MFA_DB_SECRET` to a new value and
+`MFA_DB_SECRET_PREVIOUS` to the present `JWT_SECRET`. If a leak is the reason for the change, the old
+key stays able to read the values not yet encrypted again: reset the factors instead of waiting.
+
+A project that encrypts values of its own with `encrypt` from `@volcanicminds/backend/db` reads them
+with the previous keys too, and has to write them again itself: `encrypt(await decrypt(value))`. The
+logins in progress across the restart are read with the previous key and need nothing.
 
 ## Recovery
 

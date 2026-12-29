@@ -18,6 +18,7 @@ export const accessLogSchema = {
     provider: { type: 'string', nullable: true },
     flowId: { type: 'string', nullable: true },
     sid: { type: 'string', format: 'uuid', nullable: true },
-    ip: { type: 'string', nullable: true }
+    ip: { type: 'string', nullable: true },
+    impersonationId: { type: 'string', nullable: true }
   }
 }

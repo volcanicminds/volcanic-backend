@@ -12,7 +12,7 @@
 // assert nothing, and would take the rest of the suite with it.
 //
 import { expect } from 'expect'
-import { validateSecretStrength, MIN_SECRET_LENGTH } from '../../lib/util/secret.js'
+import { checkStoredSecretKeys, validateSecretStrength, MIN_SECRET_LENGTH } from '../../lib/util/secret.js'
 
 ;(global as any).log = {}
 
@@ -84,5 +84,46 @@ describe('util/secret · what counts as a signing key (T-9.5)', () => {
     // trimming is what stops the padding from paying for the length requirement.
     expect(validateSecretStrength(`   ${STRONG}   `).ok).toBe(true)
     expect(validateSecretStrength(`   short   `).ok).toBe(false)
+  })
+})
+
+describe('util/secret · the keys of the stored secrets', () => {
+  // Read in `before`: another spec of the run sets its own key while it loads.
+  let saved: { log?: unknown; current?: string; previous?: string } = {}
+  let warnings: string[] = []
+  before(() => {
+    saved = { log: (global as any).log, current: process.env.MFA_DB_SECRET, previous: process.env.MFA_DB_SECRET_PREVIOUS }
+  })
+
+  const put = (name: string, value: string | undefined) => {
+    if (value === undefined) delete process.env[name]
+    else process.env[name] = value
+  }
+  const check = (prod: boolean, current?: string, previous?: string) => {
+    warnings = []
+    put('MFA_DB_SECRET', current)
+    put('MFA_DB_SECRET_PREVIOUS', previous)
+    ;(global as any).log = { w: true, warn: (line: string) => warnings.push(line) }
+    checkStoredSecretKeys({ prod })
+    return warnings
+  }
+  afterEach(() => {
+    ;(global as any).log = saved.log
+    put('MFA_DB_SECRET', saved.current)
+    put('MFA_DB_SECRET_PREVIOUS', saved.previous)
+  })
+
+  it('says once, in production, that a missing key falls back to JWT_SECRET, and boots', () => {
+    expect(check(true)).toHaveLength(1)
+    expect(warnings[0]).toContain('MFA_DB_SECRET is not set')
+    expect(warnings[0]).not.toContain(STRONG)
+    expect(check(false)).toEqual([])
+    expect(check(true, STRONG)).toEqual([])
+  })
+
+  it('judges each previous key as it judges the current one, by position and never by value', () => {
+    expect(check(false, STRONG, `${STRONG}, weak-one`)).toEqual([expect.stringContaining('MFA_DB_SECRET_PREVIOUS[1] is')])
+    expect(warnings[0]).not.toContain('weak-one')
+    expect(check(false, 'weak-one')).toEqual([expect.stringContaining('MFA_DB_SECRET is')])
   })
 })

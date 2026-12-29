@@ -10,6 +10,7 @@ import { present } from './systemAuth.js'
 import { controlPolicy } from '../../../util/mfaPolicy.js'
 import { recordControlAccess } from '../../../util/accessLog.js'
 import { fieldNames, governed, type GovernanceEvent } from '../../../util/governance.js'
+import { signOutAccount } from '../../../util/session.js'
 
 //
 // Platform identities, managed from the control scope.
@@ -240,7 +241,11 @@ export async function block(req: FastifyRequest, reply: FastifyReply) {
     reply,
     target.id,
     'The last superuser cannot be blocked',
-    (tx) => manager(req).blockSystemUserById(tx, target.id, String(reason ?? '')),
+    async (tx) => {
+      await manager(req).blockSystemUserById(tx, target.id, String(reason ?? ''))
+      // An unblock brings the operator back, not the sessions and tokens of before.
+      await signOutAccount(req, 'control', tx, target, 'blocked')
+    },
     () => ({ action: 'system_user.blocked', targetId: target.id, detail: reason ? { reason: String(reason) } : null })
   )
   if (!blocked) return reply

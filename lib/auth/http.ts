@@ -4,10 +4,13 @@ import type { AuthInput, AuthManagers, AuthPlane, AuthReturnInput, ControlHandle
 import { httpError } from '../util/httpError.js'
 import { controlPolicy, tenantPolicy } from '../util/mfaPolicy.js'
 import { dataContext, isTenancyEnabled } from '../util/tenancy.js'
-import { issueSession, reissueAccess, sessionTokenOf } from '../util/credential.js'
-import { CONTROL_ROUTING, sessionRegistryEnabled } from '../util/session.js'
+import { clientGone } from '../util/clientGone.js'
+import { issueSession, reissueAccess, sessionClaimsOf } from '../util/credential.js'
+import { CONTROL_ROUTING, sessionRegistryEnabled, tenantRouting } from '../util/session.js'
 import { stepUpMaxAge } from '../util/stepUp.js'
 import { deliverFlow, forgetFlow, presentedFlow } from '../util/flowCredential.js'
+import { isKnownDevice, rememberDevice } from '../util/knownDevice.js'
+import { retryAfterSeconds } from '../util/passwordPace.js'
 import { recordAccess } from '../util/accessLog.js'
 import { present } from '../api/system/controller/systemAuth.js'
 import * as engine from './engine.js'
@@ -95,6 +98,8 @@ function planeOf(req: FastifyRequest, reply: FastifyReply, plane: AuthPlane): Fl
     onUserCreated: req.server.onUserCreated ?? null,
     ip: req.ip ?? null,
     userAgent: userAgentOf(req),
+    knownDevice: (email: string) => isKnownDevice(req, plane, email),
+    gone: clientGone(reply),
     provider: (key: string) =>
       resolveProvider({
         plane,
@@ -142,6 +147,7 @@ function planeOf(req: FastifyRequest, reply: FastifyReply, plane: AuthPlane): Fl
             authMethods: methods
           }
         )
+        rememberDevice(reply, plane, user.email)
         return { body: { ...present(user), token, refreshToken, securityPolicy: { mfaPolicy: policy } }, subjectId: user.externalId }
       },
       elevate: (user, _subject, sid, methods) =>
@@ -155,7 +161,7 @@ function planeOf(req: FastifyRequest, reply: FastifyReply, plane: AuthPlane): Fl
   const handle = dataContext(req)
   // The policy of THIS tenant: the deployment value is the floor, a customer may only tighten it.
   const policy = tenantPolicy(req.tenantInfo)
-  const routing = isTenancyEnabled() ? (req.tenantInfo?.id ?? CONTROL_ROUTING) : CONTROL_ROUTING
+  const routing = tenantRouting(req)
   return {
     ...common,
     plane,
@@ -173,9 +179,13 @@ function planeOf(req: FastifyRequest, reply: FastifyReply, plane: AuthPlane): Fl
     issue: async (user, _subject, methods) => {
       let current = user
       // Once, at the end of the flow, and only on the tenant plane. The manager answers the
-      // new identifier, not the row: the session is issued to the identifier that now exists.
+      // new identifier, not the row: the session is issued to the identifier that now exists. A row
+      // that got another one since it was read was renewed by a reset or a block, and a login proven
+      // with what they replaced is refused.
       if (global.config?.options?.reset_external_id_on_login) {
-        current = { ...user, externalId: await users.resetExternalId(handle, user.id) }
+        const externalId = await users.resetExternalId(handle, user.id, { from: user.externalId })
+        if (!externalId) return null
+        current = { ...user, externalId }
       }
       const { token, refreshToken } = await issueSession(
         reply,
@@ -192,6 +202,7 @@ function planeOf(req: FastifyRequest, reply: FastifyReply, plane: AuthPlane): Fl
           authMethods: methods
         }
       )
+      rememberDevice(reply, plane, current.email)
       const roles = roleCodes(current.roles, [global.roles?.public?.code || 'public'])
       return { body: { ...current, roles, token, refreshToken, securityPolicy: { mfaPolicy: policy } }, subjectId: current.externalId }
     },
@@ -206,10 +217,8 @@ function planeOf(req: FastifyRequest, reply: FastifyReply, plane: AuthPlane): Fl
 function confirmableSession(req: FastifyRequest, plane: AuthPlane): engine.StepUpSession | null {
   if (req.token || req.impersonation) return null
   const subjectId = plane === 'control' ? req.systemUser?.externalId : req.user?.externalId
-  const raw = sessionTokenOf(req, plane)
-  // Already verified by the hook that authenticated the request: read, not checked again.
-  const claims = raw ? (req.server.jwt.decode(raw) as { sid?: unknown; imp?: unknown; sub?: unknown } | null) : null
-  if (!subjectId || !claims || claims.imp || typeof claims.sid !== 'string' || claims.sub !== subjectId) return null
+  const claims = sessionClaimsOf(req, plane)
+  if (!subjectId || !claims?.sid || claims.imp || claims.sub !== subjectId) return null
   return { sid: claims.sid, subjectId }
 }
 
@@ -233,6 +242,9 @@ function answer(reply: FastifyReply, plane: AuthPlane, outcome: FlowOutcome) {
   if (outcome.kind === 'refused') {
     if (outcome.endsFlow) forgetFlow(reply, plane)
     const { status, code, message } = outcome.refusal
+    if (status === 429 && outcome.retryAt) {
+      reply.header('retry-after', retryAfterSeconds(outcome.retryAt))
+    }
     const body = {
       ...httpError(status, message, code),
       ...(outcome.remaining !== undefined ? { remaining: outcome.remaining } : {}),
@@ -240,7 +252,7 @@ function answer(reply: FastifyReply, plane: AuthPlane, outcome: FlowOutcome) {
     }
     return reply.status(status).send(body)
   }
-  return reply.status(200).send({ ok: outcome.ok })
+  return reply.status(200).send({ ok: outcome.ok, ...(outcome.returnCode ? { returnCode: outcome.returnCode } : {}) })
 }
 
 /** The six handlers of one plane, as the router loads them from a controller file. */
@@ -306,7 +318,9 @@ export function flowHandlers(plane: AuthPlane) {
 
     /**
      * A browser navigation back from a provider. It carries no credential and sets none; it answers
-     * 303 to the plane's `returnUrl` with nothing in the URL, and the console resumes with `step`.
+     * 303 to the plane's `returnUrl`, and the console resumes with `step`. The one-time code that
+     * step needs travels in the fragment, which a browser keeps to itself: no server, proxy log or
+     * `Referer` sees it. Without a `returnUrl` it is in the body of this answer. Never cached.
      */
     async returnFrom(req: FastifyRequest, reply: FastifyReply) {
       const p = planeOf(req, reply, plane)
@@ -315,7 +329,8 @@ export function flowHandlers(plane: AuthPlane) {
       const query = (req.query && typeof req.query === 'object' ? req.query : {}) as Record<string, unknown>
       const input: AuthReturnInput = Object.fromEntries(Object.entries(query).filter(([, v]) => typeof v === 'string')) as Record<string, string>
       const outcome = await engine.returnFrom(p, String(method ?? ''), input)
-      if (outcome.kind === 'returned' && p.flows.returnUrl) return reply.redirect(landing(p.flows.returnUrl, outcome.returnTo), 303)
+      reply.header('cache-control', 'no-store')
+      if (outcome.kind === 'returned' && p.flows.returnUrl) return reply.redirect(landing(p.flows.returnUrl, outcome), 303)
       return answer(reply, plane, outcome)
     }
   }
@@ -324,10 +339,20 @@ export function flowHandlers(plane: AuthPlane) {
 /**
  * The plane's `returnUrl`, with the path the client asked for when the flow started. Only a path
  * was ever kept, so the redirect cannot leave the console the deployment configured.
+ *
+ * `returnCode` is always the last thing of the fragment. A fragment the `returnUrl` already has
+ * stays: a route (`#/login`) takes the code as its query, a list of parameters as one more.
  */
-function landing(returnUrl: string, returnTo?: string): string {
-  if (!returnTo) return returnUrl
-  const url = new URL(returnUrl)
-  url.searchParams.set('returnTo', returnTo)
-  return url.toString()
+export function landing(returnUrl: string, { returnTo, returnCode }: { returnTo?: string; returnCode?: string }): string {
+  if (!returnTo && !returnCode) return returnUrl
+  // A `returnUrl` may be a path of this same origin, which has no origin of its own to parse.
+  const here = 'https://return.invalid'
+  const url = new URL(returnUrl, here)
+  if (returnTo) url.searchParams.set('returnTo', returnTo)
+  if (returnCode) {
+    const fragment = url.hash.slice(1)
+    const joiner = !fragment ? '' : /^!?\//.test(fragment) && !fragment.includes('?') ? '?' : '&'
+    url.hash = `${fragment}${joiner}returnCode=${returnCode}`
+  }
+  return url.origin === here ? url.href.slice(here.length) : url.href
 }

@@ -39,6 +39,7 @@ function fakeReply() {
       sent.body = body
       return reply
     },
+    raw: { closed: false, once: () => undefined },
     sent
   }
   return reply
@@ -170,17 +171,14 @@ describe('auth · a taken address registers like a free one (D-17, decision A5)'
     expect(decoy.roles).toEqual(['public'])
   })
 
-  it('mints decoy identifiers in the shape the database mints, so the version nibble says nothing', async () => {
+  it('answers with the identifiers the refused row was about to have', async () => {
+    const refused = { id: 'id-of-the-refused-row', externalId: 'external-id-of-the-refused-row' }
     const taken = registerManager({
       createUser: async () => {
-        throw Object.assign(new Error('Email already registered'), { code: EMAIL_ALREADY_REGISTERED })
+        throw Object.assign(new Error('Email already registered'), { code: EMAIL_ALREADY_REGISTERED, ...refused })
       }
     })
-    const decoy: any = await register(fakeRequest({ ...body }, taken), fakeReply())
-    const uuidV7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
-    expect(decoy.id).toMatch(uuidV7)
-    expect(decoy.externalId).toMatch(uuidV7)
-    expect(decoy.id).not.toBe(decoy.externalId)
+    expect(await register(fakeRequest({ ...body }, taken), fakeReply())).toMatchObject(refused)
   })
 
   it('does not look the address up before inserting: the pre-check is the timing oracle', async () => {

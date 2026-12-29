@@ -11,6 +11,7 @@ import {
   CONTROL_ROUTING,
   SESSION_TOKEN_VERSION,
   composeRefreshCredential,
+  isSecretOf,
   newSessionSecret,
   nextIdleExpiry,
   parseRefreshCredential,
@@ -19,9 +20,11 @@ import {
   sessionRegistryEnabled
 } from '../../lib/util/session.js'
 
-describe('session credential · four segments, one of them a secret (T-11.6)', () => {
+const OWNER = { sid: 'sid-1', subjectId: 'anna-1' }
+
+describe('session credential · an address and a secret (T-11.6)', () => {
   it('composes a token that names its container and its session, and parses back to the same parts', () => {
-    const secret = newSessionSecret()
+    const secret = newSessionSecret(OWNER)
     const credential = composeRefreshCredential('id-acme', 'sid-1', secret)
 
     expect(credential.raw.startsWith(`${SESSION_TOKEN_VERSION}.id-acme.sid-1.`)).toBe(true)
@@ -29,10 +32,31 @@ describe('session credential · four segments, one of them a secret (T-11.6)', (
   })
 
   it('mints a secret nobody can guess from another one', () => {
-    const secrets = new Set(Array.from({ length: 50 }, () => newSessionSecret()))
+    const secrets = new Set(Array.from({ length: 50 }, () => newSessionSecret(OWNER)))
     expect(secrets.size).toBe(50)
-    // 32 bytes, base64url: 43 characters and no padding, so no separator of ours can appear in it.
-    for (const secret of secrets) expect(/^[A-Za-z0-9_-]{43}$/.test(secret)).toBe(true)
+    // 32 random bytes and 32 of tag, base64url: 43 characters each and no padding.
+    for (const secret of secrets) expect(/^[A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{43}$/.test(secret)).toBe(true)
+  })
+
+  it('recognises the secrets of a session by their tag, and stops when JWT_SECRET is another', () => {
+    const saved = process.env.JWT_SECRET
+    try {
+      process.env.JWT_SECRET = 'session-token-test-secret-of-32-chars'
+      const secret = newSessionSecret(OWNER)
+      const [random, tag] = secret.split('.')
+      expect(isSecretOf(OWNER, secret)).toBe(true)
+      // Another session, and the same one once its subject has another identifier.
+      for (const other of [{ ...OWNER, sid: 'sid-2' }, { ...OWNER, subjectId: 'anna-2' }]) expect(isSecretOf(other, secret)).toBe(false)
+      for (const wrong of [random, `${random}.`, `${tag}.${random}`, `${random}.${tag.slice(0, -4)}`]) expect(isSecretOf(OWNER, wrong)).toBe(false)
+
+      process.env.JWT_SECRET = 'session-token-test-secret-after-rotation'
+      expect(isSecretOf(OWNER, secret)).toBe(false)
+      process.env.JWT_SECRET = 'session-token-test-secret-of-32-chars'
+      expect(isSecretOf(OWNER, secret)).toBe(true)
+    } finally {
+      if (saved === undefined) delete process.env.JWT_SECRET
+      else process.env.JWT_SECRET = saved
+    }
   })
 
   it('answers null for everything that is not a credential, instead of throwing', () => {
@@ -44,20 +68,21 @@ describe('session credential · four segments, one of them a secret (T-11.6)', (
       'short',
       'a.b.c',
       'vs1.tenant.sid',
-      'vs2.tenant.sid.secret',
-      'vs1..sid.secret',
-      'vs1.tenant.sid.',
-      'vs1.tenant.sid.secret.extra',
+      'vs1.tenant.sid.secret',
+      'vs2.tenant.sid.random.tag',
+      'vs1..sid.random.tag',
+      'vs1.tenant.sid.random.',
+      'vs1.tenant.sid.random.tag.extra',
       // A JWT: three segments and a different alphabet in the header.
       'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.signature',
-      `vs1.tenant.sid.${'x'.repeat(600)}`
+      `vs1.tenant.sid.random.${'x'.repeat(600)}`
     ]) {
       expect(parseRefreshCredential(bad as any)).toBeNull()
     }
   })
 
   it('reserves a routing segment for the platform, so a control session is addressable too', () => {
-    const credential = composeRefreshCredential(CONTROL_ROUTING, 'sid-9', newSessionSecret())
+    const credential = composeRefreshCredential(CONTROL_ROUTING, 'sid-9', newSessionSecret({ sid: 'sid-9', subjectId: 'operator-1' }))
     expect(parseRefreshCredential(credential.raw)?.routing).toBe(CONTROL_ROUTING)
   })
 })

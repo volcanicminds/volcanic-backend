@@ -14,7 +14,8 @@ import { dataContext } from './tenancy.js'
 // says which plane the row belongs to where both live in one container.
 //
 export async function recordAccess(req: FastifyRequest, handle: DataHandle | null | undefined, entry: AccessLogEntry): Promise<void> {
-  const row: AccessLogEntry = { ...entry, ip: entry.ip ?? req.ip ?? null }
+  // An operator acting as a user is named on every row of the request, or the user would answer for it.
+  const row: AccessLogEntry = { ...entry, ip: entry.ip ?? req.ip ?? null, impersonationId: req.impersonation?.id ?? null }
   if (log.i) {
     const subject = row.subjectId ? ` subject ${row.subjectId}` : ''
     log.info(`Access ${row.scope} ${row.event} ${row.outcome}${row.code ? ` ${row.code}` : ''}${subject}`)

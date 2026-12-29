@@ -1,15 +1,16 @@
-import bcrypt from 'bcrypt'
 import { eq, ne, and, isNull, sql, type SQL } from 'drizzle-orm'
 import type { SystemUserManagement, ControlHandle, VQuery } from '../../../types/global.js'
 import { executeFind, executeCount } from '../query/index.js'
-import { encrypt, decrypt } from '../crypto.js'
-import { control, table, column, type UntypedDb } from './runtime.js'
+import { decryptStored, encryptUntil, decryptUntil } from '../crypto.js'
+import { control, table, column, inTransaction, type UntypedDb } from './runtime.js'
 import { firstBy } from '../prepared.js'
-import { envInt } from '../env.js'
+import { hashPassword, ownerOf } from '../password.js'
 import { hasEmail, normalizeEmail } from '../email.js'
+import { forgetAttempts } from './flowAttempts.js'
+import { renewIdentifier } from './identifier.js'
 import { keepingLastHolder } from './lastHolder.js'
 import { whereStepUnspent } from './mfaStep.js'
-import { writingEmail } from './user.js'
+import { writeMfaSecret, writingEmail } from './user.js'
 
 //
 // Platform identities.
@@ -21,24 +22,6 @@ import { writingEmail } from './user.js'
 // `confirmation_token`. System users are provisioned, never self-registered, so there is no
 // public route to confirm and no state in which one is half created.
 //
-//
-// The work factor, from the environment with a FLOOR.
-//
-// A hard-coded factor fits the one machine it was measured on: a deployment on slower
-// hardware pays whatever that costs and a deployment on faster hardware under-spends, and
-// neither can say so. The cost is measured on the machine that will run it, which is only
-// worth doing if the answer can be applied.
-//
-// The floor is the point: a tunable work factor is also a way to weaken every password in the
-// database with one environment variable, and nothing downstream would report it. Twelve is
-// the minimum whatever anyone writes; the ceiling keeps a typo from making every login a
-// thirty-second wait, which is a denial of service typed by an operator.
-//
-const BCRYPT_COST = envInt('BCRYPT_COST', 12, { min: 12, max: 20 })
-
-// The same shape as the tenant manager's, and for the same reason: comparing against a real
-// hash when the address does not exist keeps the cost of the answer from revealing it.
-const DUMMY_PASSWORD_HASH = '$2b$12$4sLKI6Ag4n6KjUBPqA4oJuAthEdYgbwUj7oIR8yj7IekjUCzUFRD2'
 
 const NAME = 'systemUserManager'
 
@@ -66,7 +49,7 @@ export function createSystemUserManager(): SystemUserManagement {
       const { user } = users(ctx, 'createSystemUser')
       const email = normalizeEmail(data.email)
       if (!email || !data.password) throw new Error('A system user needs an email and a password')
-      const password = await bcrypt.hash(String(data.password), BCRYPT_COST)
+      const password = await hashPassword(String(data.password))
 
       return await writingEmail(
         ctx,
@@ -133,14 +116,18 @@ export function createSystemUserManager(): SystemUserManagement {
     },
 
     async retrieveSystemUserByPassword(ctx: ControlHandle, email: string, password: string) {
-      const { user } = users(ctx, 'retrieveSystemUserByPassword')
+      const { handle, user } = users(ctx, 'retrieveSystemUserByPassword')
       const found = await one(
         ctx,
         'retrieveSystemUserByPassword',
         and(hasEmail(column(user, 'email'), email), isNull(column(user, 'deletedAt')))
       )
-      const matches = await bcrypt.compare(String(password ?? ''), found?.password || DUMMY_PASSWORD_HASH)
-      return found && matches ? found : null
+      return await ownerOf(handle.db, user, found, password)
+    },
+
+    async resetExternalId(ctx: ControlHandle, id: string, options) {
+      const { handle } = users(ctx, 'resetExternalId')
+      return await renewIdentifier(handle, `${NAME}.resetExternalId`, 'control', id, options)
     },
 
     async blockSystemUserById(ctx: ControlHandle, id: string, reason: string) {
@@ -173,23 +160,46 @@ export function createSystemUserManager(): SystemUserManagement {
         async (tx) => await change(tx as ControlHandle)
       ),
 
+    async within(ctx, change) {
+      const what = `${NAME}.within`
+      return await inTransaction(control(ctx, what), what, async (tx) => await change(tx as unknown as ControlHandle))
+    },
+
     // --- MFA ---------------------------------------------------------------------------
     //
     // Destroying a customer's data asks for a second factor, and a factor that does not exist
     // cannot be asked for. Same shape as the tenant users': the secret is encrypted at rest with
     // a key derived per record, and only the id addresses a user, never an email.
-    async saveMfaSecret(ctx: ControlHandle, userId: string, secret: string) {
-      const { handle, user } = users(ctx, 'saveMfaSecret')
+    async saveMfaEnrolment(ctx: ControlHandle, userId: string, secret: string, expiresAt: Date) {
+      const { handle, user } = users(ctx, 'saveMfaEnrolment')
       await handle.db
         .update(user)
-        .set({ mfaSecret: await encrypt(secret), mfaType: 'totp', updatedAt: new Date() })
+        .set({ mfaEnrolment: await encryptUntil(secret, expiresAt), updatedAt: new Date() })
         .where(eq(column(user, 'id'), userId as never))
       return true
     },
 
+    async retrieveMfaEnrolment(ctx: ControlHandle, userId: string) {
+      const found = await byColumn(ctx, 'retrieveMfaEnrolment', 'id', userId)
+      return await decryptUntil(found?.mfaEnrolment)
+    },
+
+    async saveMfaSecret(ctx: ControlHandle, userId: string, secret: string, { from }: { from?: string | null } = {}) {
+      const { handle, user } = users(ctx, 'saveMfaSecret')
+      return await writeMfaSecret(handle.db, user, userId, secret, from)
+    },
+
     async retrieveMfaSecret(ctx: ControlHandle, userId: string) {
-      const found = await byColumn(ctx, 'retrieveMfaSecret', 'id', userId)
-      return found?.mfaSecret ? await decrypt(found.mfaSecret) : null
+      const { handle, user } = users(ctx, 'retrieveMfaSecret')
+      const sealed = (await byColumn(ctx, 'retrieveMfaSecret', 'id', userId))?.mfaSecret as string | null | undefined
+      if (!sealed) return null
+      // Only over the value that was read: a factor enrolled or reset meanwhile is not put back.
+      return await decryptStored(sealed, (renewed) =>
+        handle.db
+          .update(user)
+          .set({ mfaSecret: renewed })
+          .where(and(eq(column(user, 'id'), userId as never), eq(column(user, 'mfaSecret'), sealed as never)))
+      )
     },
 
     async enableMfa(ctx: ControlHandle, userId: string) {
@@ -200,10 +210,12 @@ export function createSystemUserManager(): SystemUserManagement {
 
     async disableMfa(ctx: ControlHandle, userId: string) {
       const { handle, user } = users(ctx, 'disableMfa')
-      await handle.db
+      const [row] = await handle.db
         .update(user)
-        .set({ mfaEnabled: false, mfaSecret: null, mfaLastUsedCounter: null, updatedAt: new Date() })
+        .set({ mfaEnabled: false, mfaSecret: null, mfaEnrolment: null, mfaLastUsedCounter: null, updatedAt: new Date() })
         .where(eq(column(user, 'id'), userId as never))
+        .returning({ externalId: column(user, 'externalId') })
+      if (row) await forgetAttempts(handle, row.externalId, 'control')
       return true
     },
 

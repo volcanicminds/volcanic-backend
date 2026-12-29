@@ -56,6 +56,32 @@ describe('database/managers/user · createUser with the project part of a regist
     expect(ran).toBe(false)
   })
 
+  it('gives a refused account identifiers that nobody can tell from those of a real one', async function () {
+    this.timeout(180_000)
+    const seen: Array<{ taken: boolean; id: string; externalId: string; asked: number; answered: number }> = []
+    const ask = async (i: number) => {
+      const taken = i % 2 === 1
+      const asked = Date.now()
+      const email = taken ? 'anna@acme.test' : `free${i}@acme.test`
+      const { id, externalId } = await layer.userManager.createUser(control, { email, password: PASSWORD }).catch((err: any) => err)
+      seen.push({ taken, id, externalId, asked, answered: Date.now() })
+    }
+    // Four at a time, a free address beside a taken one: the hashes are what takes the time.
+    for (let i = 0; i < 200; i += 4) await Promise.all([0, 1, 2, 3].map((n) => ask(i + n)))
+
+    const v7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+    const mintedAt = (id: string) => parseInt(id.replace('-', '').slice(0, 12), 16)
+    const read = ({ id, externalId, asked, answered }: (typeof seen)[number]) => ({
+      versions: [id, externalId].every((one) => v7.test(one)),
+      order: id < externalId,
+      apart: mintedAt(externalId) - mintedAt(id) <= 50,
+      during: mintedAt(id) >= asked && mintedAt(externalId) <= answered
+    })
+    const same = { versions: true, order: true, apart: true, during: true }
+    expect(seen.map((one) => [one.taken, read(one)])).toEqual(seen.map((one) => [one.taken, same]))
+    expect(new Set(seen.flatMap(({ id, externalId }) => [id, externalId])).size).toBe(400)
+  })
+
   it('rethrows a collision of the project row as it is, not as a taken address', async () => {
     const [{ user_id: existing }] = await rows('select user_id from user_profile limit 1')
     const clash = layer.userManager.createUser(control, { email: 'carla@acme.test', password: PASSWORD }, (tx: any) =>

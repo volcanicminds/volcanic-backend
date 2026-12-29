@@ -83,6 +83,7 @@ function behaviours(name: string, open: () => Promise<Migrated>) {
     }
 
     const raw = (o: FlowOutcome) => (o.kind === 'partial' ? o.credential.raw : undefined)
+    const codeOf = (o: FlowOutcome) => (o.kind === 'returned' ? o.returnCode : undefined)
     const refusal = (o: FlowOutcome) => (o.kind === 'refused' ? o.refusal.code : o.kind)
     const addressOf = (o: FlowOutcome) => {
       if (o.kind !== 'partial') throw new Error(`expected a partial answer, got ${JSON.stringify(o)}`)
@@ -106,9 +107,9 @@ function behaviours(name: string, open: () => Promise<Migrated>) {
       const email = `anna${unique()}@acme.test`
       const { code, state } = idp.authorize(address, { sub: `sub-${unique()}`, email, email_verified: true })
       const back = await engine.returnFrom(p, 'oidc', { code, state })
-      expect(back).toEqual({ kind: 'returned', ok: true, returnTo: '/after/login?tab=2' })
+      expect(back).toEqual({ kind: 'returned', ok: true, returnTo: '/after/login?tab=2', returnCode: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/) })
 
-      const done = await engine.step(p, raw(started), 'oidc', {})
+      const done = await engine.step(p, raw(started), 'oidc', { returnCode: codeOf(back) })
       expect(done.kind).toBe('complete')
       expect((done as any).body.methods).toEqual(['oidc'])
       expect(accesses.map((a) => a.event)).toEqual(['flow.started', 'idp.provisioned', 'stage.passed', 'login.succeeded'])
@@ -134,6 +135,24 @@ function behaviours(name: string, open: () => Promise<Migrated>) {
       expect((next as any).endsFlow).toBe(true)
       expect(accesses.at(-1)).toMatchObject({ event: 'login.failed', code: 'IDP_RETURN_INVALID', methods: ['oidc'] })
       expect(refusal(await engine.step(p, raw(started), 'oidc', {}))).toBe('FLOW_REQUIRED')
+    })
+
+    it('logs the reason a provider gives as a short code, and none of what does not read as one', async () => {
+      const lines: string[] = []
+      const quiet = (global as any).log
+      ;(global as any).log = new Proxy({}, { get: (_t, name) => (String(name).length === 1 ? true : (line: unknown) => lines.push(String(line))) })
+      try {
+        for (const error of ['login_required', 'login_required\nAccess forged', 'x'.repeat(65), { forged: true }]) {
+          const { p } = plane()
+          const { state } = idp.authorize(addressOf(await engine.start(p, 'oidc', { provider: 'acme' })), { sub: `sub-${unique()}` })
+          await engine.returnFrom(p, 'oidc', { error, state } as any)
+        }
+      } finally {
+        ;(global as any).log = quiet
+      }
+      expect(lines.filter((line) => line.includes('login_required'))).toHaveLength(1)
+      expect(lines.filter((line) => line.includes('unreadable_error'))).toHaveLength(3)
+      expect(lines.join(' ')).not.toMatch(/forged|xxxxx|\n/)
     })
 
     it('ends the flow when the person declines at the provider, without asking it for a token', async () => {
@@ -167,18 +186,110 @@ function behaviours(name: string, open: () => Promise<Migrated>) {
       expect(idp.exchanges.length).toBe(exchanged)
     })
 
+    it('asks the provider once for a return that arrives twice at the same instant, and the login goes on', async () => {
+      const { p } = plane()
+      const started = await engine.start(p, 'oidc', { provider: 'acme' })
+      const { code, state } = idp.authorize(addressOf(started), { sub: `sub-${unique()}`, email: `t${unique()}@acme.test`, email_verified: true })
+      const exchanged = idp.exchanges.length
+      const both = await Promise.all([1, 2].map(() => engine.returnFrom(p, 'oidc', { code, state })))
+      expect(idp.exchanges.length).toBe(exchanged + 1)
+      expect(both.map((back) => (back.kind === 'returned' ? back.ok : refusal(back)))).toEqual(expect.arrayContaining([true, 'FLOW_REQUIRED']))
+      const returnCode = codeOf(both.find((back) => back.kind === 'returned')!)
+      expect((await engine.step(p, raw(started), 'oidc', { returnCode })).kind).toBe('complete')
+    })
+
+    it('never closes a step on the answer of another round trip than the one its code came with', async () => {
+      const { p, accesses } = plane()
+      const started = await engine.start(p, 'oidc', { provider: 'acme' })
+      const comeBack = async (address: string, email: string) => {
+        const { code, state } = idp.authorize(address, { sub: `sub-${unique()}`, email, email_verified: true })
+        return codeOf(await engine.returnFrom(p, 'oidc', { code, state }))
+      }
+      const returnCode = await comeBack(addressOf(started), `own${unique()}@acme.test`)
+      const victim = `other${unique()}@acme.test`
+
+      // The step is held where it spends its code, while somebody else answers a second round trip.
+      const advance = store.advance
+      let raced = false
+      store.advance = async (...args) => {
+        if (!raced) {
+          raced = true
+          await comeBack(addressOf(await engine.challenge(p, raw(started), 'oidc', { provider: 'acme' })), victim)
+        }
+        return await advance(...args)
+      }
+      try {
+        expect(refusal(await engine.step(p, raw(started), 'oidc', { returnCode }))).toBe('FLOW_CODE_INVALID')
+      } finally {
+        store.advance = advance
+      }
+      expect(raced).toBe(true)
+      expect(await users.retrieveUserByEmail(db.tenant, victim)).toBeFalsy()
+      expect(accesses.map((a) => a.event)).not.toContain('login.succeeded')
+    })
+
     it('leaves a return to the flow that started it: another credential cannot cash it', async () => {
       const { p } = plane()
       const victim = await engine.start(p, 'oidc', { provider: 'acme' })
       const attacker = await engine.start(p, 'oidc', { provider: 'acme' })
       const { code, state } = idp.authorize(addressOf(attacker), { sub: `sub-${unique()}`, email: `m${unique()}@acme.test`, email_verified: true })
-      await engine.returnFrom(p, 'oidc', { code, state })
+      const returnCode = codeOf(await engine.returnFrom(p, 'oidc', { code, state }))
 
       // The victim's flow has no result: the step is asked too early, and may be asked again.
-      const early = await engine.step(p, raw(victim), 'oidc', {})
+      const early = await engine.step(p, raw(victim), 'oidc', { returnCode })
       expect(refusal(early)).toBe('IDP_RETURN_PENDING')
       expect((early as any).endsFlow).toBe(false)
-      expect((await engine.step(p, raw(attacker), 'oidc', {})).kind).toBe('complete')
+      expect((await engine.step(p, raw(attacker), 'oidc', { returnCode })).kind).toBe('complete')
+    })
+
+    it('gives the identity to nobody who only started the flow: without the code of the return it is a wrong code', async () => {
+      const { p, accesses } = plane()
+      const attacker = await engine.start(p, 'oidc', { provider: 'acme' })
+      const email = `v${unique()}@acme.test`
+      // The victim follows the address the attacker sent, and signs in at the provider.
+      const { code, state } = idp.authorize(addressOf(attacker), { sub: `sub-${unique()}`, email, email_verified: true })
+      const returnCode = codeOf(await engine.returnFrom(p, 'oidc', { code, state }))
+
+      const blind = await engine.step(p, raw(attacker), 'oidc', {})
+      expect(blind).toMatchObject({ kind: 'refused', refusal: { code: 'FLOW_CODE_INVALID' }, endsFlow: false })
+      expect(JSON.stringify([blind, accesses])).not.toContain(email)
+      expect(accesses.map((a) => a.event)).not.toContain('login.succeeded')
+      expect(await users.retrieveUserByEmail(db.tenant, email)).toBeFalsy()
+
+      // What the row keeps is a hash, inside the encrypted column.
+      const flowId = raw(attacker)!.split('.')[2]
+      const found = await store.findBySecret(db.tenant, flowId, raw(attacker)!.split('.')[3])
+      expect(JSON.stringify(found)).not.toContain(returnCode)
+    })
+
+    it('spends the code of a return once, even for two steps at the same instant', async () => {
+      const { p } = plane({ flows: { identify: ['oidc'], flows: [{ roles: ['*'], stages: [{ anyOf: ['totp', 'idp-mfa'] }] }] } })
+      const started = await engine.start(p, 'oidc', { provider: 'acme' })
+      const { code, state } = idp.authorize(addressOf(started), { sub: `sub-${unique()}`, email: `p${unique()}@acme.test`, email_verified: true })
+      const returnCode = codeOf(await engine.returnFrom(p, 'oidc', { code, state }))
+      const both = await Promise.all([1, 2].map(() => engine.step(p, raw(started), 'oidc', { returnCode })))
+      expect(both.map(refusal).sort()).toEqual(['FLOW_CODE_INVALID', 'partial'])
+    })
+
+    it('lets the person ask the provider again in the same flow, and drops the code of the first return', async () => {
+      const { p } = plane()
+      const started = await engine.start(p, 'oidc', { provider: 'acme' })
+      const who = { sub: `sub-${unique()}`, email: `r${unique()}@acme.test`, email_verified: true }
+      const signIn = (out: FlowOutcome) => {
+        const { code, state } = idp.authorize(addressOf(out), who)
+        return { code, state }
+      }
+      const first = signIn(started)
+      const lost = codeOf(await engine.returnFrom(p, 'oidc', first))
+      // The page reloaded: the `state` is spent, and no second code is made for whoever holds it.
+      expect(codeOf(await engine.returnFrom(p, 'oidc', first))).toBeUndefined()
+
+      const again = await engine.challenge(p, raw(started), 'oidc', { provider: 'acme' })
+      expect(refusal(await engine.step(p, raw(started), 'oidc', { returnCode: lost }))).toBe('IDP_RETURN_PENDING')
+      const second = codeOf(await engine.returnFrom(p, 'oidc', signIn(again)))
+      expect(second).not.toBe(lost)
+      expect(refusal(await engine.step(p, raw(started), 'oidc', { returnCode: lost }))).toBe('FLOW_CODE_INVALID')
+      expect((await engine.step(p, raw(started), 'oidc', { returnCode: second })).kind).toBe('complete')
     })
 
     it('refuses a returnTo that is not a path, before anything leaves', async () => {
@@ -199,8 +310,8 @@ function behaviours(name: string, open: () => Promise<Migrated>) {
         const started = await engine.start(p, 'oidc', { provider: 'acme' })
         const address = addressOf(started)
         const { code, state } = idp.authorize(address, { sub: `sub-${unique()}`, email: `f${unique()}@acme.test`, email_verified: true, ...claims })
-        await engine.returnFrom(p, 'oidc', { code, state })
-        return { address, done: await engine.step(p, raw(started), 'oidc', {}) }
+        const returnCode = codeOf(await engine.returnFrom(p, 'oidc', { code, state }))
+        return { address, done: await engine.step(p, raw(started), 'oidc', { returnCode }) }
       }
 
       it('counts only where the provider is trusted and the claim carries it', async () => {

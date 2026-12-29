@@ -155,18 +155,23 @@ where it is used without passing through the configuration at all.
 | `SHUTDOWN_TIMEOUT_MS` | `30000` | milliseconds a signal gives the instance to close before the process ends with 1 (§4.1) | no key |
 | `RETENTION_PURGE` | `true` | `false` turns off the built-in `retention` job, which runs where `scheduler: true` | no key |
 | `TRUSTED_PROXIES` | unset, off | comma-separated IP addresses and CIDR ranges of the reverse proxies in front of the server (`127.0.0.1`, `172.16.0.0/12`); from them, and only from them, `X-Forwarded-For` gives `req.ip`, which the rate limits, the access log and the logs read, and `X-Forwarded-Host` the host the `subdomain` resolver takes the tenant from. Unset, `req.ip` is the connection's address, so behind a proxy every client shares one rate limit. An entry that is not an address or a range refuses the boot; `true` is not accepted, since trusting every sender lets a client pick the address its limit counts | no key |
-| `JWT_SECRET` `MFA_DB_SECRET` | none | minimum 32 characters; a weak or missing secret refuses the boot | no key |
+| `JWT_SECRET` | none | minimum 32 characters; a missing one refuses the boot, a weak one refuses it in production and logs a WARN elsewhere | no key |
+| `MFA_DB_SECRET` | `JWT_SECRET` | encrypts the MFA secrets and the client secrets of the identity providers. Same strength rule when set. Missing in production, the boot logs a WARN: a `JWT_SECRET` that changes would make every stored secret unreadable | no key |
+| `MFA_DB_SECRET_PREVIOUS` | unset | comma-separated keys that only decrypt, tried after the current one; a value read with one of them is encrypted again with the current key at that moment. How to change the key: docs/SECURITY_MFA.md. Same strength rule | no key |
 | `PACKAGE_SIGNING_KEY` | unset | signs the envelope of a tenant package and verifies it on restore; unset, a package is written unsigned and no restore runs. Same strength check as `JWT_SECRET` when set | no key |
 | `PACKAGE_VERIFY_KEYS` | unset | comma-separated keys that only verify a package: a rotated signing key, or the one of the instance a tenant moves from | no key |
 | `AUTH_MODE` | `COOKIE` | where the session travels: `COOKIE` (httpOnly cookies; the header for integration tokens only) or `BEARER`. Any other value refuses the boot | no key |
 | `COOKIE_SECRET` | — | signs the session cookies; **required in cookie mode**, so required by default, with the same strength rule as the other secrets | `secret` of the `cookie` entry in `config/plugins.ts` |
 | `COOKIE_PATH_PREFIX` | unset | the path a prefix-stripping proxy publishes the API under; the refresh cookie's `Path` starts with it, and so must a DPoP proof's `htu` path | no key |
+| `COOKIE_INSECURE` | `false` | `true` sends the session cookies without `Secure`. They carry it unless `NODE_ENV` is `development`, `memory` or `test`: an environment with any other name, or with none, is one somebody reaches over the network. Only for a deployment served over plain HTTP on purpose | no key |
 | `JWT_EXPIRES_IN` | `1h` | lifetime of the access token, and of its cookie in cookie mode | no key |
 | `JWT_REFRESH` | `true` | `false` turns renewal off: the session ends when the access token does, and the renewal routes answer 404 | no key |
 | `SESSION_IDLE_TTL` | `2592000` | seconds without a renewal before a session ends | `sessions.idleTtl`, and it **wins** over the configured value |
 | `SESSION_ABSOLUTE_TTL` | `15552000` | seconds a session may live, however often it renews | `sessions.absoluteTtl`, same rule |
-| `SESSION_GRACE_SECONDS` | `10` | seconds the just-rotated secret stays acceptable, for tabs renewing together. `0` is a legitimate value and means no tolerance | `sessions.graceSeconds`, same rule |
+| `SESSION_GRACE_SECONDS` | `10` | seconds after a rotation in which the session does not rotate again and the spent secret is answered with its successor, for tabs renewing together and answers lost on the way. Keep it far below the idle time. `0` is a legitimate value and means no tolerance | `sessions.graceSeconds`, same rule |
 | `STEP_UP_MAX_AGE` | `300` | seconds a proof of presence stays fresh for a `freshAuth` route (docs/AUTH_FLOW_V5.md §8.5); an integer between 60 and 3600, or the boot is refused | no key |
+| `RESET_PASSWORD_TOKEN_TTL` | `3600` | seconds the token of `/auth/forgot-password` stays usable | `options.reset_password_token_ttl` |
+| `CONFIRMATION_TOKEN_TTL` | `86400` | seconds a confirmation token stays usable, the first or one asked again | `options.confirmation_token_ttl` |
 | `ACCESS_LOG_IP` | `truncate` | `truncate` keeps an IPv4 /24 or an IPv6 /48 in the access log, `none` stores no address | `accessLog.ip`, and it **wins** over the configured value |
 | `ACCESS_LOG_RETENTION_DAYS` | `90` | days a tenant-plane row of the access log is kept | `accessLog.retentionDays`, same rule |
 | `ACCESS_LOG_CONTROL_RETENTION_DAYS` | `180` | days a platform row of the access log is kept | `accessLog.controlRetentionDays`, same rule |

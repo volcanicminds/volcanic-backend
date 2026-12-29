@@ -2,22 +2,16 @@ import type { FastifyReply, FastifyRequest } from 'fastify'
 import type { DataHandle, SessionManagement, SessionScope, Session } from '../../types/global.js'
 import { httpError } from './httpError.js'
 import { recordAccess } from './accessLog.js'
-import { authTimeClaim } from './stepUp.js'
-import {
-  clearSessionCookies,
-  isCookieMode,
-  refreshCookieOf,
-  setAccessCookie,
-  setRefreshCookie,
-  type Plane
-} from './credential.js'
+import { accessTokenOf, clearSessionCookies, deliverSession, isCookieMode, refreshCookieOf, type Plane } from './credential.js'
 import {
   composeRefreshCredential,
-  newSessionSecret,
+  isSecretOf,
   nextIdleExpiry,
   parseRefreshCredential,
   sessionLifetimes,
-  sessionRegistryEnabled
+  sessionRegistryEnabled,
+  successorSecret,
+  type RefreshCredential
 } from './session.js'
 
 //
@@ -32,6 +26,26 @@ import {
 // secret, an expired session and a revoked one all answer the same 401. They are the same
 // actionable fact ("log in again"), and telling them apart tells whoever is holding a stolen
 // token which of the three it is.
+//
+// One rotation in a window of `graceSeconds`, whoever asks and however many times. The next secret is
+// a function of the spent one (`successorSecret`), so several tabs, or a client whose answer was lost
+// on the way, all end with the same credential, and nobody is left two generations behind, where an
+// honest client looks like a thief. The idle clock moves with a rotation only: it lags by one window
+// at the most, which is nothing against an idle time counted in days.
+//
+// What it gives a thief who holds a spent secret inside the window: the successor, the same the owner
+// holds. That is what a tolerance costs however it is built, since the server cannot tell the two
+// apart, and it is worth a session no longer than a stolen current secret is: after the window the
+// first of the two to renew spends the secret they share, and the other one's next renewal is a
+// reuse, which closes the session.
+//
+// A renewal that meets the end of its session. Another request of the same browser may close the
+// session (a logout) or give it other credentials (a password change) while this one is under way. This
+// one then answers 401: a client that stored its answer would lose the credentials of the other, and
+// the cookies of a browser are that request's to write, so they are left alone. The row is read again
+// right before the answer, so what is left is the time between that read and the arrival of the two
+// answers. A renewal that slips through it hands out credentials that renew nothing, and an access
+// token that lives until its own expiry.
 //
 
 export interface RenewalContext<S = unknown> {
@@ -57,14 +71,8 @@ function presented(req: FastifyRequest, plane: Plane): string | undefined {
   return typeof body?.refreshToken === 'string' ? body.refreshToken : undefined
 }
 
-function secondsUntil(session: Session, idleExpiresAt: Date): number {
-  const absolute = new Date(session.absoluteExpiresAt as never).getTime()
-  const deadline = Math.min(idleExpiresAt.getTime(), Number.isNaN(absolute) ? Infinity : absolute)
-  return Math.max(0, Math.floor((deadline - Date.now()) / 1000))
-}
-
 export async function renew<S>(context: RenewalContext<S>) {
-  const { req, reply, plane, scope, ctx, manager, routing } = context
+  const { req, reply, plane, manager, routing } = context
 
   // Without a registry there is no renewal. A refresh credential nobody can consume is a
   // credential that never expires, so the honest answer is that the route does not exist here.
@@ -78,10 +86,7 @@ export async function renew<S>(context: RenewalContext<S>) {
   }
 
   const credential = parseRefreshCredential(raw)
-  if (!credential) {
-    clearSessionCookies(reply, plane)
-    return reply.status(401).send(httpError(401, 'The session has expired', 'REFRESH_REQUIRED'))
-  }
+  if (!credential) return expired(context)
 
   // The renewal is the one route where the credential arrives in the body or in a cookie scoped
   // to this path, so nothing upstream has checked which container it belongs to.
@@ -91,10 +96,31 @@ export async function renew<S>(context: RenewalContext<S>) {
     return reply.status(403).send(httpError(403, 'The token does not belong to this tenant', 'TENANT_MISMATCH'))
   }
 
-  const { graceSeconds } = sessionLifetimes()
-  const lookup = await manager.findBySecret(ctx, credential.secret, graceSeconds)
+  // A lost race is not a failure: another request rotated this secret first, closed the session or gave
+  // it other credentials, and a second look says which. That look cannot lose again, because a secret
+  // that has stopped being the current one never is again.
+  return (await attempt(context, credential)) ?? (await attempt(context, credential, true)) ?? expired(context, true)
+}
 
-  if (lookup.outcome === 'reused') {
+/** The 401 of a session that renews no more. `raced`: another request has just changed it, and the cookies are its own to write. */
+function expired({ reply, plane }: { reply: FastifyReply; plane: Plane }, raced = false) {
+  if (!raced) clearSessionCookies(reply, plane)
+  return reply.status(401).send(httpError(401, 'The session has expired', 'REFRESH_REQUIRED'))
+}
+
+/** One look at the credential and what follows from it. Null when another request changed the row in between. */
+async function attempt<S>(context: RenewalContext<S>, credential: RefreshCredential, raced = false) {
+  const { req, reply, plane, scope, ctx, manager } = context
+  const { graceSeconds } = sessionLifetimes()
+  const lookup = await manager.findBySecret(ctx, credential.secret, graceSeconds, credential.sid)
+
+  // The tag proves a secret was minted for this session and for the identifier it has. That names a
+  // session to close when the secret turns out to be spent, and never one to open. A secret whose tag
+  // does not verify closes nothing, or a `sid` alone would be enough to throw its owner out. The
+  // session is alive, so its cookies stay: a copy from before a password change ends here too.
+  if (lookup.outcome === 'named' && !isSecretOf(lookup.session, credential.secret)) return expired(context, true)
+
+  if (lookup.outcome === 'reused' || lookup.outcome === 'named') {
     // Two holders of one secret, and the server cannot tell which is the owner. Closing the
     // session is the only honest move: the legitimate user logs in again, the thief gets
     // nothing, and the event is written down where it can be counted.
@@ -116,10 +142,7 @@ export async function renew<S>(context: RenewalContext<S>) {
       .send(httpError(401, 'This session was closed because a spent credential was presented', 'SESSION_REUSE_DETECTED'))
   }
 
-  if (lookup.outcome !== 'current' && lookup.outcome !== 'grace') {
-    clearSessionCookies(reply, plane)
-    return reply.status(401).send(httpError(401, 'The session has expired', 'REFRESH_REQUIRED'))
-  }
+  if (lookup.outcome !== 'current' && lookup.outcome !== 'grace') return expired(context, raced)
 
   const session = lookup.session
   // A session opened on one plane must not be renewable on the other: in a single-tenant
@@ -132,49 +155,71 @@ export async function renew<S>(context: RenewalContext<S>) {
 
   const { subject, valid } = await context.loadSubject(session.subjectId)
   if (!valid) {
-    await manager.revokeSession(ctx, session.sid, 'subject is no longer valid')
+    // Only while the row names the subject that was looked up: a password change moves the session that
+    // goes on to a new identifier, and nobody has the old one then.
+    if (!(await manager.revokeSession(ctx, session.sid, 'subject is no longer valid', session.subjectId))) return null
     clearSessionCookies(reply, plane)
     return reply.status(403).send(httpError(403, 'Wrong refresh token'))
   }
 
-  const secret = newSessionSecret()
-  const idleExpiresAt = nextIdleExpiry(session.absoluteExpiresAt)
-  const rotated = await manager.rotate(ctx, session.sid, session.generation, { secret, idleExpiresAt })
+  const held = await credentialToKeep(context, session, credential.secret, lookup.outcome, graceSeconds)
+  if (!held) return null
 
   // The proof is copied from the row and never moved: renewing is not proving again.
-  const token = await reply.jwtSign({ ...context.claims(subject), ...authTimeClaim(session.authenticatedAt), sid: session.sid })
+  const token = await accessTokenOf(reply, context.claims(subject), session)
+  const refreshToken = held.secret ? composeRefreshCredential(credential.routing, session.sid, held.secret).raw : null
+  const standing = await manager.findBySecret(ctx, held.secret ?? credential.secret, graceSeconds)
+  if (standing.outcome !== 'current' && standing.outcome !== 'grace') return expired(context, true)
+  return deliverSession(reply, plane, { token, refreshToken }, held.session)
+}
 
-  // A lost race is not a failure. Another request of the same session rotated first, so this one
-  // hands back a fresh access token and leaves the credential alone: the caller's copy is now the
-  // previous generation, which the grace window still accepts. Minting a second live secret here
-  // is what would be wrong.
-  if (!rotated) {
-    if (isCookieMode()) {
-      setAccessCookie(reply, plane, token)
-      return { token: null, refreshToken: null }
-    }
-    return { token, refreshToken: null }
+/**
+ * The secret the caller holds from here on, and the row that says how long. Null when a rotation
+ * lost its race.
+ */
+async function credentialToKeep<S>(
+  { ctx, manager }: RenewalContext<S>,
+  session: Session,
+  secret: string,
+  outcome: 'current' | 'grace',
+  graceSeconds: number
+): Promise<{ secret: string | null; session: Session } | null> {
+  const next = successorSecret(session, secret)
+  if (outcome === 'grace') {
+    // Asked of the registry, which is the one that knows the hash of the current secret. It is
+    // another one when the two renewals ran under different keys: the caller gets its access token,
+    // and the credential to keep is the one the other request answered with.
+    const current = await manager.findBySecret(ctx, next, graceSeconds)
+    return { secret: current.outcome === 'current' && current.session.sid === session.sid ? next : null, session }
   }
 
-  // Housekeeping, on one renewal in fifty. Rows nobody can use any more pile up
-  // otherwise, and a deployment that never runs the CLI command would grow the table for ever.
-  // Awaited rather than fired and forgotten: the container is released when the response ends,
-  // and a query that outlives it would be a query on a handle somebody else already has.
-  if (Math.random() < 0.02) {
-    try {
-      const removed = await manager.purgeExpired(ctx)
-      if (removed && log.d) log.debug(`Sessions: ${removed} expired rows purged`)
-    } catch (error) {
-      // Never at the expense of the renewal: the operator's CLI command is the one that must
-      // report a failure, this one is opportunistic.
-      if (log.w) log.warn(`Sessions: the opportunistic purge failed (${(error as Error)?.message})`)
-    }
+  // Rotated inside the window: whoever holds the current secret keeps it until the window is over.
+  const rotatedAt = session.rotatedAt ? new Date(session.rotatedAt).getTime() : -Infinity
+  if (Date.now() - rotatedAt < graceSeconds * 1000) return { secret, session }
+
+  const rotated = await manager.rotate(ctx, session.sid, session.generation, {
+    secret: next,
+    idleExpiresAt: nextIdleExpiry(session.absoluteExpiresAt)
+  })
+  if (!rotated) return null
+  await maybePurge(ctx, manager)
+  return { secret: next, session: rotated }
+}
+
+/**
+ * Housekeeping, on one renewal in fifty. Rows nobody can use any more pile up otherwise, and a
+ * deployment that never runs the CLI command would grow the table for ever. Awaited rather than
+ * fired and forgotten: the container is released when the response ends, and a query that outlives
+ * it would be a query on a handle somebody else already has.
+ */
+async function maybePurge(ctx: DataHandle, manager: SessionManagement): Promise<void> {
+  if (Math.random() >= 0.02) return
+  try {
+    const removed = await manager.purgeExpired(ctx)
+    if (removed && log.d) log.debug(`Sessions: ${removed} expired rows purged`)
+  } catch (error) {
+    // Never at the expense of the renewal: the operator's CLI command is the one that must
+    // report a failure, this one is opportunistic.
+    if (log.w) log.warn(`Sessions: the opportunistic purge failed (${(error as Error)?.message})`)
   }
-
-  const refreshToken = composeRefreshCredential(credential.routing, session.sid, secret).raw
-  if (!isCookieMode()) return { token, refreshToken }
-
-  setAccessCookie(reply, plane, token)
-  setRefreshCookie(reply, plane, refreshToken, secondsUntil(session, idleExpiresAt))
-  return { token: null, refreshToken: null }
 }

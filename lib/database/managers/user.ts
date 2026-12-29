@@ -1,41 +1,57 @@
 import { randomBytes } from 'crypto'
-import bcrypt from 'bcrypt'
-import { eq, ne, and, isNull, sql, type SQL } from 'drizzle-orm'
+import { eq, ne, and, gte, isNull, lte, or, sql, type SQL, type Table } from 'drizzle-orm'
 import type { UserManagement, DataHandle, VQuery } from '../../../types/global.js'
 import { executeFind, executeCount } from '../query/index.js'
-import { encrypt, decrypt } from '../crypto.js'
+import { encrypt, decryptStored, encryptUntil, decryptUntil } from '../crypto.js'
 import { runtime, table, column, inTransaction, type UntypedDb } from './runtime.js'
 import { firstBy } from '../prepared.js'
-import { envInt } from '../env.js'
+import { hashPassword, ownerOf } from '../password.js'
 import { hasEmail, normalizeEmail } from '../email.js'
+import { uuidv7 } from '../uuid.js'
+import { forgetAttempts } from './flowAttempts.js'
+import { renewIdentifier } from './identifier.js'
 import { keepingLastHolder } from './lastHolder.js'
 import { whereStepUnspent } from './mfaStep.js'
+import { hashSecret } from './session.js'
 
 //
 // The user manager, over Drizzle.
 //
-// Three properties are security and not detail: bcrypt at cost 12, a comparison that costs the
-// same whether or not the email exists, and a reset token that carries its own expiry.
+// Three properties are security and not detail: bcrypt at the configured cost, a comparison that
+// costs the same whether or not the email exists (`../password.ts`, for both planes), and a reset
+// token that carries its own expiry.
 //
-//
-// The work factor, from the environment with a FLOOR.
-//
-// A hard-coded factor fits the one machine it was measured on: a deployment on slower
-// hardware pays whatever that costs and a deployment on faster hardware under-spends, and
-// neither can say so. The cost is measured on the machine that will run it, which is only
-// worth doing if the answer can be applied.
-//
-// The floor is the point: a tunable work factor is also a way to weaken every password in the
-// database with one environment variable, and nothing downstream would report it. Twelve is
-// the minimum whatever anyone writes; the ceiling keeps a typo from making every login a
-// thirty-second wait, which is a denial of service typed by an operator.
-//
-const BCRYPT_COST = envInt('BCRYPT_COST', 12, { min: 12, max: 20 })
 
-// A real bcrypt hash at the same cost, compared against when the user does not exist, so the
-// response takes the same time either way. Without it, timing answers the question "is this
-// address registered?" that the uniform messages of docs/API_V5.md §2.1 refuse to answer.
-const DUMMY_PASSWORD_HASH = '$2b$12$4sLKI6Ag4n6KjUBPqA4oJuAthEdYgbwUj7oIR8yj7IekjUCzUFRD2'
+/** Seconds a confirmation token lasts when the caller names no other lifetime. */
+const CONFIRMATION_TOKEN_TTL = 24 * 60 * 60
+
+/**
+ * A token to mail, `<epochSeconds>.<random>`: it carries its own deadline, so a stolen one is
+ * useless after it. The row recognises it by `hashSecret` of the whole string, and the mint is the
+ * only place that has it in clear.
+ */
+const mailedToken = (ttlSeconds: number): string =>
+  `${Math.floor(Date.now() / 1000) + ttlSeconds}.${crypto.randomUUID().replace(/-/g, '')}`
+
+/**
+ * What the row keeps of a confirmation token, `<epochSeconds>.<hashSecret(token)>`. The hash is what
+ * recognises it; the deadline beside it, less the lifetime, tells when it was minted.
+ */
+const keptConfirmation = (token: string): string => `${String(token).split('.')[0]}.${hashSecret(token)}`
+
+/** What each column keeps of the token mailed for it. */
+const keptToken = { resetPasswordToken: hashSecret, confirmationToken: keptConfirmation }
+
+/** Between two tokens anybody can ask for by knowing the address: the one just mailed stays good. */
+const MAILED_TOKEN_SPACING_SECONDS = 60
+
+/**
+ * Whether the token behind `kept` is less than a minute old. The distance counts in both directions,
+ * for two processes whose clocks differ, and so that a lifetime changed in the configuration does
+ * not hold an account back.
+ */
+const justMinted = (kept: string, ttlSeconds: number): boolean =>
+  Math.abs(Date.now() / 1000 - (Number(kept.split('.')[0]) - ttlSeconds)) < MAILED_TOKEN_SPACING_SECONDS
 
 // Same literal as `EMAIL_ALREADY_REGISTERED` in lib/config/constants.ts, which is where it is
 // documented. It cannot be imported from there: the boundary checked in CI forbids the data
@@ -79,6 +95,26 @@ export async function writingEmail<T>(
   }
 }
 
+/**
+ * The secret of a factor whose first code was right, on either plane. It never replaces a factor
+ * that is on, and with `from` it lands only while the account still has that identifier: whatever
+ * ended the sessions of the account while the secret was being sealed wins.
+ */
+export async function writeMfaSecret(db: UntypedDb, accounts: Table, id: string, secret: string, from?: string | null): Promise<boolean> {
+  const rows = await db
+    .update(accounts)
+    .set({ mfaSecret: await encrypt(secret), mfaType: 'totp', mfaEnrolment: null, updatedAt: new Date() })
+    .where(
+      and(
+        eq(column(accounts, 'id'), id as never),
+        eq(column(accounts, 'mfaEnabled'), false as never),
+        from ? eq(column(accounts, 'externalId'), from as never) : undefined
+      )
+    )
+    .returning({ id: column(accounts, 'id') })
+  return rows.length > 0
+}
+
 // The shape every reader of `attributes` relies on: names to lists of non-empty strings, a
 // single value being a list of one. The route schema checks it with its limits; this is for the
 // callers that write without passing through a route.
@@ -113,6 +149,13 @@ export function createUserManager(): UserManagement {
     const { user } = users(ctx, what)
     return await one(ctx, what, eq(column(user, field), value as never))
   }
+
+  /**
+   * The row a mailed token is spent on: the account, and with a token only while `field` still holds
+   * what is kept of it. The UPDATE empties that column, so of two requests with one token one finds the row.
+   */
+  const spending = (user: Table, id: unknown, field: keyof typeof keptToken, token?: string) =>
+    and(eq(column(user, 'id'), id as never), token === undefined ? undefined : eq(column(user, field), keptToken[field](token) as never))
 
   return {
     isImplemented: () => true,
@@ -170,20 +213,25 @@ export function createUserManager(): UserManagement {
       // Without a password the account gets one nobody knows: its holder sets the first through
       // the reset, and no value a caller could guess is ever stored.
       const secret = data.password ? String(data.password) : randomBytes(32).toString('base64url')
-      const password = await bcrypt.hash(secret, BCRYPT_COST)
+      const password = await hashPassword(secret)
+      // An account that starts unconfirmed gets the secret that confirms it, or
+      // `/auth/confirm-email` has nothing to match and only an administrator could confirm it.
+      const confirmationToken = data.confirmed ? null : mailedToken(Number(data.confirmationTokenTtl ?? CONFIRMATION_TOKEN_TTL))
+      // Minted here and not by the columns: a taken address is refused with the two its account would
+      // have had, and a registration answers with them as it does with real ones.
+      const identifiers = { id: uuidv7(), externalId: uuidv7() }
 
       const insert = async (on: unknown) => {
         const rows = await runtime(on, 'userManager.createUser')
           .db.insert(user)
           .values({
+            ...identifiers,
             email,
             username: data.username ?? null,
             password,
             confirmed: data.confirmed ?? false,
             confirmedAt: data.confirmed ? new Date() : null,
-            // An account that starts unconfirmed gets the secret that confirms it, or
-            // `/auth/confirm-email` has nothing to match and only an administrator could confirm it.
-            confirmationToken: data.confirmed ? null : crypto.randomUUID().replace(/-/g, ''),
+            confirmationToken: confirmationToken && keptConfirmation(confirmationToken),
             // Only a self-created account under `approval` waits; every other path passes nothing.
             approved: data.approved ?? true,
             roles: data.roles ?? [],
@@ -192,7 +240,7 @@ export function createUserManager(): UserManagement {
             passwordChangedAt: new Date()
           })
           .returning()
-        return rows[0]
+        return { ...rows[0], confirmationToken }
       }
 
       try {
@@ -208,7 +256,7 @@ export function createUserManager(): UserManagement {
         // Anything else is rethrown as it is, because a caller that reads a taken address into
         // a broken migration is worse off than one that sees the real error.
         if (isUniqueViolation(err) && (await one(ctx, 'createUser', hasEmail(column(user, 'email'), email)))) {
-          throw emailTaken()
+          throw Object.assign(emailTaken(), identifiers)
         }
         throw err
       }
@@ -235,6 +283,11 @@ export function createUserManager(): UserManagement {
       const email = normalizeEmail(values.email)
       if (!email) throw new Error('A user needs an email')
       values.email = email
+      // What was mailed to the address the account leaves ends with it. The statement compares, so the
+      // same address saved again ends nothing, and no address read before decides.
+      for (const field of ['resetPasswordToken', 'resetPasswordTokenAt', 'confirmationToken']) {
+        values[field] = sql`case when ${hasEmail(column(user, 'email'), email)} then ${column(user, field)} end`
+      }
       return await writingEmail(
         ctx,
         `${NAME}.updateUserById`,
@@ -253,12 +306,7 @@ export function createUserManager(): UserManagement {
       return rows.length > 0
     },
 
-    async resetExternalId(ctx: DataHandle, id: string) {
-      const { handle, user } = users(ctx, 'resetExternalId')
-      const externalId = crypto.randomUUID()
-      await handle.db.update(user).set({ externalId }).where(eq(column(user, 'id'), id as never))
-      return externalId
-    },
+    resetExternalId: async (ctx, id, options) => await renewIdentifier(ctx, `${NAME}.resetExternalId`, 'tenant', id, options),
 
     retrieveUserById: (ctx, id) => byColumn(ctx, 'retrieveUserById', 'id', id),
     // Every authenticated request on a tenant reads this row: prepared.
@@ -268,9 +316,9 @@ export function createUserManager(): UserManagement {
     },
     retrieveUserByUsername: (ctx, username) => byColumn(ctx, 'retrieveUserByUsername', 'username', username),
     retrieveUserByResetPasswordToken: (ctx, token) =>
-      byColumn(ctx, 'retrieveUserByResetPasswordToken', 'resetPasswordToken', token),
+      byColumn(ctx, 'retrieveUserByResetPasswordToken', 'resetPasswordToken', hashSecret(token)),
     retrieveUserByConfirmationToken: (ctx, token) =>
-      byColumn(ctx, 'retrieveUserByConfirmationToken', 'confirmationToken', token),
+      byColumn(ctx, 'retrieveUserByConfirmationToken', 'confirmationToken', keptConfirmation(token)),
 
     retrieveUserByEmail: async (ctx, email) => {
       const { user } = users(ctx, 'retrieveUserByEmail')
@@ -278,15 +326,13 @@ export function createUserManager(): UserManagement {
     },
 
     async retrieveUserByPassword(ctx: DataHandle, email: string, password: string) {
-      const { user } = users(ctx, 'retrieveUserByPassword')
+      const { handle, user } = users(ctx, 'retrieveUserByPassword')
       const found = await one(
         ctx,
         'retrieveUserByPassword',
         and(hasEmail(column(user, 'email'), email), isNull(column(user, 'deletedAt')))
       )
-      // Always compare, even with no user: the cost of the answer must not reveal the answer.
-      const matches = await bcrypt.compare(String(password ?? ''), found?.password || DUMMY_PASSWORD_HASH)
-      return found && matches ? found : null
+      return await ownerOf(handle.db, user, found, password)
     },
 
     async changePassword(ctx: DataHandle, email: string, password: string, oldPassword: string) {
@@ -294,51 +340,101 @@ export function createUserManager(): UserManagement {
       const found = await this.retrieveUserByPassword(ctx, email, oldPassword)
       if (!found) return false
 
-      await handle.db
+      // Hashing takes a while: a reset or a block committed in it wins, because the password that
+      // was checked is not the account's any more, or the account may not act.
+      const rows = await handle.db
         .update(user)
-        .set({ password: await bcrypt.hash(String(password), BCRYPT_COST), passwordChangedAt: new Date(), updatedAt: new Date() })
-        .where(eq(column(user, 'id'), found.id as never))
-      return true
+        .set({ password: await hashPassword(String(password)), passwordChangedAt: new Date(), updatedAt: new Date() })
+        .where(
+          and(
+            eq(column(user, 'id'), found.id as never),
+            eq(column(user, 'password'), found.password as never),
+            eq(column(user, 'blocked'), false as never),
+            isNull(column(user, 'deletedAt'))
+          )
+        )
+        .returning({ id: column(user, 'id') })
+      return rows.length > 0
     },
 
-    async forgotPassword(ctx: DataHandle, email: string, ttlSeconds = 3600) {
+    async forgotPassword(ctx: DataHandle, email: string, ttlSeconds = 3600, { spaced = false }: { spaced?: boolean } = {}) {
       const { handle, user } = users(ctx, 'forgotPassword')
       const found = await this.retrieveUserByEmail(ctx, email)
       if (!found || found.blocked) return null
 
-      // The token carries its own expiry, so a stolen one is useless after it: `<epoch>.<secret>`.
-      const expiresAt = Math.floor(Date.now() / 1000) + ttlSeconds
-      const token = `${expiresAt}.${crypto.randomUUID().replace(/-/g, '')}`
-
-      await handle.db
+      const token = mailedToken(ttlSeconds)
+      const now = Date.now()
+      const mintedAt = column(user, 'resetPasswordTokenAt')
+      const rows = await handle.db
         .update(user)
-        .set({ resetPasswordToken: token, resetPasswordTokenAt: new Date(), updatedAt: new Date() })
-        .where(eq(column(user, 'id'), found.id as never))
-      return token
+        .set({ resetPasswordToken: hashSecret(token), resetPasswordTokenAt: new Date(now), updatedAt: new Date(now) })
+        .where(
+          and(
+            eq(column(user, 'id'), found.id as never),
+            eq(column(user, 'blocked'), false as never),
+            // The distance counts in both directions, as in `justMinted`.
+            spaced
+              ? or(
+                  isNull(mintedAt),
+                  lte(mintedAt, new Date(now - MAILED_TOKEN_SPACING_SECONDS * 1000) as never),
+                  gte(mintedAt, new Date(now + MAILED_TOKEN_SPACING_SECONDS * 1000) as never)
+                )
+              : undefined
+          )
+        )
+        .returning({ id: column(user, 'id') })
+      return rows.length > 0 ? token : null
     },
 
-    async resetPassword(ctx: DataHandle, user: { id: unknown }, password: string) {
+    async renewConfirmationToken(ctx: DataHandle, email: string, ttlSeconds = CONFIRMATION_TOKEN_TTL) {
+      const { handle, user } = users(ctx, 'renewConfirmationToken')
+      const found = await this.retrieveUserByEmail(ctx, email)
+      if (!found || found.deletedAt || found.blocked || found.confirmed) return null
+      const kept = column(user, 'confirmationToken')
+      const before: string | null = found.confirmationToken ?? null
+      if (before !== null && justMinted(before, ttlSeconds)) return null
+
+      const token = mailedToken(ttlSeconds)
+      const rows = await handle.db
+        .update(user)
+        .set({ confirmationToken: keptConfirmation(token), updatedAt: new Date() })
+        .where(
+          and(
+            eq(column(user, 'id'), found.id as never),
+            eq(column(user, 'confirmed'), false as never),
+            eq(column(user, 'blocked'), false as never),
+            // Of two requests together the first replaces the token, and the second no longer finds it.
+            before === null ? isNull(kept) : eq(kept, before as never)
+          )
+        )
+        .returning({ id: column(user, 'id') })
+      return rows.length > 0 ? token : null
+    },
+
+    async resetPassword(ctx: DataHandle, user: { id: unknown }, password: string, token?: string) {
       const { handle, user: t } = users(ctx, 'resetPassword')
-      await handle.db
+      const rows = await handle.db
         .update(t)
         .set({
-          password: await bcrypt.hash(String(password), BCRYPT_COST),
+          password: await hashPassword(String(password)),
           passwordChangedAt: new Date(),
           resetPasswordToken: null,
           resetPasswordTokenAt: null,
           updatedAt: new Date()
         })
-        .where(eq(column(t, 'id'), user.id as never))
-      return true
+        .where(spending(t, user.id, 'resetPasswordToken', token))
+        .returning({ id: column(t, 'id') })
+      return rows.length > 0
     },
 
-    async userConfirmation(ctx: DataHandle, user: { id: unknown }) {
+    async userConfirmation(ctx: DataHandle, user: { id: unknown }, token?: string) {
       const { handle, user: t } = users(ctx, 'userConfirmation')
-      await handle.db
+      const rows = await handle.db
         .update(t)
         .set({ confirmed: true, confirmedAt: new Date(), confirmationToken: null, updatedAt: new Date() })
-        .where(eq(column(t, 'id'), user.id as never))
-      return true
+        .where(spending(t, user.id, 'confirmationToken', token))
+        .returning({ id: column(t, 'id') })
+      return rows.length > 0
     },
 
     async blockUserById(ctx: DataHandle, id: string, reason: string) {
@@ -381,6 +477,10 @@ export function createUserManager(): UserManagement {
         change
       ),
 
+    async within(ctx, change) {
+      return await inTransaction(ctx, `${NAME}.within`, (bound) => change(bound as unknown as typeof ctx))
+    },
+
     async countQuery(ctx: DataHandle, data: VQuery) {
       const { handle, user } = users(ctx, 'countQuery')
       return await executeCount(handle, user, data as never)
@@ -392,18 +492,36 @@ export function createUserManager(): UserManagement {
     },
 
     // --- MFA ---------------------------------------------------------------------
-    async saveMfaSecret(ctx: DataHandle, userId: string, secret: string) {
-      const { handle, user } = users(ctx, 'saveMfaSecret')
+    async saveMfaEnrolment(ctx: DataHandle, userId: string, secret: string, expiresAt: Date) {
+      const { handle, user } = users(ctx, 'saveMfaEnrolment')
       await handle.db
         .update(user)
-        .set({ mfaSecret: await encrypt(secret), mfaType: 'totp', updatedAt: new Date() })
+        .set({ mfaEnrolment: await encryptUntil(secret, expiresAt), updatedAt: new Date() })
         .where(eq(column(user, 'id'), userId as never))
       return true
     },
 
+    async retrieveMfaEnrolment(ctx: DataHandle, userId: string) {
+      const found = await byColumn(ctx, 'retrieveMfaEnrolment', 'id', userId)
+      return await decryptUntil(found?.mfaEnrolment)
+    },
+
+    async saveMfaSecret(ctx: DataHandle, userId: string, secret: string, { from }: { from?: string | null } = {}) {
+      const { handle, user } = users(ctx, 'saveMfaSecret')
+      return await writeMfaSecret(handle.db, user, userId, secret, from)
+    },
+
     async retrieveMfaSecret(ctx: DataHandle, userId: string) {
-      const found = await byColumn(ctx, 'retrieveMfaSecret', 'id', userId)
-      return found?.mfaSecret ? await decrypt(found.mfaSecret) : null
+      const { handle, user } = users(ctx, 'retrieveMfaSecret')
+      const sealed = (await byColumn(ctx, 'retrieveMfaSecret', 'id', userId))?.mfaSecret as string | null | undefined
+      if (!sealed) return null
+      // Only over the value that was read: a factor enrolled or reset meanwhile is not put back.
+      return await decryptStored(sealed, (renewed) =>
+        handle.db
+          .update(user)
+          .set({ mfaSecret: renewed })
+          .where(and(eq(column(user, 'id'), userId as never), eq(column(user, 'mfaSecret'), sealed as never)))
+      )
     },
 
     async enableMfa(ctx: DataHandle, userId: string) {
@@ -414,10 +532,12 @@ export function createUserManager(): UserManagement {
 
     async disableMfa(ctx: DataHandle, userId: string) {
       const { handle, user } = users(ctx, 'disableMfa')
-      await handle.db
+      const [row] = await handle.db
         .update(user)
-        .set({ mfaEnabled: false, mfaSecret: null, mfaLastUsedCounter: null, updatedAt: new Date() })
+        .set({ mfaEnabled: false, mfaSecret: null, mfaEnrolment: null, mfaLastUsedCounter: null, updatedAt: new Date() })
         .where(eq(column(user, 'id'), userId as never))
+        .returning({ externalId: column(user, 'externalId') })
+      if (row) await forgetAttempts(handle, row.externalId, 'tenant')
       return true
     },
 

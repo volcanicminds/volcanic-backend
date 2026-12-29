@@ -1,4 +1,4 @@
-import { and, eq, gt, isNull, lte, or, sql } from 'drizzle-orm'
+import { and, eq, gt, isNull, lte, ne, or, sql } from 'drizzle-orm'
 import crypto from 'crypto'
 import type { DataHandle, Session, SessionLookup, SessionManagement } from '../../../types/global.js'
 import { runtime, table, column } from './runtime.js'
@@ -69,6 +69,7 @@ export function createSessionManager(): SessionManagement {
       const rows = await handle.db
         .insert(session)
         .values({
+          sid: String(data.sid),
           subjectId: String(data.subjectId),
           scope: data.scope,
           secretHash: hashSecret(String(data.secret)),
@@ -90,10 +91,13 @@ export function createSessionManager(): SessionManagement {
      * The current generation answers first. If it does not match, the previous one is tried,
      * and the difference between `grace` and `reused` is only how long ago the rotation was:
      * inside the window it is two tabs renewing together, outside it is a secret that should no
-     * longer exist anywhere. Unknown, revoked and expired are answers too, never exceptions:
-     * this runs on a credential a stranger chose, so every shape of it must have an outcome.
+     * longer exist anywhere. An older generation left no hash here: `sid` is the session the
+     * credential says it belongs to, and while that one lives the answer is `named`, which proves
+     * nothing. Whether the secret was ever minted for that row is the caller's to tell. Unknown,
+     * revoked and expired are answers too, never exceptions: this runs on a credential a stranger
+     * chose, so every shape of it must have an outcome.
      */
-    async findBySecret(ctx: DataHandle, secret: string, graceSeconds: number): Promise<SessionLookup> {
+    async findBySecret(ctx: DataHandle, secret: string, graceSeconds: number, sid?: string): Promise<SessionLookup> {
       const hash = hashSecret(String(secret ?? ''))
       const now = new Date()
 
@@ -106,7 +110,12 @@ export function createSessionManager(): SessionManagement {
       }
 
       const previous = await oneBy(ctx, 'findBySecret', 'previousSecretHash', hash)
-      if (!previous) return { outcome: 'unknown' }
+      if (!previous) {
+        const session = sid ? await oneBy(ctx, 'findBySecret', 'sid', sid) : null
+        if (!session) return { outcome: 'unknown' }
+        const state = stateOf(session, now)
+        return { outcome: state === 'live' ? 'named' : state, session }
+      }
       if (asDate(previous.revokedAt)) return { outcome: 'revoked', session: previous }
 
       const rotatedAt = asDate(previous.rotatedAt)
@@ -176,24 +185,64 @@ export function createSessionManager(): SessionManagement {
       return (rows[0] as Session) ?? null
     },
 
-    async revokeSession(ctx: DataHandle, sid: string, reason: string) {
+    async revokeSession(ctx: DataHandle, sid: string, reason: string, subjectId?: string) {
       const { handle, session } = sessions(ctx, 'revokeSession')
       const rows = await handle.db
         .update(session)
         .set({ revokedAt: new Date(), revokedReason: reason })
-        .where(and(eq(column(session, 'sid'), sid as never), isNull(column(session, 'revokedAt'))))
+        .where(
+          and(
+            eq(column(session, 'sid'), sid as never),
+            subjectId === undefined ? undefined : eq(column(session, 'subjectId'), subjectId as never),
+            isNull(column(session, 'revokedAt'))
+          )
+        )
         .returning()
       return rows.length > 0
     },
 
-    async revokeAllOfSubject(ctx: DataHandle, subjectId: string, reason: string) {
+    async revokeAllOfSubject(ctx: DataHandle, subjectId: string, reason: string, exceptSid?: string) {
       const { handle, session } = sessions(ctx, 'revokeAllOfSubject')
       const rows = await handle.db
         .update(session)
         .set({ revokedAt: new Date(), revokedReason: reason })
-        .where(and(eq(column(session, 'subjectId'), subjectId as never), isNull(column(session, 'revokedAt'))))
+        .where(
+          and(
+            eq(column(session, 'subjectId'), subjectId as never),
+            isNull(column(session, 'revokedAt')),
+            exceptSid ? ne(column(session, 'sid'), exceptSid as never) : undefined
+          )
+        )
         .returning()
       return rows.length
+    },
+
+    /**
+     * One statement for the identifier and the secret, so no copy of the old one ever opens the moved
+     * session. The generation moves too: a renewal that read the row before does not write over it.
+     */
+    async moveSession(ctx: DataHandle, sid: string, from: string, to: string, secret: string) {
+      const { handle, session } = sessions(ctx, 'moveSession')
+      const now = new Date()
+      const rows = await handle.db
+        .update(session)
+        .set({
+          subjectId: to,
+          secretHash: hashSecret(String(secret)),
+          previousSecretHash: null,
+          generation: sql`${column(session, 'generation')} + 1`,
+          rotatedAt: now,
+          lastUsedAt: now
+        })
+        .where(
+          and(
+            eq(column(session, 'sid'), sid as never),
+            eq(column(session, 'subjectId'), from as never),
+            isNull(column(session, 'revokedAt'))
+          )
+        )
+        .returning()
+      return (rows[0] as Session) ?? null
     },
 
     async listOfSubject(ctx: DataHandle, subjectId: string) {

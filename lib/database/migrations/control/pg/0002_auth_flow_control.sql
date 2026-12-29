@@ -10,7 +10,8 @@ CREATE TABLE "access_log" (
 	"provider" text,
 	"flow_id" text,
 	"sid" text,
-	"ip" text
+	"ip" text,
+	"impersonation_id" text
 );
 --> statement-breakpoint
 CREATE TABLE "auth_flow" (
@@ -29,6 +30,7 @@ CREATE TABLE "auth_flow" (
 	"challenge_attempts" integer DEFAULT 0 NOT NULL,
 	"challenge_sends" integer DEFAULT 0 NOT NULL,
 	"last_sent_at" timestamp with time zone,
+	"last_attempt_at" timestamp with time zone,
 	"state_hash" text,
 	"external" text,
 	"external_result" jsonb,

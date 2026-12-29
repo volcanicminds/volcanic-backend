@@ -446,7 +446,7 @@ the checkout's copies — `volcanic-backend-sample/scripts/link-peers.mjs` does 
 | `AUTH_MODE=cookie`, `AUTH_MODE=Cookie`, a typo | read as `BEARER`, in silence | the case is ignored; anything that is not `COOKIE` or `BEARER` **refuses the boot** |
 | cookie mode and the `Authorization` header | the header was not read at all | read, for **integration tokens only**; a session token there is `401 CREDENTIAL_CHANNEL` |
 | cookie mode and renewal | none: login answered `refreshToken: null` and the session ended with the cookie | a refresh cookie limited to the renewal route; `POST /auth/refresh-token` with an empty body |
-| cookie lifetime | `maxAge: 86400` written by hand, next to a 15-day JWT | `Max-Age` read from the token's own `exp` |
+| cookie lifetime | `maxAge: 86400` written by hand, next to a 15-day JWT | both session cookies live as long as the session row, the earlier of its two deadlines; the access token inside keeps its own `exp` |
 | `JWT_EXPIRES_IN` default | `15d` | **`1h`** |
 | platform session in cookie mode | written into `auth_token`, the tenant cookie, with the refresh token in the body | its own pair, `control_token` and `control_refresh_token` |
 | MFA in cookie mode | `tempToken` in the body, verification read the header by hand: MFA users could not log in | the pre-auth token in the cookie, `tempToken: null` |
@@ -591,9 +591,9 @@ and it makes the theft an event somebody can count. The full reasoning is `docs/
   that keeps presenting the one from the login gets one grace window and then closes its own session
   with `SESSION_REUSE_DETECTED`, which is the mechanism working as designed, not a regression.
 - A browser client in cookie mode changes nothing: the cookies are rewritten by the renewal as before.
-- Two tabs renewing at the same instant are fine, and that is what `SESSION_GRACE_SECONDS` is for. A
-  client that renews from several processes with a clock further apart than the window needs a longer
-  one, not a retry.
+- Tabs renewing at the same instant are fine, and that is what `SESSION_GRACE_SECONDS` is for: inside it
+  every renewal answers the same credential, which each client stores. A client that renews from several
+  processes with a clock further apart than the window needs a longer one, not a retry.
 
 ---
 
@@ -637,7 +637,7 @@ docs/AUTH_FLOW_V5.md, and a second factor, an email code or a provider login are
 | a second factor owed | 202 `{ mfaRequired, mfaSetupRequired, tempToken }`, a JWT with `role: 'pre-auth-mfa'` valid 5 minutes | 202 `{ flow, expiresAt, stage: { options } }`: an opaque flow credential, in the `auth_flow` cookie (cookie mode) or in the body (bearer mode) |
 | verifying the code | `POST /auth/mfa/verify { token }` with `Authorization: Bearer <tempToken>` (the platform read it from the body) | `POST /auth/flow/step { method: 'totp', code }`, the credential never in `Authorization` |
 | enrolment forced by `MANDATORY` | `/auth/mfa/setup` and `/auth/mfa/enable` with the temporary token; `enable` returned the session | inside the flow: `step { method: 'totp', action: 'enrol' }`, then `step { method: 'totp', code }` completes the login |
-| `/auth/mfa/setup`, `/auth/mfa/enable` | reachable with the temporary token | need a complete session; `enable` answers `defaultResponse` and **issues no session** |
+| `/auth/mfa/setup`, `/auth/mfa/enable` | reachable with the temporary token | need a complete, fresh session; `enable` takes `{ token }` alone, the secret staying on the server between the two, answers `defaultResponse` and **issues no session** |
 | a failed platform login | 403 `Wrong credentials`, no code | **401** `AUTH_INVALID_CREDENTIALS`, as the tenant plane |
 | a JWT with a `role` claim | the temporary token, confined by a list of eight routes | refused on every route with 401 |
 | wrong TOTP codes | limited per IP only | five per flow, then `FLOW_ATTEMPTS_EXHAUSTED`; the account is never locked |
@@ -819,14 +819,18 @@ boolean, not the row as in v4: the route answers `ok` with it and rotates the id
   sign in get 403.
 - `PUT /users/:id` ignores `blocked`, `blockedReason` and `blockedAt`: call `/block` and `/unblock`.
 - `POST /auth/register` ignores every field about roles: the account holds `public`.
-- `change-password`, `reset-password`, `confirm-email` and `invalidate-tokens` answer `{ ok: true }`,
+- `change-password` answers `{ ok, token }` and ends every session but the caller's, who stores the
+  new access token in bearer mode (`docs/API_V5.md` §2.3).
+- `reset-password`, `confirm-email` and `invalidate-tokens` answer `{ ok: true }`,
   without the user.
 - A new password is refused over 72 bytes in UTF-8, and accepts spaces and letters of any alphabet
   (docs/API_V5.md §2.1).
 
 A custom `userManager` or `systemUserManager` also implements `keepingLastHolder` and
-`recordMfaCounter`, which spends one TOTP step and answers whether it did, and stores every address
-trimmed and lowercase (docs/MANAGERS_V5.md §3).
+`recordMfaCounter`, which spends one TOTP step and answers whether it did, implements `within` where
+it has a transaction to offer, and stores every address trimmed and lowercase (docs/MANAGERS_V5.md
+§3). A custom `userManager` implements `renewConfirmationToken` too, for
+`POST /auth/resend-confirmation`.
 
 ## 35. The upload endpoint wants a subject
 

@@ -6,7 +6,7 @@ import type {
   IdentityProviderType,
   OidcProviderSettings
 } from '../../../types/global.js'
-import { encrypt, decrypt } from '../crypto.js'
+import { encrypt, decryptStored } from '../crypto.js'
 import { control, table, column } from './runtime.js'
 
 //
@@ -16,7 +16,8 @@ import { control, table, column } from './runtime.js'
 // The client secret is encrypted with the function that encrypts the MFA seed (`../crypto.ts`,
 // key `MFA_DB_SECRET` with `JWT_SECRET` as fallback) and decrypted here, because the core may not
 // import the data layer's crypto. Only `get` returns it: `list`, `create` and `update` answer the
-// provider without it, so a listing route cannot leak it by forgetting to strip a field.
+// provider without it, so a listing route cannot leak it by forgetting to strip a field. `get` also
+// seals again with the current key what a key of `MFA_DB_SECRET_PREVIOUS` sealed.
 //
 const NAME = 'identityProviderManager'
 
@@ -69,7 +70,16 @@ export function createIdentityProviderManager(): IdentityProviderManagement {
       const rows = await handle.db.select().from(provider).where(whereKey(provider, tenantId, key)).limit(1)
       const row = rows[0] as ProviderRow | undefined
       if (!row) return null
-      return { ...toProvider(row), clientSecret: row.secretEnc ? await decrypt(row.secretEnc) : null }
+      const sealed = row.secretEnc
+      if (!sealed) return { ...toProvider(row), clientSecret: null }
+      // Only over the value that was read: a secret replaced meanwhile is not put back.
+      const clientSecret = await decryptStored(sealed, (renewed) =>
+        handle.db
+          .update(provider)
+          .set({ secretEnc: renewed })
+          .where(and(whereKey(provider, tenantId, key), eq(column(provider, 'secretEnc'), sealed as never)))
+      )
+      return { ...toProvider(row), clientSecret }
     },
 
     async create(ctx: ControlHandle, data) {

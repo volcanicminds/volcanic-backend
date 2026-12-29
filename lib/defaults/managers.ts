@@ -58,9 +58,10 @@ const USER_METHODS = [
   'isValidUser', 'isPasswordToBeChanged', 'createUser', 'updateUserById', 'deleteUser', 'resetExternalId',
   'retrieveUserById', 'retrieveUserByExternalId', 'retrieveUserByEmail', 'retrieveUserByUsername',
   'retrieveUserByResetPasswordToken', 'retrieveUserByConfirmationToken', 'retrieveUserByPassword',
-  'changePassword', 'forgotPassword', 'resetPassword', 'userConfirmation',
-  'blockUserById', 'unblockUserById', 'approveUserById', 'keepingLastHolder', 'countQuery', 'findQuery',
-  'saveMfaSecret', 'retrieveMfaSecret', 'enableMfa', 'disableMfa', 'recordMfaCounter', 'forceDisableMfa'
+  'changePassword', 'forgotPassword', 'resetPassword', 'renewConfirmationToken', 'userConfirmation',
+  'blockUserById', 'unblockUserById', 'approveUserById', 'keepingLastHolder', 'within', 'countQuery', 'findQuery',
+  'saveMfaEnrolment', 'retrieveMfaEnrolment', 'saveMfaSecret', 'retrieveMfaSecret', 'enableMfa', 'disableMfa',
+  'recordMfaCounter', 'forceDisableMfa'
 ] as const
 
 const TOKEN_METHODS = [
@@ -81,14 +82,15 @@ const TENANT_METHODS = [
 const SYSTEM_USER_METHODS = [
   'createSystemUser', 'updateSystemUserById', 'deleteSystemUser', 'retrieveSystemUserById',
   'retrieveSystemUserByEmail', 'retrieveSystemUserByExternalId', 'retrieveSystemUserByPassword',
-  'blockSystemUserById', 'unblockSystemUserById', 'keepingLastHolder', 'countQuery', 'findQuery',
-  'saveMfaSecret', 'retrieveMfaSecret', 'enableMfa', 'disableMfa', 'recordMfaCounter'
+  'resetExternalId', 'blockSystemUserById', 'unblockSystemUserById', 'keepingLastHolder', 'countQuery', 'findQuery',
+  'saveMfaEnrolment', 'retrieveMfaEnrolment', 'saveMfaSecret', 'retrieveMfaSecret', 'enableMfa', 'disableMfa', 'recordMfaCounter'
 ] as const
 
 const IMPERSONATION_METHODS = ['openImpersonation', 'getImpersonation', 'revokeImpersonation', 'findQuery'] as const
 
 const SESSION_METHODS = [
-  'openSession', 'findBySecret', 'rotate', 'markAuthenticated', 'revokeSession', 'revokeAllOfSubject', 'listOfSubject', 'purgeExpired'
+  'openSession', 'findBySecret', 'rotate', 'markAuthenticated', 'revokeSession', 'revokeAllOfSubject', 'moveSession',
+  'listOfSubject', 'purgeExpired'
 ] as const
 
 const DESTRUCTION_METHODS = ['openRequest', 'findLiveRequest', 'spendAttempt', 'checkCode', 'consumeRequest'] as const
@@ -96,7 +98,7 @@ const DESTRUCTION_METHODS = ['openRequest', 'findLiveRequest', 'spendAttempt', '
 const MFA_METHODS = ['generateSetup', 'verify'] as const
 
 const AUTH_FLOW_METHODS = [
-  'openFlow', 'findBySecret', 'findByState', 'advance', 'recordChallenge', 'consumeChallenge',
+  'openFlow', 'findBySecret', 'spendState', 'advance', 'recordChallenge', 'consumeChallenge',
   'recordAttempt', 'bindExternal', 'recordExternalResult', 'recordExternalFailure', 'completeFlow', 'cancelFlow',
   'purgeExpired'
 ] as const

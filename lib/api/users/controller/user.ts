@@ -9,6 +9,7 @@ import { dataContext } from '../../../util/tenancy.js'
 import { recordTenantAccess } from '../../../util/accessLog.js'
 import { httpError } from '../../../util/httpError.js'
 import { createUserWith, projectFields } from '../../../util/userCreation.js'
+import { endSessions, signOutAccount } from '../../../util/session.js'
 import { userBodySchema } from '../../../schemas/user.js'
 
 const forbidden = (reply: FastifyReply, message: string) =>
@@ -16,6 +17,8 @@ const forbidden = (reply: FastifyReply, message: string) =>
 
 const badRequest = (reply: FastifyReply, message: string) =>
   reply.status(400).send({ statusCode: 400, error: 'Bad Request', message })
+
+const userNotFound = (reply: FastifyReply) => reply.status(404).send(httpError(404, 'User not found', 'NOT_FOUND'))
 
 const errorCode = (err: unknown) => (err as { code?: unknown } | null)?.code
 
@@ -125,6 +128,7 @@ export async function update(req: FastifyRequest, reply: FastifyReply) {
   const { id: _id, blocked: _blocked, blockedReason: _reason, blockedAt: _at, ...userData } = req.data()
 
   const target = await req.server['userManager'].retrieveUserById(dataContext(req), id)
+  if (!target) return userNotFound(reply)
   const changingRoles = Object.prototype.hasOwnProperty.call(userData, 'roles')
   const changingEmail = userData.email !== undefined && normalizeEmail(userData.email) !== normalizeEmail(target?.email)
 
@@ -159,6 +163,7 @@ export async function remove(req: FastifyRequest, reply: FastifyReply) {
   }
 
   const target = await req.server['userManager'].retrieveUserById(dataContext(req), id)
+  if (!target) return userNotFound(reply)
   const refused = accountActRefusal(req, target, 'delete')
   if (refused) return forbidden(reply, refused)
 
@@ -221,14 +226,15 @@ export async function block(req: FastifyRequest, reply: FastifyReply) {
   const { reason } = req.data()
 
   const target = await req.server['userManager'].retrieveUserById(dataContext(req), userId)
+  if (!target) return userNotFound(reply)
   const refused = accountActRefusal(req, target, 'block')
   if (refused) return forbidden(reply, refused)
 
   return await changingAccount(req, reply, userId, 'block', async (tx) => {
     const blocked = await req.server['userManager'].blockUserById(tx, userId, reason)
-    // The request hook refuses a blocked user; the new identifier is what keeps the tokens signed
-    // before the block refused after an unblock.
-    if (blocked) await req.server['userManager'].resetExternalId(tx, userId)
+    // The request hook refuses a blocked user; this is what keeps every session and token of before
+    // the block refused after an unblock.
+    if (blocked) await signOutAccount(req, 'tenant', tx, target, 'blocked')
     return { ok: blocked }
   })
 }
@@ -245,9 +251,7 @@ export async function approve(req: FastifyRequest, reply: FastifyReply) {
 
   const { id: userId } = req.parameters()
   const target = await req.server['userManager'].retrieveUserById(dataContext(req), userId)
-  if (!target) {
-    return reply.status(404).send(httpError(404, 'User not found', 'NOT_FOUND'))
-  }
+  if (!target) return userNotFound(reply)
   const refused = accountActRefusal(req, target, 'approve')
   if (refused) return forbidden(reply, refused)
 
@@ -266,6 +270,7 @@ export async function unblock(req: FastifyRequest, reply: FastifyReply) {
   const { id: userId } = req.parameters()
 
   const target = await req.server['userManager'].retrieveUserById(dataContext(req), userId)
+  if (!target) return userNotFound(reply)
   const refused = accountActRefusal(req, target, 'unblock')
   if (refused) return forbidden(reply, refused)
 
@@ -330,7 +335,10 @@ export async function resetPasswordByAdmin(req: FastifyRequest, reply: FastifyRe
     const invalid = passwordRefusal(password)
     if (invalid) return badRequest(reply, invalid)
 
-    await req.server['userManager'].resetPassword(dataContext(req), user, password)
+    const ended = await endSessions(req, user, 'password reset by an administrator', {
+      change: (tx) => req.server['userManager'].resetPassword(tx, user, password)
+    })
+    if (!ended) return reply.status(404).send({ statusCode: 404, error: 'Not Found', message: 'User not found' })
     return { ok: true }
   } catch (error) {
     req.log.error(error)

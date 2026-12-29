@@ -48,7 +48,7 @@
   - File: `lib/config/plugins.ts:41-44`, `lib/api/auth/routes.ts`
   - Brute-force on login and on the MFA code (6 digits = 10⁶) without throttling. Rate-limit enabled by default + tight per-route limits on login/forgot/reset/mfa.
   - **Done in v5:** the login flow routes carry their own limits and the MFA step spends the
-    attempts of its flow; every other tenant route that takes a secret (register, unregister,
+    attempts of its flow; every other tenant route that takes a secret (register,
     change and reset password, confirm-email) declares `AUTH_RATELIMIT_MAX` per minute per IP, and
     `/auth/refresh-token` a looser 60. Tested by `test/lib/authFlowRoutes.spec.ts`; observed over
     HTTP on Postgres: nine wrong codes on `/auth/confirm-email` answer 403, the eleventh request 429.
@@ -65,7 +65,7 @@
   - "Email already registered", "User blocked" vs "Wrong credentials", `404 SUBJECT_NOT_FOUND`. `forgotPassword` must always respond with a generic 200; make the public messages uniform.
   - **Done in v5:** a failed login answers `401 AUTH_INVALID_CREDENTIALS` whatever the cause
     (D-17); a registration on a taken address answers as a new one does; `forgot-password` always
-    answers 200; unregister, change-password, confirm-email and reset-password answer a blocked
+    answers 200; change-password, confirm-email and reset-password answer a blocked
     account with the same `403 Wrong credentials` as a wrong secret (`test/lib/authMessages.spec.ts`).
     `SUBJECT_NOT_FOUND` stays: it needs a token the server signed, so it tells nothing to whoever
     does not already hold one.

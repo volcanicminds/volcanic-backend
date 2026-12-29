@@ -61,8 +61,14 @@ function behaviours(name: string, open: () => Promise<Migrated>) {
     /** Runs a handler with the real manager, as an administrator of the tenant. */
     async function call(handler: any, data: any, over: any = {}) {
       const sent: any = { code: 200 }
-      const reply: any = { status: (code: number) => ((sent.code = code), reply), send: (body: any) => ((sent.body = body), reply) }
-      const req: any = {
+      const reply: any = {
+        status: (code: number) => ((sent.code = code), reply),
+        send: (body: any) => ((sent.body = body), reply),
+        clearCookie: () => reply,
+        setCookie: () => reply,
+        raw: { closed: false, once: () => undefined }
+      }
+      const req: any = (reply.request = {
         data: () => data,
         parameters: () => ({ id: over.id }),
         user: over.user,
@@ -71,7 +77,7 @@ function behaviours(name: string, open: () => Promise<Migrated>) {
         control,
         routeOptions: { config: { tenantContext: true } },
         server: { userManager: users, onUserCreated: null }
-      }
+      })
       const returned = await handler(req, reply)
       return { code: sent.code, body: sent.body ?? returned }
     }
@@ -205,7 +211,8 @@ function behaviours(name: string, open: () => Promise<Migrated>) {
           { email: ' ANNA@acme.test', oldPassword: PASSWORD, newPassword1: NEXT, newPassword2: NEXT },
           { user }
         )
-        expect(changed).toEqual({ code: 200, body: { ok: true } })
+        // This request carries no session token, so there is none to replace.
+        expect(changed).toEqual({ code: 200, body: { ok: true, token: null, refreshToken: null } })
         expect(await users.retrieveUserByPassword(tenant, 'anna@acme.test', NEXT)).toBeTruthy()
 
         const code = await users.forgotPassword(tenant, 'anna@acme.test', 600)

@@ -45,7 +45,7 @@ removed with no replacement.
 | POST | `/auth/flow/step` | flow credential | answers the current stage, or starts an in-flow enrolment with `action: 'enrol'`. 200 or 202. 10/min per IP |
 | POST | `/auth/flow/challenge` | flow credential | sends the code of a method of the current stage again, within the ceilings of the flow. 5/min per IP |
 | POST | `/auth/flow/cancel` | public | ends the flow of the credential, if there is one; always 200 |
-| GET | `/auth/flow/return/:method` | public (flow `state`) | the browser's return from a provider: records the answer in the flow and redirects 303 to the plane's `returnUrl`. Issues nothing. The tenant comes from the `state` (§2.2). 20/min per IP |
+| GET | `/auth/flow/return/:method` | public (flow `state`) | the browser's return from a provider: records the answer in the flow and redirects 303 to the plane's `returnUrl`, with a one-time `returnCode` in the fragment that the next `step` must send (docs/AUTH_FLOW_V5.md §5.5). Issues nothing. The tenant comes from the `state` (§2.2). 20/min per IP |
 | GET | `/auth/identities` | authenticated | the provider accounts linked to the caller |
 | DELETE | `/auth/identities/:id` | authenticated | unlinks one of them; one of somebody else answers 404 |
 | POST | `/auth/logout` | authenticated | **revokes the session row** of the presenting token, then clears the cookies (§2.3) |
@@ -54,12 +54,13 @@ removed with no replacement.
 | GET | `/auth/sessions` | authenticated | where this account is logged in, with the current session marked (§2.4) |
 | DELETE | `/auth/sessions/:id` | authenticated | closes one session of the caller; somebody else's answers **404** (§2.4) |
 | POST | `/auth/validate-password` | public | |
-| POST | `/auth/change-password` | authenticated | rate limited |
+| POST | `/auth/change-password` | authenticated | rate limited; answers `{ ok, token, refreshToken }` and ends every other session (§2.3) |
 | POST | `/auth/confirm-email` | public | spends the `confirmationToken` minted with every account created unconfirmed (§2.5). Rate limited |
+| POST | `/auth/resend-confirmation` | public | body `{ email }`: another `confirmationToken` for an account that waits for one (§2.5). Rate limited. 200 for every well-formed address |
 | POST | `/auth/forgot-password` | public | rate limited. Always 200 |
 | POST | `/auth/reset-password` | public | rate limited |
 | POST | `/auth/mfa/setup` | authenticated, fresh | account management, with a complete session proven in the last `STEP_UP_MAX_AGE` seconds (§2.6). 409 `MFA_ALREADY_ENABLED` when a factor is already active: replacing one goes through disable |
-| POST | `/auth/mfa/enable` | authenticated | rate limited 10/60s; 409 `MFA_ALREADY_ENABLED` as above. Answers `defaultResponse` and **issues no session**: the enrolment a `MANDATORY` policy forces happens inside the flow (§2.6) |
+| POST | `/auth/mfa/enable` | authenticated, fresh | body `{ token }`, the first code of the secret `setup` left on the server; 400 `MFA_SETUP_EXPIRED` ten minutes after it, or with no setup. Rate limited 10/60s; 409 `MFA_ALREADY_ENABLED` as above. Answers `defaultResponse` and **issues no session**: the enrolment a `MANDATORY` policy forces happens inside the flow (§2.6) |
 | POST | `/auth/mfa/disable` | authenticated, fresh | only where the policy lets a subject remove its own factor (`OPTIONAL`) |
 
 **Removed in 5.0**: the one-shot login route and the separate MFA verification route, with the
@@ -83,7 +84,9 @@ every rejection that happens before a successful password verification, on both 
 
 The routes that take a secret outside the login (`change-password`, `confirm-email`,
 `reset-password`) answer 403 `Wrong credentials` to a wrong secret and to a blocked account alike.
-On success they answer `{ ok: true }`, as `invalidate-tokens` does, and never the user's row.
+On success they answer `{ ok: true }`, as `invalidate-tokens` does, and never the user's row. The old
+password of `change-password` is checked at the pace of a login, so it can answer 429
+`AUTH_TOO_MANY_ATTEMPTS` with `retryAt` and `Retry-After` too (docs/AUTH_FLOW_V5.md §2.2).
 
 A new password that the rule refuses is a 400: `Password not valid` (`New password not valid` on a
 change), followed by `: longer than 72 bytes` when that is the reason. The rule is one for the whole
@@ -121,18 +124,22 @@ recently enough) is a property of the row, which names one subject, lives in one
 carries its own clocks.
 
 **The answer.** `200` with `{ token, refreshToken }` in bearer mode, both of them new and both
-declared by the response schema, so both really reach the client: **every renewal rotates the
+declared by the response schema, so both really reach the client: **a renewal rotates the
 credential**, and a client must store what it receives and present that next time. In cookie mode
-both fields are `null` and the two cookies are rewritten. Losing a race with
-another renewal of the same session is not a failure: the caller gets a fresh access token and
-keeps the credential it already holds, which the grace window still accepts.
+both fields are `null` and the two cookies are rewritten.
+
+**Renewals that meet are answered alike.** The session rotates once in `SESSION_GRACE_SECONDS`, and
+every other renewal in that window, several tabs together or a client whose answer was lost on the
+way, gets the same credential the first one got. So a client always stores the `refreshToken` of the
+answer, whatever it asked with. `refreshToken: null` next to a `token`, in bearer mode, means "keep the
+one you hold": it happens only when `JWT_SECRET` was changed inside that window.
 
 **The refusals**, all of them on both planes:
 
 | Code | Status | When |
 |---|---|---|
 | `REFRESH_REQUIRED` | 401 | no credential on the request, or one that is malformed, unknown, expired or revoked. Deliberately one answer for all of them |
-| `SESSION_REUSE_DETECTED` | 401 | a spent generation came back outside the grace window. **The whole session is revoked** and the reason is written in the row |
+| `SESSION_REUSE_DETECTED` | 401 | a spent credential of this session, of any age, came back outside the grace window. **The whole session is revoked** and the reason is written in the row |
 | `TENANT_MISMATCH` | 403 | the routing segment names a tenant other than the one the request resolved to |
 | `SCOPE_MISMATCH` | 403 | a tenant session presented to the control plane's renewal, or the reverse |
 | `NOT_FOUND` | 404 | this deployment keeps no session registry, or `JWT_REFRESH=false`. There is no renewal to offer, and saying so is honest |
@@ -140,12 +147,58 @@ keeps the credential it already holds, which the grace window still accepts.
 **Logout ends the session, not the browser's memory of it.** `POST /auth/logout` revokes the row
 named by the `sid` claim of the presenting token before clearing the cookies. In v4 it cleared the
 cookies only, so whoever had copied the refresh cookie kept renewing after the user believed they
-were out.
+were out. The signature of that token is verified and its expiry is not: a token this server did
+not sign names nobody's session, and one that has expired still means its own. In cookie mode the
+access cookie lives as long as the session, longer than the token inside it, so a logout after a night
+of inactivity still names what to close; everywhere else an expired token in the cookie counts as no
+token. The answer is 200 in every case, and the access log gets a row only when a session was really
+closed. The platform's logout is the same code.
 
 **`/auth/invalidate-tokens` is the level above**: it revokes every live session of the user and
 then rotates `external_id`, in that order. The second act is the emergency one, and it also
 invalidates every access token already signed, at the cost of changing a public identifier that
-integrations may have stored.
+integrations may have stored. The identities linked at a provider follow the new identifier, and the
+logins and step-ups in progress end with the sessions (docs/AUTH_FLOW_V5.md §5.4).
+
+**A new password does the same**, because the old one may be in somebody else's hands: a reset by
+email (`/auth/reset-password`) and one by an administrator (`POST /users/:id/password/reset`) end
+every session of the account. `/auth/change-password` ends all the others and keeps the one it is
+called from, with new credentials, because a copy of the old ones may be in somebody else's hands too:
+its answer is `{ ok, token, refreshToken }`. In bearer mode **the client must store both in place of the
+ones it has**: the old refresh token renews nothing. `refreshToken` is `null` in a deployment without a
+registry. In cookie mode both are `null` and the cookies are rewritten. An impersonation has no session
+to carry on: the answer still says `ok: true`, and with no `token` in bearer mode the client goes back to
+the login. The password and the sessions change
+together: a failure between the two leaves both as they were (docs/AUTHORIZATION_V5.md §9.5).
+
+**A change of password loses to a reset that lands while it runs.** It writes only over the password it
+checked, on an account that is neither blocked nor deleted; otherwise nothing changes and it answers as
+for a wrong old password.
+
+**A block ends the sessions for good, on both planes.** It renews the identifier and closes every session
+with the reason `blocked`: an unblock brings back the account, not the sessions and tokens of before.
+
+**What was mailed ends with what it was mailed for.** A new identifier (a change of password,
+`/auth/invalidate-tokens`, a block, a login with `reset_external_id_on_login`) clears a pending reset
+code, and leaves the confirmation token alone. A new address clears both, and an account not confirmed yet
+asks for another token with `POST /auth/resend-confirmation`; the same address saved again clears nothing.
+The new address keeps the confirmed state of the account, because the administrator who writes it vouches
+for it.
+
+**`/auth/forgot-password` makes one token a minute for an address.** Within that minute the token already
+mailed stays good, no other is made and `global.postForgotPassword` finds none to deliver. The answer is
+the same either way. A request by an administrator always gets a new one.
+
+**A cookie left behind does not close a public route.** On a public route a cookie that names nobody, or
+somebody who may not act, or an impersonation that has ended, does not count and the request goes on as
+anonymous, so a browser whose session was closed signs in at the first attempt. An `Authorization` header
+keeps its refusal, and so does every route that is not public. The cookies are cleared once their session
+has ended. While it goes on they stay: a request sent just before a change of password carries the old
+identifier, and must not take away the cookies the change has written.
+
+**A renewal does not undo a logout.** In both modes it reads the session again before it answers, and one
+that ended meanwhile gets 401, no tokens and no cookies. What is left is the access token of a renewal
+that had already answered: it is good until it expires, and its refresh token renews nothing.
 
 ### 2.4 Listing and closing sessions
 
@@ -210,6 +263,18 @@ it (for example a link that calls `POST /auth/confirm-email` with `{ code }`), a
 reset token of `forgot-password`. A registration on a taken address leaves it unset, so deliver
 after the response, or the two differ in latency.
 
+Both tokens exist in clear only there: the row keeps their SHA-256, so a copy of the database
+confirms no address and resets no password. Each works once and for a time, `CONFIRMATION_TOKEN_TTL`
+(a day) and `RESET_PASSWORD_TOKEN_TTL` (an hour); after that the answer is 403.
+
+**A confirmation token that expired, or a mail that never arrived, is asked again** with
+`POST /auth/resend-confirmation` and `{ email }`. The answer is `{ ok: true }` for every address. An
+account that exists, is not confirmed and is not blocked gets a new token, which replaces the one
+before and reaches the project as the first did: `req.confirmationToken` in `global.postAuth`, set only
+when there is something to deliver, to the address in `req.data().email`. An account gets one token a
+minute at the most, the one of its creation included; a request inside that minute mints nothing and
+says nothing about it. An administrator can still confirm the account by hand.
+
 ### 2.6 The login flow
 
 A login is a sequence of stages, specified in full in docs/AUTH_FLOW_V5.md; this is what a client
@@ -242,13 +307,14 @@ The refusals of a flow, with `remaining` and `retryAt` in the body where they ap
 | Code | Status | When |
 |---|---|---|
 | `AUTH_INVALID_CREDENTIALS` | 401 | the identifier failed, uniformly (§2.1) |
+| `AUTH_TOO_MANY_ATTEMPTS` | 429 | too many passwords already wait their turn on this address; `retryAt` and `Retry-After` say when |
 | `AUTH_INPUT_INVALID` | 400 | a malformed address, password or `returnTo` |
 | `FLOW_REQUIRED` | 401 | no live flow on the request: missing, unknown, retired, or lost a race |
 | `FLOW_EXPIRED` | 401 | the flow outlived `AUTH_FLOW_TTL` (600 s) |
 | `FLOW_METHOD_NOT_ALLOWED` | 403 | the method is not offered at this point |
-| `FLOW_CODE_INVALID` / `FLOW_CODE_EXPIRED` | 401 | a wrong code (`remaining` left) / an expired or used one |
-| `FLOW_ATTEMPTS_EXHAUSTED` | 401 | five wrong codes: the flow ends, the account is not locked |
-| `FLOW_SEND_LIMIT` | 429 | a send over the ceiling of the flow (3) or of the subject (5 in 15 min, 20 a day) |
+| `FLOW_CODE_INVALID` / `FLOW_CODE_EXPIRED` | 401 | a wrong code, the `returnCode` of a provider login included (`remaining` left) / an expired or used one |
+| `FLOW_ATTEMPTS_EXHAUSTED` | 401 | five wrong codes: the flow ends, the account is not locked. With a `retryAt`, the subject reached 10 wrong codes in 15 minutes or 50 in 24 hours across flows, and a new flow accepts no code before then |
+| `FLOW_SEND_LIMIT` | 429 | a send over the ceiling of the flow (3) or of the subject (5 in 15 min, 20 a day, counted apart for the codes asked by address and for those after a proven factor) |
 | `FLOW_ENROLMENT_REFUSED` | 403 | the stage demands an enrolment the policy does not allow |
 | `AUTH_FLOW_NOT_AVAILABLE` | 503 | a second step in a build with no flow store |
 | `TENANT_MISMATCH` | 403 | the credential belongs to another tenant |
@@ -266,7 +332,7 @@ The refusals of a flow, with `remaining` and `retryAt` in the body where they ap
 | GET | `/users/:id` | capability `users` | |
 | POST | `/users` | capability `users` | the only route, with `PUT /users/:id`, that writes `attributes` (docs/SCHEMA_V5.md §2.1). `email` is required: 400 `Email not valid`, 409 `EMAIL_ALREADY_REGISTERED` when an account holds it in any case. `password` is optional: a supplied one follows the password rule (§2.1), a missing one becomes a random secret nobody knows and the person sets theirs through `forgot-password` |
 | PUT | `/users/:id` | capability `users` | optimistic lock on `version`: mismatch → 409. `attributes` replaces the whole map. A new `email` is checked as on a creation. `blocked`, `blockedReason` and `blockedAt` are ignored: the two routes below write them |
-| DELETE | `/users/:id` | capability `users` | soft delete |
+| DELETE | `/users/:id` | capability `users` | soft delete. An unknown id answers 404 `NOT_FOUND`, as on update, block, unblock and approve |
 | POST | `/users/:id/block` | capability `users` | rotates the `externalId`, so the tokens already issued stop at the next request |
 | POST | `/users/:id/unblock` | capability `users` | |
 | POST | `/users/:id/approve` | capability `users` | ends the wait of an account created under `approval` (§2.5); 409 `USER_NOT_PENDING` when it was not waiting |
@@ -413,7 +479,7 @@ Platform administrators authenticate on their own routes and receive a token car
 | POST | `/system/auth/logout` | authenticated (control) | revokes the platform session, then clears the control cookies |
 | POST | `/system/auth/refresh-token` | valid control refresh credential | literally the same code as `/auth/refresh-token` (§2.3), with the `control_refresh_token` cookie, the `ctl` routing segment and `scope: 'control'` on the row. A tenant session presented here is `SCOPE_MISMATCH` |
 | POST | `/system/auth/mfa/setup` | any platform identity, fresh (§2.6) | starts the operator's own enrolment: every identity enrols itself, and `roles: []` here would have meant the superuser alone |
-| POST | `/system/auth/mfa/enable` | any platform identity | finishes it with a code from the authenticator, and issues no session; both answer 409 `MFA_ALREADY_ENABLED` for an operator who already has a factor |
+| POST | `/system/auth/mfa/enable` | any platform identity, fresh (§2.6) | finishes it with a code from the authenticator, in the terms of the tenant route, and issues no session; both answer 409 `MFA_ALREADY_ENABLED` for an operator who already has a factor |
 | GET | `/system/auth/me` | any platform identity (`public` role gate plus `isAuthenticated`) | the operator behind the session with its roles, never the credential columns. A console reads it instead of `/users/me`, which refuses a control token |
 | GET | `/system/auth/sessions` | any platform identity | the operator's own platform sessions, the twin of §2.4 and with the same shape |
 | DELETE | `/system/auth/sessions/:id` | any platform identity | closes one of them; a session of another operator answers 404, as on the tenant side |
@@ -723,7 +789,7 @@ unsigned, logs a warning and answers `signed: false`.
 
 What the dump does not carry, because it is a credential: every password (replaced by a value no
 password matches, the column stays `NOT NULL`), `mfa_secret` and `mfa_enabled` (false),
-`mfa_type`, the reset and confirmation tokens, and every row of `session` and `auth_flow`. A
+`mfa_type`, `mfa_enrolment`, the reset and confirmation tokens, and every row of `session` and `auth_flow`. A
 user's `external_id` stays: the external identities and the access log point at it. The identity
 providers in the envelope carry no client secret. Nothing the framework encrypted leaves, so the
 framework's part opens on any machine and depends on no key; the signature decides only whether a

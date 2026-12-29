@@ -184,9 +184,8 @@ may become "de facto admins" while remaining powerless against real admins.
 - **`config.options.allow_multiple_admin`** (default `false`) sets the posture:
   - `false` → single-admin: the API will not mint a second admin.
   - `true` → the founder can create other admins, who can create others (chain).
-- The `allow_multiple_admin` guard must be enforced **symmetrically** on **create**, **update**, and
-  **token creation** (today it exists only on `POST /users` create; `update` and token creation
-  bypass it — see §8).
+- The `allow_multiple_admin` guard is enforced **symmetrically** on **create**, **update** and
+  **token creation**.
 - **Never zero admins.** At runtime, a delete, an update (a demotion, `confirmed: false`), a block or
   an unregister is refused when it would leave nobody who holds `admin` **and can sign in**: a
   blocked, removed, unconfirmed or unapproved admin does not count. The manager method
@@ -199,17 +198,16 @@ may become "de facto admins" while remaining powerless against real admins.
 
 ### 6.1 Principle
 
-**An admin is always born from provisioning, never from public self-registration.** This is already
-how multi-tenant works: `createTenant` seeds the tenant admin during provisioning
-(`lib/database/typeorm/loader/tenantManager.ts`). We align the base/system bootstrap to the same
-principle.
+**An admin is always born from provisioning, never from public self-registration.** With tenants,
+`POST /tenants` seeds the tenant's admin while it provisions the container
+(`lib/api/tenants/controller/tenants.ts`). The base/system bootstrap follows the same principle.
 
 - **`POST /auth/register` never creates an `admin`** — not even the first one. It only creates
   non-privileged users.
 - **`ADMIN_EMAIL` (env) is mandatory** and identifies the **sovereign founder**.
 
-> **Gated on a configured data layer.** Genesis needs a user store, so it runs only when a live
-> connection is present (`global.connection`; the core does not start a DB itself, the consumer does).
+> **Gated on a configured data layer.** Genesis needs a user store, so it runs only when `start()`
+> received a data provider (the core does not start a DB itself, the consumer does).
 > A core-only deployment with no data layer performs no genesis and does not require `ADMIN_EMAIL`.
 > When the data layer *is* present, the reconciliation in §6.3 applies — including the fail-fast when
 > there is no admin and no `ADMIN_EMAIL` to bootstrap one.
@@ -252,19 +250,17 @@ The founder (the `is_founder` row) is protected against **everyone, admins inclu
 
 ## 7. Multi-tenant
 
-- **System founder = platform apex.** `ADMIN_EMAIL` protects the **system/base** founder only. That
+- **System founder = platform apex.** `ADMIN_EMAIL` seeds the **system/base** founder only. That
   identity is sovereign over the whole platform.
-- **Tenant admins are NOT sovereign.** They are born from provisioning (`createTenant`) and are the
-  apex **within their own tenant**, subject to the standard rules (never-zero-admins guard,
-  `allow_multiple_admin`). They receive **no founder protection**.
+- **Each tenant has a founder of its own.** The admin born from provisioning (`POST /tenants`) has
+  `is_founder` in its own container and the protections of §6.4 there, and nowhere else. The tenant's
+  other admins follow the standard rules (never-zero-admins guard, `allow_multiple_admin`).
 - **Cross-tenant authority = impersonation (already implemented).** There is no direct cross-tenant
   table access. The system admin manages the tenant registry (`/tenants`, `tenantContext:false`,
   public schema) and **impersonates** into a target tenant via `POST /tenants/impersonate`, which
   mints a **tenant-bound** token (`tid` = target tenant, `impersonator` = audit). The `tid`
   invariant (`onRequest` rejects `token.tid !== req.tenant.id`) plus schema isolation keep every
   data operation single-schema and tenant-bound.
-- Per-tenant "founder protection" (a sovereign admin *inside* a tenant) is **out of scope** for now;
-  it would require storing the founder email on the `Tenant` record.
 
 ## 8. Rough edges
 
@@ -301,7 +297,6 @@ re-declare it, instead of silently disabling routes.
 
 ## 10. Out of scope (later)
 
-- Per-tenant sovereign founder protection.
 - `users` / `tokens` capability read/write split (kept coarse for now).
 - A `tenants` capability (tenant management stays hard `[admin]` / system).
 - Forced password + MFA rotation on the founder's first login (a genesis-created password is

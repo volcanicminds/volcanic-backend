@@ -1,5 +1,6 @@
 import type { AuthContext, AuthInput, AuthResult, AuthSubject, Authenticator, ControlHandle, EnrolmentSetup } from '../../../types/global.js'
 import { absoluteStep, isReplay } from '../../util/mfaCounter.js'
+import { enableFactor } from '../../util/mfaEnrolment.js'
 import { mfaAvailable } from '../../util/mfaPolicy.js'
 
 //
@@ -24,10 +25,7 @@ function store(ctx: AuthContext) {
       secretOf: (id: string) => users.retrieveMfaSecret(handle, id),
       lastStepOf: async (id: string) => (await users.retrieveSystemUserById(handle, id))?.mfaLastUsedCounter as number | null | undefined,
       recordStep: (id: string, counter: number) => users.recordMfaCounter(handle, id, counter),
-      save: async (id: string, secret: string) => {
-        await users.saveMfaSecret(handle, id, secret)
-        await users.enableMfa(handle, id)
-      }
+      enable: (subject: AuthSubject, secret: string) => enableFactor(users, handle, subject, secret)
     }
   }
   const users = ctx.managers.userManager
@@ -35,10 +33,7 @@ function store(ctx: AuthContext) {
     secretOf: (id: string) => users.retrieveMfaSecret(ctx.handle, id),
     lastStepOf: async (id: string) => (await users.retrieveUserById(ctx.handle, id))?.mfaLastUsedCounter as number | null | undefined,
     recordStep: (id: string, counter: number) => users.recordMfaCounter(ctx.handle, id, counter),
-    save: async (id: string, secret: string) => {
-      await users.saveMfaSecret(ctx.handle, id, secret)
-      await users.enableMfa(ctx.handle, id)
-    }
+    enable: (subject: AuthSubject, secret: string) => enableFactor(users, ctx.handle, subject, secret)
   }
 }
 
@@ -75,7 +70,7 @@ export const totpAuthenticator: Authenticator = {
     if (!pending && isReplay(counter, await keys.lastStepOf(subject.id))) return INVALID
     // The write decides between two calls with one code, and comes before anything the code opens.
     if (counter !== null && !(await keys.recordStep(subject.id, counter))) return INVALID
-    if (pending) await keys.save(subject.id, pending)
+    if (pending && !(await keys.enable(subject, pending))) return { outcome: 'fail', reason: 'FLOW_ENROLMENT_REFUSED' }
     return { outcome: 'success' }
   }
 }

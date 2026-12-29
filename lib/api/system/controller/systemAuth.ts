@@ -1,8 +1,10 @@
 import { FastifyReply, FastifyRequest } from 'fastify'
 import type { ControlHandle, SystemUserManagement } from '../../../../types/global.js'
 import { httpError } from '../../../util/httpError.js'
-import { allowsEnrolment, controlPolicy, mfaAvailable } from '../../../util/mfaPolicy.js'
-import { clearSessionCookies, sessionTokenOf } from '../../../util/credential.js'
+import { allowsEnrolment, controlPolicy, mfaAvailable, setupDeadline, setupExpired } from '../../../util/mfaPolicy.js'
+import { enableFactor } from '../../../util/mfaEnrolment.js'
+import { clearSessionCookies, sessionClaimsOf } from '../../../util/credential.js'
+import { logoutSession } from '../../../util/logout.js'
 import { renew as renewSession } from '../../../util/renewal.js'
 import { CONTROL_ROUTING, sessionRegistryEnabled } from '../../../util/session.js'
 import { absoluteStep } from '../../../util/mfaCounter.js'
@@ -29,22 +31,15 @@ function unavailable(req: FastifyRequest, reply: FastifyReply): boolean {
 }
 
 /** The public shape of a system user: the credential columns never leave the process. */
-export function present<T extends { password?: unknown; mfaSecret?: unknown }>(
+export function present<T extends { password?: unknown; mfaSecret?: unknown; mfaEnrolment?: unknown }>(
   user: T | null | undefined
-): Omit<T, 'password' | 'mfaSecret'> | null {
+): Omit<T, 'password' | 'mfaSecret' | 'mfaEnrolment'> | null {
   if (!user) return null
-  const { password, mfaSecret, ...rest } = user
+  const { password, mfaSecret, mfaEnrolment, ...rest } = user
   void password
   void mfaSecret
+  void mfaEnrolment
   return rest
-}
-
-/** The platform session this request's token belongs to, when it carries one. */
-function currentSid(req: FastifyRequest): string | undefined {
-  const raw = sessionTokenOf(req, 'control')
-  if (!raw) return undefined
-  const claims = req.server.jwt.decode(raw) as { sid?: string } | null
-  return typeof claims?.sid === 'string' ? claims.sid : undefined
 }
 
 /** The operator's own platform sessions, the twin of the tenant listing. */
@@ -56,7 +51,7 @@ export async function listSessions(req: FastifyRequest, reply: FastifyReply) {
   const actor = req.systemUser
   if (!actor?.externalId) return reply.status(401).send(httpError(401, 'Unauthorized', 'UNAUTHORIZED'))
 
-  const sid = currentSid(req)
+  const sid = sessionClaimsOf(req, 'control')?.sid
   const rows = await sessions.listOfSubject(control(req), actor.externalId)
   return rows.map((row) => ({
     sid: row.sid,
@@ -87,21 +82,13 @@ export async function revokeSession(req: FastifyRequest, reply: FastifyReply) {
 
   await sessions.revokeSession(control(req), sid, 'closed by the operator')
   await recordControlAccess(req, { event: 'session.revoked', outcome: 'success', subjectId: actor.externalId, sid })
-  if (sid === currentSid(req)) clearSessionCookies(reply, 'control')
+  if (sid === sessionClaimsOf(req, 'control')?.sid) clearSessionCookies(reply, 'control')
   return { ok: true }
 }
 
 /** Ends the platform session, and not only the browser's memory of it. */
 export async function logout(req: FastifyRequest, reply: FastifyReply) {
-  const sessions = req.server['sessionManager']
-  const sid = currentSid(req)
-  if (sid && req.control && sessionRegistryEnabled(sessions)) {
-    await sessions.revokeSession(control(req), sid, 'logout')
-  }
-  // As on the tenant plane: only a logout that names a session gets a row.
-  if (sid) await recordControlAccess(req, { event: 'logout', outcome: 'success', subjectId: req.systemUser?.externalId ?? null, sid })
-  clearSessionCookies(reply, 'control')
-  return { ok: true }
+  return logoutSession(req, reply, 'control', () => control(req))
 }
 
 /**
@@ -168,13 +155,15 @@ export async function mfaSetup(req: FastifyRequest, reply: FastifyReply) {
   }
 
   const appName = process.env.MFA_APP_NAME || 'VolcanicApp'
-  return await req.server['mfaManager'].generateSetup(appName, actor.email)
+  const setup = await req.server['mfaManager'].generateSetup(appName, actor.email)
+  await manager(req).saveMfaEnrolment(control(req), actor.id, setup.secret, setupDeadline())
+  return setup
 }
 
 export async function mfaEnable(req: FastifyRequest, reply: FastifyReply) {
   if (unavailable(req, reply)) return
   const actor = req.systemUser
-  const { secret, token } = req.data()
+  const { token } = req.data()
   if (!actor) return reply.status(401).send(httpError(401, 'Unauthorized', 'UNAUTHORIZED'))
   // Same reason as the tenant plane: enrolling over an existing factor would let the session
   // alone replace the second factor it was supposed to stand behind.
@@ -185,20 +174,24 @@ export async function mfaEnable(req: FastifyRequest, reply: FastifyReply) {
   if (!mfaAvailable(req.server['mfaManager'])) {
     return reply.status(503).send(httpError(503, 'This build has no MFA manager', 'MFA_NOT_AVAILABLE'))
   }
-  if (!secret || !token) return reply.status(400).send(httpError(400, 'secret and token are both required'))
+  if (!token) return reply.status(400).send(httpError(400, 'token is required'))
+
+  // The secret the setup left on the server, never one from the request: whoever holds the
+  // session would otherwise enrol a factor of their own choosing.
+  const secret = await manager(req).retrieveMfaEnrolment(control(req), actor.id)
+  if (!secret) return reply.status(400).send(setupExpired())
 
   // Confirmed before it is trusted: enabling MFA on a secret the operator never proved they
   // hold would lock them out of the account and out of the destruction path with it.
   // What the verifier answers is a DELTA, not a position in time. Writing it down as if it were
   // locks an operator out after the first enrolment: the delta of a code typed in its own window
   // is zero, and every later code, also zero, then reads as already spent.
-  const { valid, counter } = absoluteStep(await req.server['mfaManager'].verify(String(token), String(secret)))
+  const { valid, counter } = absoluteStep(await req.server['mfaManager'].verify(String(token), secret))
   // The step is spent before the code opens anything, and one already spent answers like a wrong code.
   const spent = valid && (counter === null || (await manager(req).recordMfaCounter(control(req), actor.id, counter)))
   if (!spent) return reply.status(400).send(httpError(400, 'The code is not valid'))
 
-  await manager(req).saveMfaSecret(control(req), actor.id, String(secret))
-  await manager(req).enableMfa(control(req), actor.id)
+  if (!(await enableFactor(manager(req), control(req), actor, secret))) return reply.status(400).send(setupExpired())
   await recordControlAccess(req, { event: 'mfa.enrolled', outcome: 'success', subjectId: actor.externalId ?? null, methods: ['totp'] })
 
   if (log.i) log.info(`System MFA enabled for system user ${actor.id}`)

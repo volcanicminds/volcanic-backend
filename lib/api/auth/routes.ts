@@ -86,10 +86,10 @@ export default {
       rateLimit: authRateLimit,
       config: {
         title: 'Change password',
-        description: 'Change password for an existing user',
+        description: 'Change password for an existing user. Every other session of the user ends.',
         body: { $ref: 'authChangePasswordBodySchema#' },
         response: {
-          200: { $ref: 'defaultResponse#' }
+          200: { $ref: 'authChangePasswordResponseSchema#' }
         }
       }
     },
@@ -104,6 +104,23 @@ export default {
         title: 'Confirm email',
         description: 'Confirm email for an existing user',
         body: { $ref: 'onlyCodeSchema#' },
+        response: {
+          200: { $ref: 'defaultResponse#' }
+        }
+      }
+    },
+    {
+      method: 'POST',
+      path: '/resend-confirmation',
+      roles: [],
+      handler: 'auth.resendConfirmation',
+      middlewares: ['global.preAuth', 'global.postAuth'],
+      rateLimit: authRateLimit,
+      config: {
+        title: 'Resend the confirmation of an email',
+        description:
+          'Mints another confirmation token, used by "POST /auth/confirm-email", for an account that waits for one. The answer is the same for every address.',
+        body: { $ref: 'onlyEmailSchema#' },
         response: {
           200: { $ref: 'defaultResponse#' }
         }
@@ -238,11 +255,13 @@ export default {
       roles: [],
       handler: 'auth.mfaEnable',
       middlewares: ['global.isAuthenticated'],
+      freshAuth: true,
       // Throttle TOTP attempts to curb online brute-force of the 6-digit code.
       rateLimit: { max: 10, timeWindow: 60000 },
       config: {
         title: 'Enable MFA',
-        description: 'Enable MFA by verifying a code against the generated secret. The session stays the one of the caller.',
+        description:
+          'Enable MFA with a code of the secret the setup generated, which stays on the server for ten minutes. The session stays the one of the caller.',
         body: { $ref: 'authMfaEnableBodySchema#' },
         response: {
           200: { $ref: 'defaultResponse#' }

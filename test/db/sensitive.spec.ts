@@ -23,7 +23,7 @@ describe('database/sensitive · one list of what is secret', () => {
     // The hash of a migration is the checksum of a file everybody can read.
     const { migration: _checksum, ...app } = appTables('public')
     for (const [key, table] of Object.entries({ ...app, ...registryTables('public') })) {
-      const named = Object.keys(getTableColumns(table)).filter((name) => /(password|secret|hash|token|enc)$/i.test(name))
+      const named = Object.keys(getTableColumns(table)).filter((name) => /(password|secret|enrolment|hash|token|enc)$/i.test(name))
       expect({ key, undeclared: named.filter((name) => !declaredFields(table).includes(name)) }).toEqual({ key, undeclared: [] })
     }
   })

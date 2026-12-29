@@ -111,6 +111,17 @@ attacker anything, because the limit is per address and a botnet's budget is add
 rather than a hash, so one address costs 1.2 ms of CPU a minute and it would take 50,000 of them
 to saturate one core. That limit exists to blunt path scanning, and it is not a CPU defence.
 
+**What counts as one address.** Every limit counts by one function, `clientKey`: an IPv4 address, an
+IPv4 written as IPv6 (`::ffff:1.2.3.4`) as that same IPv4, and a whole /64 of IPv6 as one client,
+since a single subscriber is given at least a /64 and could otherwise change address at every request.
+A `keyGenerator` in the project's `rateLimit` options replaces it.
+
+**The per-address limit has a companion per account.** Wrong passwords on one account slow that
+account down whatever address they come from (docs/AUTH_FLOW_V5.md §2.2). That count lives in the
+memory of the process, for 10,000 accounts at most (the one untouched for longest leaves first), so
+with N instances behind a balancer an attacker has N times the free attempts, and N times the pace that
+follows them: one check every 5 seconds, 17,280 a day per account and per process.
+
 The cost of the work behind a limit is a parameter of the bench, because the two limits guard
 different work: priced with a bcrypt verification, the 404 limit would cost a quarter of a core
 per address and a sane limit would look reckless.
@@ -138,6 +149,12 @@ read it.
 
 `BCRYPT_COST` is configurable from v5, and it **cannot go below 12**, whatever is written:
 `envInt('BCRYPT_COST', 12, { min: 12, max: 20 })` clamps it and says so in the log.
+
+**A new cost reaches the passwords already stored one login at a time**, in both directions: the
+login that succeeds hashes the password again at the configured cost. Raising it strengthens each
+account when its owner comes back; lowering it, never below 12, weakens each one the same way, and
+an account nobody uses keeps the cost it had. Until its hash is made again, an account answers a
+wrong password in the time of its own cost, which can tell it from an address that is nobody.
 
 A tunable work factor is also a way to weaken every password in the database with one
 environment variable, and nothing downstream would report it. The bench measures to spend the

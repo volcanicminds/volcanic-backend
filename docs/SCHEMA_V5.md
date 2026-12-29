@@ -84,10 +84,10 @@ layer on every update. An update whose `version` does not match responds `409`.
 | Column | Type | Null | Default | Notes |
 |---|---|:---:|---|---|
 | `id` | uuid | no | generated | primary key |
-| `external_id` | text | no | generated | **public** identifier: it is the JWT subject. Rotating it invalidates every token of that user (`resetExternalId`) |
+| `external_id` | text | no | generated | **public** identifier: it is the JWT subject. Rotating it invalidates every token of that user (`resetExternalId`), and the rows of `external_identity` follow it |
 | `username` | text | yes | | unique per container when present |
 | `email` | text | no | | unique per container whatever its case, stored lowercase, trimmed |
-| `password` | text | no | | bcrypt hash, cost 12. Never selected by default (see §5) |
+| `password` | text | no | | bcrypt hash at the cost of `BCRYPT_COST`, made again at the first login after that cost changes. Never selected by default (see §5) |
 | `confirmed` | boolean | no | `false` | `POST /auth/register` always creates `false`; tenant provisioning may create `true` |
 | `confirmed_at` | timestamp | yes | | |
 | `approved` | boolean | no | `true` | `false` while an account created under the `approval` mode waits for an administrator (docs/API_V5.md §2.5). True by default, so existing rows and accounts an administrator creates wait for nobody |
@@ -96,9 +96,9 @@ layer on every update. An update whose `version` does not match responds `409`.
 | `blocked` | boolean | no | `false` | |
 | `blocked_reason` | text | yes | | |
 | `blocked_at` | timestamp | yes | | |
-| `reset_password_token` | text | yes | | carries its own `<epochSeconds>.` expiry prefix. Never selected by default |
+| `reset_password_token` | text | yes | | SHA-256 of the token sent by mail, which carries its own `<epochSeconds>.` expiry prefix. Never selected by default |
 | `reset_password_token_at` | timestamp | yes | | |
-| `confirmation_token` | text | yes | | never selected by default |
+| `confirmation_token` | text | yes | | `<epochSeconds>.<SHA-256>` of the token sent by mail: the deadline stays readable, so another one is minted once a minute at the most. Never selected by default |
 | `roles` | text[] | no | `[]` | role **codes**, resolved against the role catalogue at boot |
 | `attributes` | jsonb | no | `{}` | **new in v5**: facts about the person a policy reads, always a list per name (`{ "department": ["sales"] }`, one value is a list of one). Written by `POST` and `PUT /users/:id` under `users`, never by `PUT /users/me` nor by `POST /auth/register`; names `^[a-z][a-z0-9_]*$` up to 64 characters, at most 32 names, at most 64 distinct values each, values 1 to 128 characters. The framework stores them and grants nothing with them: what a value opens is the reader's rule (the RAG reads them for its clearance) |
 | `is_founder` | boolean | no | `false` | **new in v5**: replaces the process-wide `ADMIN_EMAIL` comparison. Founder is a property of the row in its container, not of the environment |
@@ -106,6 +106,7 @@ layer on every update. An update whose `version` does not match responds `409`.
 | `mfa_secret` | text | yes | | AES-256-GCM, format `v2:salt:iv:authTag:ciphertext`. Never selected by default |
 | `mfa_type` | text | yes | | `totp` is the only value today |
 | `mfa_last_used_counter` | integer | yes | | absolute TOTP step already consumed: rejects replay inside the validity window |
+| `mfa_enrolment` | text | yes | | the secret of a setup waiting for its first code and its deadline, ten minutes later, encrypted together as `mfa_secret` is. Never selected by default |
 | `version` | integer | no | `1` | optimistic lock |
 | `created_at` | timestamp | no | now | |
 | `updated_at` | timestamp | no | now | |
@@ -206,7 +207,7 @@ who ordered it.
 | `idle_expires_at` | timestamp | no | | pushed forward at every renewal, never beyond `absolute_expires_at` |
 | `absolute_expires_at` | timestamp | no | | never moves |
 | `revoked_at` | timestamp | yes | | |
-| `revoked_reason` | text | yes | | why it ended: `logout`, `reuse detected`, `subject is no longer valid`, and so on. A revocation nobody can explain afterwards is half a revocation |
+| `revoked_reason` | text | yes | | why it ended: `logout`, `blocked`, `reuse detected`, `subject is no longer valid`, and so on. A revocation nobody can explain afterwards is half a revocation |
 | `ip` | text | yes | | of the request that opened the session |
 | `user_agent` | text | yes | | what a device list shows |
 | `impersonation_id` | text | yes | | set when the session is an impersonation (§3.3), so ending the impersonation ends the session it authorised |
@@ -276,8 +277,9 @@ identity from a tenant user where both share a container.
 | `challenge_attempts` | integer | no | `0` | wrong codes, TOTP included |
 | `challenge_sends` | integer | no | `0` | codes sent by this flow |
 | `last_sent_at` | timestamp | yes | | what the per-subject windows count |
+| `last_attempt_at` | timestamp | yes | | when the last wrong code was counted; the per-subject windows of the wrong codes read it (docs/AUTH_FLOW_V5.md §2.2) |
 | `state_hash` | text | yes | | SHA-256 of the `state` of a round trip to a provider |
-| `external` | text | yes | | ciphertext written by the manager: the PKCE verifier, the `nonce`, the provider, the `returnTo` path, the secret of an in-flow enrolment |
+| `external` | text | yes | | ciphertext written by the manager: the PKCE verifier, the `nonce`, the provider, the `returnTo` path, the secret of an in-flow enrolment, the SHA-256 of the return code until a step spends it |
 | `external_result` | jsonb | yes | | what a return left for the next step: the validated claims (provider, issuer, subject, email, `amr`, `acr`), or `{ failure: { method, code } }` when it failed. Written once, with `state_hash` cleared in the same statement |
 | `version` | integer | no | `1` | every change is conditional on it |
 | `ip` | text | yes | | |
@@ -331,6 +333,7 @@ The access log (docs/AUTH_FLOW_V5.md §9). Append-only like `change_log`: no `up
 | `flow_id` | text | yes | | |
 | `sid` | text | yes | | the session, if any |
 | `ip` | text | yes | | truncated to /24 or /48 before it gets here, or absent with `ACCESS_LOG_IP=none` |
+| `impersonation_id` | text | yes | | the impersonation the request ran under, whose own row names the operator; null when the subject acted |
 
 **Indexes**: `occurred_at`, `(subject_id, occurred_at)`.
 
@@ -493,7 +496,7 @@ tenant.
 | `type` | text | no | `oidc` | the only value today; ready for `saml` |
 | `status` | text | no | `active` | `active` or `disabled`. A disabled row also hides the deployment's provider of the same key for that tenant |
 | `config` | jsonb | no | `{}` | the settings that are not secret: issuer, client id, redirect URI, scopes, linking, JIT, MFA trust |
-| `secret_enc` | text | yes | | the client secret, encrypted with `MFA_DB_SECRET` (falling back to `JWT_SECRET`) |
+| `secret_enc` | text | yes | | the client secret, encrypted with `MFA_DB_SECRET` (falling back to `JWT_SECRET`); encrypted again with the current key when a login reads it with one of `MFA_DB_SECRET_PREVIOUS` |
 | `created_at` | timestamp | no | now | |
 | `updated_at` | timestamp | no | now | |
 
@@ -526,11 +529,11 @@ themselves in `lib/database/schema/pg.ts`:
 
 | Table | Sensitive fields |
 |---|---|
-| `user` | `password`, `mfaSecret`, `resetPasswordToken`, `confirmationToken` |
+| `user` | `password`, `mfaSecret`, `mfaEnrolment`, `resetPasswordToken`, `confirmationToken` |
 | `token` | `pairingCodeHash` |
 | `session` | `secretHash`, `previousSecretHash` |
 | `auth_flow` | `secretHash`, `challengeHash`, `stateHash`, `external` |
-| `system_user` | `password`, `mfaSecret` |
+| `system_user` | `password`, `mfaSecret`, `mfaEnrolment` |
 | `destruction_request` | `tokenHash`, `codeHash` |
 | `identity_provider` | `secretEnc` |
 
@@ -541,7 +544,7 @@ The declaration has three readers, and none of them keeps a list of its own:
 - the scrub of a tenant's package has to know what to do with each one (emptied, or its rows
   deleted), and fails on a field nobody gave it a treatment for.
 
-The four fields of `user` are sensitive by name on every table. A table of the application declares
+The five fields of `user` are sensitive by name on every table. A table of the application declares
 its own the same way, by property name, and a name that is not a column throws:
 
 ```ts

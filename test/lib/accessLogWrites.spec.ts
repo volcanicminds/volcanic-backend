@@ -70,13 +70,14 @@ async function build(accessLog?: any) {
     retrieveUserByExternalId: async (_c: any, ext: string) => users.find((u) => u.externalId === ext) ?? null,
     updateUserById: async (_c: any, id: string, data: any) => Object.assign(users.find((u) => u.id === id), data),
     recordMfaCounter: async () => true,
+    retrieveMfaEnrolment: async () => 'TOTP-SECRET-ANNA',
     saveMfaSecret: async () => true,
     enableMfa: async (_c: any, id: string) => ((users.find((u) => u.id === id).mfaEnabled = true), true),
     disableMfa: async (_c: any, id: string) => ((users.find((u) => u.id === id).mfaEnabled = false), true),
     resetExternalId: async (_c: any, id: string) => {
       const user = users.find((u) => u.id === id)
       user.externalId = `x-rotated-${++rotations}`
-      return user
+      return user.externalId
     }
   })
   server.decorate('systemUserManager', {
@@ -85,6 +86,7 @@ async function build(accessLog?: any) {
       pw === PASSWORD ? (operators.find((o) => o.email === email) ?? null) : null,
     retrieveSystemUserByExternalId: async (_c: any, ext: string) => operators.find((o) => o.externalId === ext) ?? null,
     retrieveSystemUserById: async (_c: any, id: string) => operators.find((o) => o.id === id) ?? null,
+    retrieveMfaEnrolment: async () => 'TOTP-SECRET-ROOT',
     saveMfaSecret: async () => true,
     enableMfa: async (_c: any, id: string) => ((operators.find((o) => o.id === id).mfaEnabled = true), true),
     disableMfa: async (_c: any, id: string) => ((operators.find((o) => o.id === id).mfaEnabled = false), true),
@@ -236,7 +238,7 @@ describe('access log · the writes of the session and factor routes (T-12.31)', 
         method: 'POST',
         url: '/auth/mfa/enable',
         headers: bearer(token),
-        payload: { secret: 'TOTP-SECRET-ANNA', token: 'TOTP-SECRET-ANNA-ok' }
+        payload: { token: 'TOTP-SECRET-ANNA-ok' }
       })
       expect(enabled.statusCode).toBe(200)
       const disabled = await server.inject({ method: 'POST', url: '/auth/mfa/disable', headers: bearer(token) })
@@ -296,7 +298,7 @@ describe('access log · the writes of the session and factor routes (T-12.31)', 
         method: 'POST',
         url: '/system/auth/mfa/enable',
         headers: bearer(first.token),
-        payload: { secret: 'TOTP-SECRET-ROOT', token: 'TOTP-SECRET-ROOT-ok' }
+        payload: { token: 'TOTP-SECRET-ROOT-ok' }
       })
       expect(enabled.statusCode).toBe(200)
       expect((await server.inject({ method: 'POST', url: '/system/users/s1/mfa/reset', headers: bearer(first.token) })).statusCode).toBe(200)
@@ -323,6 +325,47 @@ describe('access log · the writes of the session and factor routes (T-12.31)', 
     })
   })
 
+  describe('a logout, on both planes', () => {
+    const planes = [
+      { plane: 'tenant', prefix: '/auth', email: 'anna@acme.test', subjectId: 'x-anna' },
+      { plane: 'control', prefix: '/system/auth', email: 'root@system.test', subjectId: 'x-root' }
+    ]
+
+    for (const { plane, prefix, email, subjectId } of planes) {
+      it(`closes no session for a token this server did not sign (${plane})`, async () => {
+        const { server, rows, sessions } = await build()
+        const { token, sid } = await loginAs(server, email, prefix)
+        const [head, body] = token.split('.')
+        const forged = [
+          `${head}.${body}.${Buffer.from('not the signature').toString('base64url')}`,
+          `${Buffer.from('{"alg":"none","typ":"JWT"}').toString('base64url')}.${body}.`
+        ]
+        for (const value of forged) {
+          const res = await server.inject({ method: 'POST', url: `${prefix}/logout`, headers: bearer(value) })
+          expect(res.statusCode).toBe(200)
+        }
+        expect(sessions.rows.get(sid)?.revokedAt).toBe(null)
+        expect(rows).toEqual([])
+        await server.close()
+      })
+
+      it(`closes the session of a token that expired, and writes it once (${plane})`, async () => {
+        const { server, rows, sessions } = await build()
+        const { token, sid } = await loginAs(server, email, prefix)
+        const { iat, ...claims } = server.jwt.decode(token)
+        const expired = server.jwt.sign({ ...claims, iat: iat - 7200, exp: iat - 3600 })
+
+        // The second call finds the session closed already: it ends nothing, so it writes nothing.
+        for (let i = 0; i < 2; i++) {
+          expect((await server.inject({ method: 'POST', url: `${prefix}/logout`, headers: bearer(expired) })).statusCode).toBe(200)
+        }
+        expect(sessions.rows.get(sid)?.revokedReason).toBe('logout')
+        expect(rows).toEqual([expect.objectContaining({ event: 'logout', handle: plane, scope: plane, subjectId, sid })])
+        await server.close()
+      })
+    }
+  })
+
   describe('a manager that throws', () => {
     it('leaves every response identical in status and body', async () => {
       const throwing = { isImplemented: () => true, record: async () => Promise.reject(new Error('disk full')), purgeExpired: async () => 0 }
@@ -338,7 +381,7 @@ describe('access log · the writes of the session and factor routes (T-12.31)', 
           if (body && typeof body === 'object') for (const key of ['token', 'refreshToken']) if (key in body) body[key] = typeof body[key]
           out.push([res.statusCode, body])
         }
-        await call('POST', '/auth/mfa/enable', bearer(token), { secret: 'S', token: 'S-ok' })
+        await call('POST', '/auth/mfa/enable', bearer(token), { token: 'TOTP-SECRET-ANNA-ok' })
         await call('POST', '/auth/mfa/disable', bearer(token))
         await call('POST', '/users/u2/mfa/reset', bearer(token))
         await call('DELETE', `/auth/sessions/${other.sid}`, bearer(token))
@@ -368,7 +411,7 @@ describe('access log · the writer (T-12.31, T-12.33)', () => {
   it('fills the address from the request and writes on the handle it is given', async () => {
     const seen: any[] = []
     await recordAccess(req({ isImplemented: () => true, record: async (h: any, e: any) => seen.push([h, e]), purgeExpired: async () => 0 }), { kind: 'h' } as any, entry)
-    expect(seen).toEqual([[{ kind: 'h' }, { ...entry, ip: '203.0.113.9' }]])
+    expect(seen).toEqual([[{ kind: 'h' }, { ...entry, ip: '203.0.113.9', impersonationId: null }]])
   })
 
   it('writes nothing without a handle or without an implemented manager, and does not throw', async () => {

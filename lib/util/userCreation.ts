@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import type { FastifyInstance } from 'fastify'
 import type { DataHandle, OnUserCreated, UserManagement, UserOrigin } from '../../types/global.js'
+import { confirmationTokenTtl } from './mailedToken.js'
 
 //
 // Every `user` row the framework creates goes through `createUserWith`, so the project's
@@ -17,7 +18,8 @@ export function createUserWith(
   origin: UserOrigin,
   fields: Record<string, unknown> = {}
 ): Promise<any> {
-  return users.createUser(ctx, data, hook ? (tx, user) => hook(tx, user, { origin, fields }) : undefined)
+  const withTtl = data.confirmed ? data : { ...data, confirmationTokenTtl: confirmationTokenTtl() }
+  return users.createUser(ctx, withTtl, hook ? (tx, user) => hook(tx, user, { origin, fields }) : undefined)
 }
 
 /**

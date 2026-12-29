@@ -35,6 +35,7 @@ const EVENTS: Record<AccessEvent, true> = {
   'account.approved': true,
   'mfa.enrolled': true,
   'mfa.disabled': true,
+  'mfa.blocked': true,
   'mfa.emergency_reset': true,
   'step-up.succeeded': true,
   'step-up.failed': true,
@@ -151,7 +152,8 @@ export function createAccessLogManager(options: AccessLogOptions = {}): AccessLo
           provider: entry.provider ?? null,
           flowId: entry.flowId ?? null,
           sid: entry.sid ?? null,
-          ip: truncateIp(entry.ip, ipMode())
+          ip: truncateIp(entry.ip, ipMode()),
+          impersonationId: entry.impersonationId ?? null
         })
         .returning()
       return rows[0] as AccessLogRecord

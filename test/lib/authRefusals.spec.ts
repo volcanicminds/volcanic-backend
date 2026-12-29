@@ -39,21 +39,30 @@ async function build(opts: any = {}) {
   ;(global as any).config = { options: { tenants: opts.tenants ?? null } }
 
   const server: any = fastify()
+  // `opts.fails` names the one read that finds the database down.
+  const reads = async (name: string, answer: unknown) => {
+    if (opts.fails === name) throw Object.assign(new Error('connect ECONNREFUSED 10.1.2.3:5432'), { code: 'ECONNREFUSED' })
+    return answer
+  }
   server.decorate('provider', {})
   server.decorate('userManager', {
     isImplemented: () => opts.users !== false,
-    isValidUser: async () => opts.userValid !== false,
-    retrieveUserByExternalId: async (_ctx: any, id: string) => (opts.userExists === false ? null : id === USER.externalId ? { ...USER, blocked: opts.blocked === true } : null)
+    isValidUser: () => reads('isValidUser', opts.userValid !== false),
+    retrieveUserByExternalId: (_ctx: any, id: string) =>
+      reads('user', opts.userExists === false ? null : id === USER.externalId ? { ...USER, blocked: opts.blocked === true } : null)
   })
   server.decorate('tokenManager', {
     isImplemented: () => opts.tokens === true,
     isValidToken: async () => opts.tokenValid !== false,
-    retrieveTokenByExternalId: async (_ctx: any, id: string) => (id === TOKEN_SUBJECT.externalId ? TOKEN_SUBJECT : null)
+    retrieveTokenByExternalId: (_ctx: any, id: string) => reads('token', id === TOKEN_SUBJECT.externalId ? TOKEN_SUBJECT : null)
   })
-  server.decorate('systemUserManager', { isImplemented: () => false })
+  server.decorate('systemUserManager', {
+    isImplemented: () => opts.operators === true,
+    retrieveSystemUserByExternalId: () => reads('operator', null)
+  })
   server.decorate('impersonationManager', {
     isImplemented: () => opts.impersonation === true,
-    retrieveImpersonation: async () => null
+    getImpersonation: () => reads('impersonation', null)
   })
 
   await server.register(jwtValidator, { secret: SECRET })
@@ -68,6 +77,7 @@ async function build(opts: any = {}) {
   server.get('/orders', { config: { requiredRoles: [{ code: 'admin' }] } }, async () => ({ ok: true }))
   server.get('/open', { config: { requiredRoles: [{ code: 'public' }] } }, async (req: any) => ({ who: req.user?.email ?? null }))
   server.get('/public', { config: { requiredRoles: [{ code: 'public' }] } }, async (req: any) => ({ who: req.user?.id ?? null }))
+  server.get('/platform', { config: { requiredRoles: [{ code: 'admin' }], tenantContext: false } }, async () => ({ ok: true }))
 
   await server.ready()
   return server
@@ -203,6 +213,52 @@ describe('hooks/onRequest · the refusals, each one provoked (T-9.5)', () => {
 
     const open = await call(server, '/public', labelled)
     expect([open.statusCode, JSON.parse(open.body)]).toEqual([200, { who: null }])
+    await server.close()
+  })
+
+  it('hands a failure of the server to the error handler, on a public route too', async () => {
+    // A database that is down says nothing of the credential: a 401 would sign everybody out, and
+    // a public route would serve a logged-in person as a stranger.
+    const cases: [string, any, any][] = [
+      ['user', {}, { sub: USER.externalId }],
+      ['isValidUser', {}, { sub: USER.externalId }],
+      ['token', { tokens: true }, { sub: TOKEN_SUBJECT.externalId, typ: INTEGRATION_TYP }],
+      ['impersonation', { impersonation: true }, { sub: USER.externalId, imp: 'imp-1' }]
+    ]
+    for (const [fails, opts, claims] of cases) {
+      const server = await build({ ...opts, fails })
+      const token = server.jwt.sign(claims)
+      for (const url of ['/orders', '/open']) {
+        const res = await call(server, url, token)
+        expect([fails, url, res.statusCode, codeOf(res)]).toEqual([fails, url, 500, 'ECONNREFUSED'])
+      }
+      await server.close()
+    }
+  })
+
+  it('does the same for an operator, on the control plane', async () => {
+    const server = await build({ operators: true, fails: 'operator', tenants: { strategy: 'schema' } })
+    const res = await call(server, '/platform', server.jwt.sign({ sub: 'op-1', scp: 'control' }))
+    expect([res.statusCode, codeOf(res)]).toEqual([500, 'ECONNREFUSED'])
+    await server.close()
+  })
+
+  it('answers 401 to every fault of the token itself, and to nobody on a public route', async () => {
+    const server = await build()
+    const good = server.jwt.sign({ sub: USER.externalId })
+    const [head, body] = good.split('.')
+    const faults: Record<string, string> = {
+      expired: server.jwt.sign({ sub: USER.externalId, exp: 1000 }),
+      forged: `${head}.${body}.${Buffer.from('not the signature').toString('base64url')}`,
+      unsigned: `${Buffer.from('{"alg":"none","typ":"JWT"}').toString('base64url')}.${body}.`,
+      'without a subject': server.jwt.sign({ name: 'nobody' })
+    }
+    for (const [fault, token] of Object.entries(faults)) {
+      const refused = await call(server, '/orders', token)
+      expect([fault, refused.statusCode, codeOf(refused)]).toEqual([fault, 401, 'UNAUTHORIZED'])
+      const open = await call(server, '/open', token)
+      expect([fault, open.statusCode, JSON.parse(open.body)]).toEqual([fault, 200, { who: null }])
+    }
     await server.close()
   })
 

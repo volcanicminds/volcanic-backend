@@ -155,6 +155,9 @@ function body(outcome: FlowOutcome) {
   if (outcome.kind !== 'complete') throw new Error(`expected a session, got ${JSON.stringify(outcome)}`)
   return outcome.body
 }
+/** 32 random bytes in base64url. */
+const RETURN_CODE = /^[A-Za-z0-9_-]{43}$/
+const codeOf = (outcome: FlowOutcome) => (outcome.kind === 'returned' ? outcome.returnCode : undefined)
 const optionIds = (outcome: FlowOutcome) => partial(outcome).stage.options.map((o) => o.id)
 const credentialOf = (outcome: FlowOutcome) => partial(outcome).credential.raw
 const refusalOf = (outcome: FlowOutcome) => (outcome.kind === 'refused' ? outcome.refusal.code : `not refused: ${outcome.kind}`)
@@ -361,15 +364,19 @@ describe('auth · the flow engine (T-12.14)', () => {
 
     const again = partial(await engine.start(p, 'fake-saml', {}))
     const state = again.stage.options[0].action?.type === 'post' ? again.stage.options[0].action.fields.RelayState : ''
-    expect(await engine.returnFrom(p, 'fake-saml', { SAMLResponse: 'signed', RelayState: state })).toEqual({ kind: 'returned', ok: true })
+    const signed = await engine.returnFrom(p, 'fake-saml', { SAMLResponse: 'signed', RelayState: state })
+    expect(signed).toEqual({ kind: 'returned', ok: true, returnCode: expect.stringMatching(RETURN_CODE) })
     expect(w.issued).toHaveLength(0)
     // The state is spent with the answer: a replayed return finds nothing.
     expect(refusalOf(await engine.returnFrom(p, 'fake-saml', { SAMLResponse: 'signed', RelayState: state }))).toBe('FLOW_REQUIRED')
     // Another tenant's routing in the state is refused before any row is read.
     expect(refusalOf(await engine.returnFrom(p, 'fake-saml', { SAMLResponse: 'signed', RelayState: state.replace('st1.t-1.', 'st1.t-2.') }))).toBe('TENANT_MISMATCH')
 
-    // Only the credential of the browser that started the flow cashes it.
-    expect(body(await engine.step(p, again.credential.raw, 'fake-saml', {}))).toMatchObject({ externalId: 'ext-1', methods: ['fake-saml', 'idp-mfa'] })
+    // Only the credential of the flow and the code of the return, together, cash it.
+    expect(body(await engine.step(p, again.credential.raw, 'fake-saml', { returnCode: codeOf(signed) }))).toMatchObject({
+      externalId: 'ext-1',
+      methods: ['fake-saml', 'idp-mfa']
+    })
   })
 
   it('carries a social-shaped identifier out with a redirect and back through a GET return, on the state the engine built', async () => {
@@ -393,9 +400,159 @@ describe('auth · the flow engine (T-12.14)', () => {
     const next = new URL(again.stage.options[0].action?.url ?? 'x:').searchParams.get('state') ?? ''
     // The step that arrives before the browser is answered with the same stage: the flow stays.
     expect(optionIds(await engine.step(p, again.credential.raw, 'fake-social', {}))).toEqual(['fake-social'])
-    expect(await engine.returnFrom(p, 'fake-social', { code: 'granted', state: next })).toEqual({ kind: 'returned', ok: true, returnTo: '/after' })
+    const granted = await engine.returnFrom(p, 'fake-social', { code: 'granted', state: next })
+    expect(granted).toEqual({ kind: 'returned', ok: true, returnTo: '/after', returnCode: expect.stringMatching(RETURN_CODE) })
     expect(w.issued).toHaveLength(0)
-    expect(body(await engine.step(p, again.credential.raw, 'fake-social', {}))).toMatchObject({ externalId: 'ext-1', methods: ['fake-social'] })
+    expect(body(await engine.step(p, again.credential.raw, 'fake-social', { returnCode: codeOf(granted) }))).toMatchObject({
+      externalId: 'ext-1',
+      methods: ['fake-social']
+    })
+  })
+})
+
+describe('auth · the one-time code of a provider return', () => {
+  const stateOf = (outcome: FlowOutcome) => {
+    const action = partial(outcome).stage.options[0].action
+    return new URL(action?.url ?? 'x:').searchParams.get('state') ?? ''
+  }
+  const comeBack = (p: FlowPlane<User>, method: string, state: string) => engine.returnFrom(p, method, { code: 'granted', state })
+  const CONTROL: Partial<FlowPlane<User>> = {
+    plane: 'control',
+    routing: 'ctl',
+    tenant: null,
+    handle: { kind: 'control' } as unknown as FlowPlane<User>['handle']
+  }
+
+  /** A verifier done at a provider: out with a redirect, back through `complete`, cashed by a step. */
+  const providerCheck: Authenticator = {
+    ...redirectReturnIdentifier,
+    id: 'provider-check',
+    kind: 'verifier',
+    async initiate(ctx) {
+      const state = await ctx.roundTrip?.begin({ provider: 'provider-check' })
+      return { outcome: 'redirect', binding: 'redirect', url: `https://check.example.test/?state=${encodeURIComponent(state ?? '')}` }
+    },
+    async verify(ctx) {
+      return ctx.flow?.externalResult ? { outcome: 'success' } : { outcome: 'pending' }
+    }
+  }
+
+  for (const [plane, over] of [
+    ['tenant', {}],
+    ['control', CONTROL]
+  ] as const) {
+    it(`cashes the return only with its code, on the ${plane} plane: missing or wrong, it is a wrong code`, async () => {
+      const w = world()
+      const p = w.plane({ identify: ['fake-social'] }, over)
+      const out = await engine.start(p, 'fake-social', {})
+      const returnCode = codeOf(await comeBack(p, 'fake-social', stateOf(out)))
+      const step = (input: Record<string, unknown>) => engine.step(p, credentialOf(out), 'fake-social', input)
+
+      for (const [i, given] of [{}, { returnCode: 'x'.repeat(43) }, { returnCode: { length: 43 } }].entries()) {
+        const refused = await step(given)
+        expect(refused).toMatchObject({ kind: 'refused', endsFlow: false, refusal: { status: 401, code: 'FLOW_CODE_INVALID' }, remaining: 4 - i })
+      }
+      // Nothing of the identity behind the return is written, not even in the row of the refusal.
+      expect(w.issued).toHaveLength(0)
+      expect(JSON.stringify(w.events)).not.toContain('ext-1')
+      expect([...w.store.rows.values()][0]).toMatchObject({ subjectId: null })
+
+      expect(body(await step({ returnCode }))).toMatchObject({ externalId: 'ext-1', methods: ['fake-social'] })
+    })
+  }
+
+  it('ends the flow at its ceiling of wrong codes: the right one is late', async () => {
+    const w = world()
+    const p = w.plane()
+    const out = await engine.start(p, 'fake-social', {})
+    const returnCode = codeOf(await comeBack(p, 'fake-social', stateOf(out)))
+    const step = (input: Record<string, unknown>) => engine.step(p, credentialOf(out), 'fake-social', input)
+    for (let i = 0; i < 4; i++) expect(refusalOf(await step({ returnCode: 'wrong' }))).toBe('FLOW_CODE_INVALID')
+    expect(await step({ returnCode: 'wrong' })).toMatchObject({ kind: 'refused', endsFlow: true, refusal: { code: 'FLOW_ATTEMPTS_EXHAUSTED' } })
+    expect((await step({ returnCode })).kind).toBe('refused')
+    expect(w.issued).toHaveLength(0)
+  })
+
+  it('spends the code before the method looks at the return: a second use is a wrong code', async () => {
+    const w = world()
+    const p = w.plane({ identify: ['fake-undecided'] })
+    p.registry.register({
+      ...redirectReturnIdentifier,
+      id: 'fake-undecided',
+      async verify() {
+        return { outcome: 'fail', reason: 'FAKE_NOT_NOW', recoverable: true }
+      }
+    })
+    const out = await engine.start(p, 'fake-undecided', {})
+    const returnCode = codeOf(await comeBack(p, 'fake-undecided', stateOf(out)))
+    expect(refusalOf(await engine.step(p, credentialOf(out), 'fake-undecided', { returnCode }))).toBe('FAKE_NOT_NOW')
+    expect(refusalOf(await engine.step(p, credentialOf(out), 'fake-undecided', { returnCode }))).toBe('FLOW_CODE_INVALID')
+  })
+
+  it('gives one of two parallel steps the return, and the other a wrong code', async () => {
+    const w = world()
+    const p = w.plane({ flows: [{ roles: ['*'], stages: [{ anyOf: ['code-a'] }] }] })
+    const out = await engine.start(p, 'fake-social', {})
+    const returnCode = codeOf(await comeBack(p, 'fake-social', stateOf(out)))
+    const both = await Promise.all([1, 2].map(() => engine.step(p, credentialOf(out), 'fake-social', { returnCode })))
+    expect(both.map(refusalOf).sort()).toEqual(['FLOW_CODE_INVALID', 'not refused: partial'])
+  })
+
+  it('makes no second code for a return that arrives again, and lets the holder of the flow ask the provider again', async () => {
+    const w = world()
+    const p = w.plane()
+    const out = await engine.start(p, 'fake-social', {})
+    const [first, reloaded] = await Promise.all([1, 2].map(() => comeBack(p, 'fake-social', stateOf(out))))
+    const codes = [first, reloaded].map(codeOf).filter(Boolean)
+    expect(codes).toHaveLength(1)
+    expect(refusalOf(await comeBack(p, 'fake-social', stateOf(out)))).toBe('FLOW_REQUIRED')
+
+    // The page that held the code is gone. The same flow goes out again, and the lost code dies.
+    const again = await engine.challenge(p, credentialOf(out), 'fake-social', {})
+    const second = codeOf(await comeBack(p, 'fake-social', stateOf(again)))
+    expect(refusalOf(await engine.step(p, credentialOf(out), 'fake-social', { returnCode: codes[0] }))).toBe('FLOW_CODE_INVALID')
+    expect(body(await engine.step(p, credentialOf(out), 'fake-social', { returnCode: second }))).toMatchObject({ externalId: 'ext-1' })
+  })
+
+  it('asks for the code in a step-up too, and confirms no session without it', async () => {
+    const w = world()
+    const p = w.plane()
+    const out = await engine.stepUp(p, { sid: 'sid-1', subjectId: 'ext-1' }, 'fake-social', {})
+    const returnCode = codeOf(await comeBack(p, 'fake-social', stateOf(out)))
+    expect(refusalOf(await engine.step(w.plane(), credentialOf(out), 'fake-social', {}))).toBe('FLOW_CODE_INVALID')
+    expect(w.elevated).toHaveLength(0)
+    expect(body(await engine.step(w.plane(), credentialOf(out), 'fake-social', { returnCode }))).toEqual({ sid: 'sid-1', methods: ['fake-social'] })
+    expect(w.issued).toHaveLength(0)
+  })
+
+  it('asks for it where a provider completes a stage after the identifier', async () => {
+    const w = world()
+    const p = w.plane({ flows: [{ roles: ['*'], stages: [{ anyOf: ['provider-check'] }] }] })
+    p.registry.register(providerCheck)
+    const credential = credentialOf(await login(p, 'ada@x.test'))
+    const out = await engine.challenge(p, credential, 'provider-check', {})
+    const returnCode = codeOf(await comeBack(p, 'provider-check', stateOf(out)))
+
+    expect(await engine.step(p, credential, 'provider-check', {})).toMatchObject({ refusal: { code: 'FLOW_CODE_INVALID' }, endsFlow: false, remaining: 4 })
+    expect(w.events.at(-1)).toMatchObject({ event: 'stage.failed', code: 'FLOW_CODE_INVALID' })
+    expect(body(await engine.step(p, credential, 'provider-check', { returnCode }))).toMatchObject({ methods: ['password', 'provider-check'] })
+  })
+
+  it('shows the code to nobody but the return: not the flow, not its row, not the access log', async () => {
+    const w = world()
+    const p = w.plane({ flows: [{ roles: ['*'], stages: [{ anyOf: ['code-a'] }] }] })
+    const out = await engine.start(p, 'fake-social', {})
+    const returnCode = codeOf(await comeBack(p, 'fake-social', stateOf(out)))!
+    const asked = await engine.step(p, credentialOf(out), 'fake-social', {})
+    const row = JSON.stringify([...w.store.rows.values()])
+    const passed = await engine.step(p, credentialOf(out), 'fake-social', { returnCode })
+    expect(passed.kind).toBe('partial')
+    expect(JSON.stringify([out, asked, passed, row, w.events])).not.toContain(returnCode)
+    // The hash stays in the row while the code is valid, and never leaves it.
+    const hash = JSON.parse(row)[0].external.returnCodeHash
+    expect(hash).toBeTruthy()
+    expect(JSON.stringify([out, asked, passed, w.events])).not.toContain(hash)
+    expect([...w.store.rows.values()][0].external).not.toHaveProperty('returnCodeHash')
   })
 })
 

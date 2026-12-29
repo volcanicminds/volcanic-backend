@@ -243,6 +243,26 @@ function behaviours(name: string, open: () => Promise<Migrated>) {
         expect(fourth).toMatchObject({ kind: 'refused', endsFlow: false, refusal: { code: 'FLOW_SEND_LIMIT', status: 429 } })
       })
 
+      it('answers past the ceiling of an address as for one nobody has, and delivers nothing', async () => {
+        const anna = await person()
+        const known = plane()
+        const unknown = plane()
+        for (let i = 0; i < 5; i++) await engine.start(known.p, 'email-otp', { email: anna.email })
+        const seenOf = async (p: FlowPlane<any>, email: string) => {
+          const started = await engine.start(p, 'email-otp', { email })
+          const seen: unknown[] = [shape(started)]
+          for (let i = 0; i < 3; i++) {
+            seen.push(shape(await engine.step(p, raw(started), 'email-otp', { code: '00000000' })))
+            seen.push(shape(await engine.challenge(p, raw(started), 'email-otp', { email })))
+          }
+          return seen
+        }
+        // Same mask by construction, as above.
+        expect(await seenOf(known.p, anna.email)).toEqual(await seenOf(unknown.p, `amelia-${seq}@acme.test`))
+        await settle()
+        expect(known.deliveries).toHaveLength(5)
+      })
+
       it('does not reset the count per subject when the flow starts again', async () => {
         const anna = await person()
         const { p, deliveries } = plane()
@@ -255,12 +275,25 @@ function behaviours(name: string, open: () => Promise<Migrated>) {
         expect(answers.every((a) => a.kind === 'partial')).toBe(true)
         expect(new Set(answers.map((a) => JSON.stringify(shape(a)))).size).toBe(1)
 
-        // The same subject as a verifier, where the subject is proven: the ceiling is said.
+        // Whoever proves the password has a budget of its own: the codes a stranger asked for by
+        // address do not use up the ones of a login half way through.
         const verifier = plane({ flows: VERIFY_FLOWS })
-        const started = await engine.start(verifier.p, 'password', { email: anna.email, password: 'Acme-pw-123456' })
-        const refused: any = await engine.challenge(verifier.p, raw(started), 'email-otp', {})
+        const login = async () => raw(await engine.start(verifier.p, 'password', { email: anna.email, password: 'Acme-pw-123456' }))
+        const first = await login()
+        expect((await engine.challenge(verifier.p, first, 'email-otp', {})).kind).toBe('partial')
+        await settle()
+        expect(verifier.deliveries).toHaveLength(1)
+        expect(verifier.deliveries[0]).toMatchObject({ to: anna.email, purpose: 'verify' })
+
+        // That budget has the same ceiling, across flows, and says it: the subject is proven.
+        for (let i = 0; i < 2; i++) expect((await engine.challenge(verifier.p, first, 'email-otp', {})).kind).toBe('partial')
+        const second = await login()
+        for (let i = 0; i < 2; i++) expect((await engine.challenge(verifier.p, second, 'email-otp', {})).kind).toBe('partial')
+        const refused: any = await engine.challenge(verifier.p, second, 'email-otp', {})
         expect(refused).toMatchObject({ kind: 'refused', endsFlow: false, refusal: { code: 'FLOW_SEND_LIMIT' } })
         expect(refused.retryAt.getTime()).toBeGreaterThan(Date.now())
+        await settle()
+        expect(verifier.deliveries).toHaveLength(5)
       })
 
       it('logs a failing delivery and answers as if it had worked', async () => {
@@ -278,6 +311,150 @@ function behaviours(name: string, open: () => Promise<Migrated>) {
         } finally {
           ;(global as any).log = {}
         }
+      })
+    })
+
+    describe('the ceiling on wrong second-factor codes, across the flows of a subject', () => {
+      const OTP = 'SECRET-C'
+      const enrolled = async () => {
+        const anna = await person()
+        await users.saveMfaSecret(db.tenant, anna.id, OTP)
+        await users.enableMfa(db.tenant, anna.id)
+        return anna
+      }
+      const loginWith = async (p: FlowPlane<any>, anna: any) =>
+        raw(await engine.start(p, 'password', { email: anna.email, password: 'Acme-pw-123456' }))
+      /** Wrong codes over as many flows as it takes, five to a flow; the last answer. */
+      const guess = async (p: FlowPlane<any>, anna: any, times: number) => {
+        let flow: string | undefined
+        let last: any
+        for (let i = 0; i < times; i++) {
+          if (i % 5 === 0) flow = await loginWith(p, anna)
+          last = await engine.step(p, flow, 'totp', { code: 'wrong' })
+        }
+        return last
+      }
+      /** Moves everything the subject has spent `seconds` into the past. */
+      const age = async (anna: any, seconds: number) => {
+        const t = (db.raw.tables as any).authFlow
+        const rows = await db.raw.db.select().from(t).where(eq(column(t, 'candidateSubjectId'), anna.externalId as never))
+        for (const row of rows as any[]) {
+          if (row.lastAttemptAt) {
+            await db.raw.db
+              .update(t)
+              .set({ lastAttemptAt: new Date(new Date(row.lastAttemptAt).getTime() - seconds * 1000) })
+              .where(eq(column(t, 'flowId'), row.flowId as never))
+          }
+        }
+      }
+
+      it('refuses the right code in a new flow after ten wrong ones, says until when, and logs it once', async () => {
+        const anna = await enrolled()
+        const { p, accesses } = plane()
+        const tenth = await guess(p, anna, 10)
+        expect(tenth).toMatchObject({ kind: 'refused', endsFlow: true, refusal: { code: 'FLOW_ATTEMPTS_EXHAUSTED' } })
+        const minutes = (tenth.retryAt.getTime() - Date.now()) / 60_000
+        expect(minutes).toBeGreaterThan(13)
+        expect(minutes).toBeLessThanOrEqual(15)
+
+        for (let i = 0; i < 3; i++) {
+          const refused: any = await engine.step(p, await loginWith(p, anna), 'totp', { code: `${OTP}-ok` })
+          expect(refused).toMatchObject({ kind: 'refused', endsFlow: true, refusal: { code: 'FLOW_ATTEMPTS_EXHAUSTED' } })
+          expect(refused.retryAt.getTime()).toBeGreaterThan(Date.now())
+        }
+        const blocked = accesses.filter((a) => a.event === 'mfa.blocked')
+        expect(blocked).toEqual([expect.objectContaining({ outcome: 'failure', subjectId: anna.externalId, methods: ['totp'], code: 'FLOW_ATTEMPTS_EXHAUSTED' })])
+        // One row for the ceiling, none for each attempt refused under it: the ten wrong codes left
+        // nine failures and the end of the first flow.
+        expect(accesses.filter((a) => a.event === 'stage.failed')).toHaveLength(9)
+        expect(accesses.filter((a) => a.event === 'flow.exhausted')).toHaveLength(1)
+
+        // The window over, the right code works again.
+        await age(anna, 15 * 60 + 1)
+        expect((await engine.step(p, await loginWith(p, anna), 'totp', { code: `${OTP}-ok` })).kind).toBe('complete')
+      })
+
+      it('counts the codes sent by mail with the ones of the app', async () => {
+        const anna = await enrolled()
+        const { p, deliveries, accesses } = plane()
+        await guess(p, anna, 9)
+        const flow = await loginWith(p, anna)
+        await engine.challenge(p, flow, 'email-otp', {})
+        await settle()
+        const code = deliveries[0].code
+        const wrong: any = await engine.step(p, flow, 'email-otp', { code: code === '111111' ? '222222' : '111111' })
+        expect(wrong).toMatchObject({ kind: 'refused', endsFlow: true, refusal: { code: 'FLOW_ATTEMPTS_EXHAUSTED' } })
+        expect(wrong.retryAt.getTime()).toBeGreaterThan(Date.now())
+        expect(accesses.filter((a) => a.event === 'mfa.blocked')).toHaveLength(1)
+
+        const next = await loginWith(p, anna)
+        await engine.challenge(p, next, 'email-otp', {})
+        await settle()
+        expect(refusal(await engine.step(p, next, 'email-otp', { code: deliveries[1].code }))).toBe('FLOW_ATTEMPTS_EXHAUSTED')
+        expect(accesses.filter((a) => a.event === 'mfa.blocked')).toHaveLength(1)
+      })
+
+      it('lets only one of two parallel wrong codes take the last place, and logs the ceiling once', async () => {
+        const anna = await enrolled()
+        const { p, accesses } = plane()
+        await guess(p, anna, 9)
+        const flow = await loginWith(p, anna)
+        const answers = await Promise.all([1, 2, 3].map(() => engine.step(p, flow, 'totp', { code: 'wrong' })))
+        expect(answers.every((a) => a.kind === 'refused')).toBe(true)
+        expect(accesses.filter((a) => a.event === 'mfa.blocked')).toHaveLength(1)
+        const t = (db.raw.tables as any).authFlow
+        const rows: any[] = await db.raw.db.select().from(t).where(eq(column(t, 'candidateSubjectId'), anna.externalId as never))
+        expect(rows.reduce((sum, r) => sum + r.challengeAttempts, 0)).toBe(10)
+      })
+
+      it('never counts a code asked for by address, which anybody can spend', async () => {
+        const anna = await enrolled()
+        const { p } = plane()
+        for (let f = 0; f < 3; f++) {
+          const started = await engine.start(p, 'email-otp', { email: anna.email })
+          for (let i = 0; i < 5; i++) await engine.step(p, raw(started), 'email-otp', { code: '00000000' })
+        }
+        expect((await engine.step(p, await loginWith(p, anna), 'totp', { code: `${OTP}-ok` })).kind).toBe('complete')
+      })
+
+      it('starts the short window again after a login that succeeds, and keeps counting the day', async () => {
+        const anna = await enrolled()
+        const { p } = plane()
+        for (let round = 0; round < 5; round++) {
+          expect(refusal(await guess(p, anna, 9))).toBe('FLOW_CODE_INVALID')
+          expect((await engine.step(p, await loginWith(p, anna), 'totp', { code: `${OTP}-ok` })).kind).toBe('complete')
+          // Time does not pass here, and the replay guard takes a step of the clock once.
+          await users.updateUserById(db.tenant, anna.id, { mfaLastUsedCounter: null })
+        }
+        // Forty-five wrong codes in a day, and none of the five right ones: five more fill it.
+        const last = await guess(p, anna, 5)
+        expect(last).toMatchObject({ endsFlow: true, refusal: { code: 'FLOW_ATTEMPTS_EXHAUSTED' } })
+        expect(last.retryAt.getTime() - Date.now()).toBeGreaterThan(60 * 60_000)
+      })
+
+      it('keeps the count when the identifier is renewed, and forgets it when the factor is reset', async () => {
+        const anna = await enrolled()
+        const { p } = plane()
+        await guess(p, anna, 10)
+        await users.resetExternalId(db.tenant, anna.id)
+        expect(refusal(await engine.step(p, await loginWith(p, anna), 'totp', { code: `${OTP}-ok` }))).toBe('FLOW_ATTEMPTS_EXHAUSTED')
+
+        await users.forceDisableMfa(db.tenant, anna.id)
+        await users.saveMfaSecret(db.tenant, anna.id, OTP)
+        await users.enableMfa(db.tenant, anna.id)
+        expect((await engine.step(p, await loginWith(p, anna), 'totp', { code: `${OTP}-ok` })).kind).toBe('complete')
+      })
+
+      it('keeps the rows that still count until their day is over', async () => {
+        const anna = await enrolled()
+        const { p } = plane()
+        await guess(p, anna, 10)
+        const t = (db.raw.tables as any).authFlow
+        const mine = async () => (await db.raw.db.select().from(t).where(eq(column(t, 'candidateSubjectId'), anna.externalId as never))).length
+        await store.purgeExpired(db.tenant, new Date(Date.now() + 60_000))
+        expect(await mine()).toBe(2)
+        await store.purgeExpired(db.tenant, new Date(Date.now() + 86_400_000 + 60_000))
+        expect(await mine()).toBe(0)
       })
     })
 

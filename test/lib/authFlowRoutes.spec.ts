@@ -8,7 +8,7 @@
 // cannot continue), and what the gatekeeper does with a credential that is not a JWT.
 //
 import { expect } from 'expect'
-import fastify from 'fastify'
+import fastify, { type LightMyRequestResponse } from 'fastify'
 import jwtValidator from '@fastify/jwt'
 import cookie from '@fastify/cookie'
 import authHook from '../../lib/hooks/onRequest.js'
@@ -47,7 +47,9 @@ function people() {
     { id: 'u2', externalId: 'x-mfa', email: 'mfa@acme.test', roles: [{ code: 'admin' }], confirmed: true, blocked: false, mfaEnabled: true },
     { id: 'u3', externalId: 'x-new', email: 'new@acme.test', roles: ['admin'], confirmed: false, blocked: false },
     { id: 'u4', externalId: 'x-off', email: 'off@acme.test', roles: ['admin'], confirmed: true, blocked: true },
-    { id: 'u5', externalId: 'x-old', email: 'old@acme.test', roles: ['admin'], confirmed: true, blocked: false, expired: true }
+    { id: 'u5', externalId: 'x-old', email: 'old@acme.test', roles: ['admin'], confirmed: true, blocked: false, expired: true },
+    // The pace of its passwords is spent by the test that names it.
+    { id: 'u6', externalId: 'x-busy', email: 'busy@acme.test', roles: ['admin'], confirmed: true, blocked: false }
   ]
   const operators: any[] = [
     { id: 's1', externalId: 'x-root', email: 'root@system.test', password: 'HASH', roles: ['system:admin'], blocked: false },
@@ -207,6 +209,39 @@ describe('auth · the flow routes of both planes (T-12.15, T-12.16, T-12.19 to T
       expect([...sessions.rows.values()].map((row: any) => row.authMethods)).toEqual([['password']])
       await server.close()
     })
+
+    it('answers 429 with Retry-After when too many passwords wait on one address, and lets its owner in', async () => {
+      process.env.AUTH_MODE = 'COOKIE'
+      loadAuthMode()
+      const { server } = await build()
+      try {
+        const attempt = (password: string, cookies: Record<string, string> = {}, remoteAddress = '203.0.113.9'): Promise<LightMyRequestResponse> => {
+          const payload = { method: 'password', email: 'busy@acme.test', password }
+          return server.inject({ method: 'POST', url: '/auth/flow/start', payload, cookies, remoteAddress })
+        }
+        const known = cookieOf(await attempt('pw'), 'auth_device')
+        const strangers = Array.from({ length: 12 }, () => attempt('nope'))
+        const refused: LightMyRequestResponse[] = []
+        await new Promise<void>((resolve) => {
+          for (const stranger of strangers) void stranger.then((res) => res.statusCode === 429 && refused.push(res) === 2 && resolve())
+        })
+        // The queue is full: the right password waits outside it too, where nothing tells its client apart.
+        for (const res of [...refused, await attempt('pw')]) {
+          expect(res.statusCode).toBe(429)
+          expect(json(res)).toMatchObject({ code: 'AUTH_TOO_MANY_ATTEMPTS', retryAt: expect.any(String) })
+          expect(Number(res.headers['retry-after'])).toBeGreaterThan(0)
+        }
+        expect((await attempt('pw', { auth_device: known.value })).statusCode).toBe(200)
+        // From a client that has not failed it takes the place of one of them, and the next turn.
+        expect((await attempt('pw', {}, '198.51.100.7')).statusCode).toBe(200)
+        const statuses = (await Promise.all(strangers)).map((res) => res.statusCode).sort()
+        expect(statuses).toEqual([...Array(9).fill(401), 429, 429, 429])
+      } finally {
+        process.env.AUTH_MODE = 'BEARER'
+        loadAuthMode()
+        await server.close()
+      }
+    }).timeout(20_000)
 
     it('gives every failure before a verified password the one uniform refusal (D-17, T-12.19)', async () => {
       const { server } = await build()

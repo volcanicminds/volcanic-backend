@@ -17,9 +17,11 @@ export default {
     // acts as a floor; a tenant does the same in the `config` of its registry row, and a policy
     // weaker than the floor is refused.
     system_mfa_policy: process.env.SYSTEM_MFA_POLICY || undefined,
-    // How long a /auth/forgot-password reset token stays usable, in seconds.
-    // Checked against `user.resetPasswordTokenAt` by /auth/reset-password.
+    // How long the two mailed tokens stay usable, in seconds: the reset of a password
+    // (/auth/forgot-password) and the confirmation of a new account's address. Each token carries
+    // the deadline it was minted with.
     reset_password_token_ttl: envInt('RESET_PASSWORD_TOKEN_TTL', 3600),
+    confirmation_token_ttl: envInt('CONFIRMATION_TOKEN_TTL', 86400),
     // The emergency MFA reset of the admin is NOT configured here. It is a break-glass
     // action bounded to ten minutes, so it lives in the environment of one deploy
     // (`MFA_ADMIN_FORCED_RESET_EMAIL`, `MFA_ADMIN_FORCED_RESET_UNTIL`, read in `index.ts`) and
