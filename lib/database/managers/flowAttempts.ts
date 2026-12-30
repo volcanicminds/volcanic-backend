@@ -1,6 +1,7 @@
 import { and, eq, ne, or, sql, type SQL, type Table } from 'drizzle-orm'
 import type { SessionScope } from '../../../types/global.js'
-import { column, table, type RuntimeHandle } from './runtime.js'
+import { aloneOn } from './alone.js'
+import { column, table, type RuntimeHandle, type UntypedDb } from './runtime.js'
 
 //
 // The flows of one subject: how one is retired, and how the ceilings count them.
@@ -33,12 +34,25 @@ export const flowsOfSubject = (flows: Table, subjectId: string, scope: SessionSc
   ) as SQL
 
 /**
+ * Runs `work` alone among the changes to one subject's flows: what checks a ceiling, what takes the
+ * one slot of a proven flow, and whatever writes more than one flow of the subject.
+ */
+export const aloneAmongFlowsOf = <T>(
+  handle: RuntimeHandle,
+  scope: SessionScope,
+  subject: string,
+  work: (db: UntypedDb) => Promise<T>
+): Promise<T> => aloneOn(handle, `auth_flow:${scope}:${subject}`, work)
+
+/**
  * Takes the wrong codes of a subject out of every window: they were guesses at a factor that is
  * gone. The attempts of a live flow stay spent, so its own ceiling holds.
  */
 export async function forgetAttempts(handle: RuntimeHandle, subjectId: string, scope: SessionScope): Promise<void> {
   const flows = table(handle, 'authFlow')
-  await handle.db.update(flows).set({ lastAttemptAt: null }).where(flowsOfSubject(flows, subjectId, scope))
+  await aloneAmongFlowsOf(handle, scope, subjectId, async (db) => {
+    await db.update(flows).set({ lastAttemptAt: null }).where(flowsOfSubject(flows, subjectId, scope))
+  })
 }
 
 /**
@@ -47,12 +61,11 @@ export async function forgetAttempts(handle: RuntimeHandle, subjectId: string, s
  * identified yet names its subject only in `expectedSubjectId`. Their sends and wrong codes go on
  * counting.
  */
-export async function retireFlowsOf(handle: RuntimeHandle, subjectId: string, scope: SessionScope): Promise<void> {
-  const flows = table(handle, 'authFlow')
+async function retireFlowsOf(db: UntypedDb, flows: Table, subjectId: string, scope: SessionScope): Promise<void> {
   const named = or(
     ...(['subjectId', 'candidateSubjectId', 'expectedSubjectId'] as const).map((name) => eq(column(flows, name), subjectId as never))
   )
-  await handle.db
+  await db
     .update(flows)
     .set(retirement(flows, new Date()))
     .where(and(named, eq(column(flows, 'scope'), scope as never), ne(column(flows, 'secretHash'), RETIRED as never)))
@@ -64,11 +77,13 @@ export async function retireFlowsOf(handle: RuntimeHandle, subjectId: string, sc
  * password reset by mail brings about, would give back every guess and every send.
  */
 export async function renameFlowSubject(handle: RuntimeHandle, from: string, to: string, scope: SessionScope): Promise<void> {
-  await retireFlowsOf(handle, from, scope)
   const flows = table(handle, 'authFlow')
-  // A retired flow has no other column that counts.
-  await handle.db
-    .update(flows)
-    .set({ candidateSubjectId: to })
-    .where(and(eq(column(flows, 'candidateSubjectId'), from as never), eq(column(flows, 'scope'), scope as never)))
+  await aloneAmongFlowsOf(handle, scope, from, async (db) => {
+    await retireFlowsOf(db, flows, from, scope)
+    // A retired flow has no other column that counts.
+    await db
+      .update(flows)
+      .set({ candidateSubjectId: to })
+      .where(and(eq(column(flows, 'candidateSubjectId'), from as never), eq(column(flows, 'scope'), scope as never)))
+  })
 }

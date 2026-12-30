@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, isNotNull, isNull, lt, lte, ne, or, sql, type SQL } from 'drizzle-orm'
+import { and, asc, eq, gt, inArray, isNotNull, isNull, lt, lte, ne, or, sql, type SQL } from 'drizzle-orm'
 import crypto from 'crypto'
 import type { Table } from 'drizzle-orm'
 import type {
@@ -14,12 +14,10 @@ import type {
   SessionScope,
   SubjectWindow
 } from '../../../types/global.js'
-import { executeOwn } from '../adapters/postgres/lend.js'
 import { encrypt, decrypt } from '../crypto.js'
-import { flowsOfSubject, RETIRED, retirement } from './flowAttempts.js'
-import { runtime, table, column, type UntypedDb, type RuntimeHandle, type TransactionalHandle } from './runtime.js'
+import { aloneAmongFlowsOf, flowsOfSubject, RETIRED, retirement } from './flowAttempts.js'
+import { runtime, table, column, type UntypedDb, type RuntimeHandle } from './runtime.js'
 import { hashSecret } from './session.js'
-import { isUniqueViolation } from './user.js'
 
 //
 // The flow store.
@@ -130,19 +128,32 @@ export function createAuthFlowManager(options: { sendWindowSeconds?: number } = 
   /** The next `version`, for a write that does not name the one it moves. */
   const moved = (flows: Table) => sql`${col(flows, 'version')} + 1`
 
-  /** Retires every other proven flow of the subject: one live flow per proven subject. */
-  const evict = async (handle: RuntimeHandle, flows: Table, subjectId: string, scope: string, keep: string) => {
-    await handle.db
-      .update(flows)
-      .set(retirement(flows, new Date()))
-      .where(
-        and(
-          eq(col(flows, 'subjectId'), subjectId as never),
-          eq(col(flows, 'scope'), scope as never),
-          ne(col(flows, 'flowId'), keep as never)
+  /**
+   * Retires every other proven flow of the subject, then runs `write`, which makes `keep` its proven
+   * one: a subject has one live flow, and the partial unique index refuses a second. The last to
+   * arrive takes the slot.
+   */
+  const takingSlot = async <T>(
+    handle: RuntimeHandle,
+    flows: Table,
+    subjectId: string,
+    scope: SessionScope,
+    keep: string,
+    write: (db: UntypedDb) => Promise<T>
+  ): Promise<T> =>
+    await aloneAmongFlowsOf(handle, scope, subjectId, async (db) => {
+      await db
+        .update(flows)
+        .set(retirement(flows, new Date()))
+        .where(
+          and(
+            eq(col(flows, 'subjectId'), subjectId as never),
+            eq(col(flows, 'scope'), scope as never),
+            ne(col(flows, 'flowId'), keep as never)
+          )
         )
-      )
-  }
+      return await write(db)
+    })
 
   const byFlowId = async (handle: RuntimeHandle, flows: Table, flowId: string): Promise<FlowRow | null> => {
     const rows = await handle.db.select().from(flows).where(eq(col(flows, 'flowId'), String(flowId ?? '') as never)).limit(1)
@@ -207,16 +218,6 @@ export function createAuthFlowManager(options: { sendWindowSeconds?: number } = 
     fullUntil(handle.db, flows, { of: sameBudget(flows, subject, row), count: 'challengeSends', at: 'lastSentAt' }, windows, now)
 
   /**
-   * Runs `work` alone among the changes to one subject's counts. Under READ COMMITTED two flows of
-   * one subject would otherwise each see the other's change as not yet made, and both pass.
-   */
-  const alone = async <T>(handle: RuntimeHandle, scope: SessionScope, subject: string, work: (db: UntypedDb) => Promise<T>): Promise<T> =>
-    await (handle as TransactionalHandle).transaction(async (tx) => {
-      await executeOwn(tx, sql`select pg_advisory_xact_lock(hashtextextended(${`auth_flow:${scope}:${subject}`}, 0))`)
-      return await work(tx)
-    })
-
-  /**
    * One verification under the ceiling of its proven subject, across every flow of it: `retryAt`
    * when the ceiling was met before and `work` did not run, `blockedUntil` when `work` met it.
    */
@@ -232,7 +233,7 @@ export function createAuthFlowManager(options: { sendWindowSeconds?: number } = 
     const subject = row?.subjectId
     if (!windows || !row || !subject) return { result: await work(handle.db), blockedUntil: null }
     const counted = { of: flowsOfSubject(flows, subject, row.scope), count: 'challengeAttempts', at: 'lastAttemptAt' } as const
-    return await alone(handle, row.scope, subject, async (db) => {
+    return await aloneAmongFlowsOf(handle, row.scope, subject, async (db) => {
       const retryAt = await fullUntil(db, flows, counted, windows, now)
       if (retryAt) return { retryAt }
       const result = await work(db)
@@ -259,17 +260,9 @@ export function createAuthFlowManager(options: { sendWindowSeconds?: number } = 
         ip: data.ip ?? null,
         userAgent: data.userAgent ?? null
       }
-      // Evict, then insert. Two proven flows of one subject opening together collide on the
-      // partial unique index; the loser evicts the winner and takes the slot, which is the rule.
-      for (let attempt = 1; ; attempt++) {
-        if (values.subjectId) await evict(handle, flows, values.subjectId, values.scope, values.flowId)
-        try {
-          const rows = await handle.db.insert(flows).values(values).returning()
-          return await toFlow(rows[0] as FlowRow)
-        } catch (err) {
-          if (!values.subjectId || !isUniqueViolation(err) || attempt >= 3) throw err
-        }
-      }
+      const insert = async (db: UntypedDb) => (await db.insert(flows).values(values).returning()) as FlowRow[]
+      const rows = values.subjectId ? await takingSlot(handle, flows, values.subjectId, values.scope, values.flowId, insert) : await insert(handle.db)
+      return await toFlow(rows[0])
     },
 
     async findBySecret(ctx: DataHandle, flowId: string, secret: string): Promise<AuthFlowLookup> {
@@ -309,33 +302,27 @@ export function createAuthFlowManager(options: { sendWindowSeconds?: number } = 
       if (patch.refundAttempt) set.challengeAttempts = sql`greatest(${col(flows, 'challengeAttempts')} - 1, 0)`
       if (patch.external !== undefined) set.external = await encrypt(JSON.stringify(patch.external))
 
-      const scope = patch.subjectId ? (await byFlowId(handle, flows, flowId))?.scope : undefined
-      for (let attempt = 1; ; attempt++) {
-        // Proving the subject takes its slot, so any other proven flow of it is evicted first.
-        if (patch.subjectId && scope) await evict(handle, flows, patch.subjectId, scope, flowId)
-        try {
-          const rows = await handle.db
-            .update(flows)
-            .set(set)
-            .where(
-              and(
-                eq(col(flows, 'flowId'), String(flowId) as never),
-                eq(col(flows, 'version'), version as never),
-                gt(col(flows, 'expiresAt'), new Date() as never)
-              )
+      const move = async (db: UntypedDb) =>
+        (await db
+          .update(flows)
+          .set(set)
+          .where(
+            and(
+              eq(col(flows, 'flowId'), String(flowId) as never),
+              eq(col(flows, 'version'), version as never),
+              gt(col(flows, 'expiresAt'), new Date() as never)
             )
-            .returning()
-          return rows[0] ? await toFlow(rows[0] as FlowRow) : null
-        } catch (err) {
-          if (!patch.subjectId || !isUniqueViolation(err) || attempt >= 3) throw err
-        }
-      }
+          )
+          .returning()) as FlowRow[]
+      const scope = patch.subjectId ? (await byFlowId(handle, flows, flowId))?.scope : undefined
+      const rows = patch.subjectId && scope ? await takingSlot(handle, flows, patch.subjectId, scope, flowId, move) : await move(handle.db)
+      return rows[0] ? await toFlow(rows[0]) : null
     },
 
     /**
      * Spends one send under both ceilings in a single conditional UPDATE: the per-flow count in
      * the row, the per-subject sums as subqueries over every flow of the subject, under a
-     * transaction-scoped advisory lock on it (`alone`).
+     * transaction-scoped advisory lock on it (`aloneAmongFlowsOf`).
      *
      * With `withhold` the per-subject ceiling is not in the condition but in the value: the send is
      * written and counted on the flow either way, and past the ceiling the code written is one
@@ -387,7 +374,7 @@ export function createAuthFlowManager(options: { sendWindowSeconds?: number } = 
             .where(and(...conditions))
             .returning()
 
-        const rows: FlowRow[] = await alone(handle, row.scope, subject, send)
+        const rows: FlowRow[] = await aloneAmongFlowsOf(handle, row.scope, subject, send)
 
         if (rows[0]) {
           const sends = Number(rows[0].challengeSends)
@@ -524,10 +511,12 @@ export function createAuthFlowManager(options: { sendWindowSeconds?: number } = 
       if (retired && subject && options.forgiveSeconds) {
         const { handle, flows } = flowsOf(ctx, 'completeFlow')
         const edge = new Date(Date.now() - options.forgiveSeconds * 1000)
-        await handle.db
-          .update(flows)
-          .set({ lastAttemptAt: edge })
-          .where(and(flowsOfSubject(flows, subject, retired.scope), gt(col(flows, 'lastAttemptAt'), edge as never)))
+        await aloneAmongFlowsOf(handle, retired.scope, subject, async (db) => {
+          await db
+            .update(flows)
+            .set({ lastAttemptAt: edge })
+            .where(and(flowsOfSubject(flows, subject, retired.scope), gt(col(flows, 'lastAttemptAt'), edge as never)))
+        })
       }
       return retired !== null
     },
@@ -536,13 +525,17 @@ export function createAuthFlowManager(options: { sendWindowSeconds?: number } = 
       return (await retire(ctx, 'cancelFlow', flowId)) !== null
     },
 
-    /** Expired rows whose sends and attempts have left the longest per-subject window. One statement. */
+    /**
+     * Expired rows whose sends and attempts have left the longest per-subject window. One statement,
+     * which skips a row somebody is writing instead of waiting for it: the next purge takes it.
+     */
     async purgeExpired(ctx: DataHandle, before?: Date | string) {
       const { handle, flows } = flowsOf(ctx, 'purgeExpired')
       const cutoff = before ? new Date(before as never) : new Date()
       const counted = new Date(cutoff.getTime() - sendWindowSeconds * 1000)
-      const rows = await handle.db
-        .delete(flows)
+      const past = handle.db
+        .select({ id: col(flows, 'id') })
+        .from(flows)
         .where(
           and(
             lte(col(flows, 'expiresAt'), cutoff as never),
@@ -550,6 +543,10 @@ export function createAuthFlowManager(options: { sendWindowSeconds?: number } = 
             or(isNull(col(flows, 'lastAttemptAt')), eq(col(flows, 'challengeAttempts'), 0 as never), lte(col(flows, 'lastAttemptAt'), counted as never))
           )
         )
+        .for('update', { skipLocked: true })
+      const rows = await handle.db
+        .delete(flows)
+        .where(inArray(col(flows, 'id'), past))
         .returning({ id: col(flows, 'id') })
       return rows.length
     }

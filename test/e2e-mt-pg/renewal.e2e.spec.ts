@@ -166,7 +166,9 @@ describe('Renewal across containers on real Postgres (T-11.11)', function () {
     const after = await me()
     expect(after.statusCode).toBe(404)
     expect(body(after).code).toBe('SUBJECT_NOT_FOUND')
-    expect((await renew(ACME.slug, opened.refreshToken)).statusCode).toBe(403)
+    // The block ended the session itself, so there is nothing left to renew.
+    const renewed = await renew(ACME.slug, opened.refreshToken)
+    expect([renewed.statusCode, body(renewed).code]).toEqual([401, 'REFRESH_REQUIRED'])
   })
 
   it('stops a user blocked by an administrator at the next request, and lets it back in once unblocked', async () => {
@@ -185,7 +187,9 @@ describe('Renewal across containers on real Postgres (T-11.11)', function () {
     const after = await me()
     expect(after.statusCode).toBe(404)
     expect(body(after).code).toBe('SUBJECT_NOT_FOUND')
-    expect((await renew(ACME.slug, opened.refreshToken)).statusCode).toBe(403)
+    // The block ended the session itself, so there is nothing left to renew.
+    const renewed = await renew(ACME.slug, opened.refreshToken)
+    expect([renewed.statusCode, body(renewed).code]).toEqual([401, 'REFRESH_REQUIRED'])
 
     expect(body(await manage(`/users/${body(created).id}/unblock`))).toEqual({ ok: true })
     await session(ACME.slug, target.email, target.password)

@@ -1,6 +1,6 @@
 # volcanic-backend, piano operativo
 
-Ultimo aggiornamento: 30 dicembre 2026, chiusa la 4.8, fatte la 4.5, la 4.7 e la 4.9 tranne le prove su Postgres e Docker;
+Ultimo aggiornamento: 30 dicembre 2026, chiuse la 4.5, la 4.7, la 4.8 e la 4.9, con le prove su Postgres 18 e Docker;
 29 dicembre 2026, chiuse la 4.1, la 4.2, la 4.3, la 4.4 e la 4.6; 28 dicembre 2026, fase 4 dalla revisione del codice; 2 dicembre 2026, piano creato.
 
 ## Contesto
@@ -184,9 +184,9 @@ che possiede la tabella.
     `DATABASE_URL`), `test:migrations` 22 (19 saltate), `check-all` verde. Con `SIGTERM` una
     richiesta di tre secondi già partita riceve il suo 200 e il processo esce con 0. Trentaquattro
     difetti piantati nel codice sono tutti colti dalle prove. `volcanic-backend-sample` parte, accetta
-    un login e si chiude con questo framework, su un database in memoria. Non eseguiti su Postgres: il
-    blocco dei lavori pianificati, `/health/ready` e `test:e2e:mt:pg`.
-- [~] **4.5 Tenant ed esportazioni.** Distruzione, esportazione e modifica di un tenant senza
+    un login e si chiude con questo framework, su un database in memoria. L'esito su Postgres è nella
+    4.5.
+- [x] **4.5 Tenant ed esportazioni.** Distruzione, esportazione e modifica di un tenant senza
   perdite e senza scorciatoie. Verifica: `npm run test:lib` e `npm run test:db` verdi con i casi
   nuovi; esportazione e ripristino su Postgres 18 in Docker.
   - [x] CORE-6: un tenant in distruzione non accetta scritture durante l'esportazione.
@@ -201,13 +201,14 @@ che possiede la tabella.
   - [x] CORE-27: `Dockerfile.prod` installa solo ciò che il pacchetto usa.
   - [x] DATA-14: password del database fuori dalla riga di comando.
   - [x] DATA-19: l'esportazione non tocca colonne e valori che contengono il nome dello schema.
-  - [ ] Esportazione, ripristino, svuotamento delle credenziali e distruzione provati su Postgres 18 in
+  - [x] Esportazione, ripristino, svuotamento delle credenziali e distruzione provati su Postgres 18 in
     Docker, con i test che chiedono `DATABASE_URL`.
   - 29 dicembre 2026: `test:lib` 975 prove verdi, `test:db` 366 (24 saltate, chiedono
     `DATABASE_URL`), `test:migrations` 27 (22 saltate), `check-all` verde. Una distruzione interrotta in
     ogni punto si completa con la successiva, 460 pacchetti danneggiati non lasciano mai un tenant a
-    metà, e i 50 difetti piantati nel codice sono tutti colti dalle prove. Le due immagini non sono
-    state costruite.
+    metà, e i 50 difetti piantati nel codice sono tutti colti dalle prove.
+  - 30 dicembre 2026, su Postgres 18.6 in Docker: `test:db` 760 prove verdi, `test:migrations` 73 e
+    `test:e2e:mt:pg` 126, nessuna saltata per mancanza di server.
   - `pg_dump` e `psql` verificano il certificato del server quando lo fa il pool, quindi anche con
     `sslmode=require`: con un'autorità privata serve `sslrootcert` o `PGSSLROOTCERT`.
   - Un `userManager` o `systemUserManager` proprio implementa `recordMfaCounter` con esito booleano, un
@@ -228,9 +229,9 @@ che possiede la tabella.
     `DATABASE_URL`), `test:migrations` 22 (19 saltate), `check-all` verde. Gli script della prova
     danno l'esito opposto: con una pagina da 3 lo spurgo visita 9 contenitori su 9, e 600 righe con
     lo stesso valore di ordinamento escono tutte e 600, una volta sola. Otto difetti piantati nel
-    codice, tutti colti dalle prove. Non eseguito su Postgres: `test:e2e:mt:pg`.
+    codice, tutti colti dalle prove. L'esito su Postgres è nella 4.5.
   - Un progetto con un `tenantManager` proprio deve implementare `listActiveTenants`.
-- [~] **4.7 Pool, migrazioni e connessioni.** Un pool in uso non si chiude, una migrazione mancante
+- [x] **4.7 Pool, migrazioni e connessioni.** Un pool in uso non si chiude, una migrazione mancante
   si vede, nessuna attesa è infinita. Verifica: `npm run test:lib`, `npm run test:db` e `npm run
   test:migrations` verdi con i casi nuovi; pool e lock su Postgres 18 in Docker.
   - [x] DATA-1 (con DATA-2): migrazioni di progetto mancanti segnalate all'avvio, file del framework
@@ -242,12 +243,18 @@ che possiede la tabella.
   - [x] DATA-17: `npm run db:migrate` funziona.
   - [x] DATA-18: `search_path` riportato al valore iniziale prima del rilascio di una connessione.
   - [x] DATA-21: due migrazioni del piano di controllo insieme si mettono in fila.
-  - [ ] Pool, limiti, lock e ripristino della connessione provati su Postgres 18 in Docker, con i test
+  - [x] Pool, limiti, lock e ripristino della connessione provati su Postgres 18 in Docker, con i test
     che chiedono `DATABASE_URL`.
   - 30 dicembre 2026: `test:lib` 1.109 prove verdi, `test:db` 576 (31 saltate, chiedono
     `DATABASE_URL`), `test:migrations` 47 (22 saltate), `check-all` verde. Una connessione tagliata in
     99 modi risponde sempre 503, 7.500 testi SQL generati a caso non nascondono mai un comando di
     transazione né un `search_path`, e i 29 difetti piantati nel codice sono tutti colti dalle prove.
+  - 30 dicembre 2026, su Postgres 18.6 in Docker: le stesse suite della 4.5. Le istruzioni che scrivono
+    più righe di uno stesso soggetto, nei flussi di accesso e nelle sessioni, passano da una coda per
+    soggetto (`managers/alone.ts`), e le pulizie saltano le righe in uso: senza, si aspettano a vicenda e
+    il server ne interrompe una (40P01). Sotto carico, senza la coda 46 interruzioni in 40 secondi sui
+    flussi e 5 in 30 secondi sulle sessioni; con la coda nessuna. I quattro difetti piantati sono colti
+    dalle prove.
   - Un `begin`, `commit` o `rollback` scritto a mano è rifiutato, anche dentro `transaction()`. Lock,
     `listen`, cursori e tabelle temporanee durano quanto una transazione. Con PgBouncer serve
     `ignore_startup_parameters`, o i limiti di tempo a 0. I pacchetti dei tenant esportati prima di
@@ -279,7 +286,7 @@ che possiede la tabella.
   - Il manifest dice quale campo sta in un solo modulo, creazione o modifica (`form.visibleOn`).
   - `@fastify/otel` resta alla 0.21: la 1.0 chiede OpenTelemetry SDK 3 e un altro avvio delle tracce.
     `toad-scheduler` resta: al suo posto servirebbero un lettore di cron e i timer, scritti qui.
-- [~] **4.9 Progetto di esempio (`volcanic-backend-sample`).** L'esempio è il codice da cui parte
+- [x] **4.9 Progetto di esempio (`volcanic-backend-sample`).** L'esempio è il codice da cui parte
   ogni progetto: deve essere sicuro così com'è. Verifica: `npm run check-all` e `npm test` verdi su
   una copia pulita.
   - [x] SAMPLE-3 (con TOOLS-7): rotte di ricerca semantica riservate ai ruoli del progetto.
@@ -292,7 +299,7 @@ che possiede la tabella.
   - [x] SAMPLE-15: collegamento MCP preso da `@volcanicminds/tools/mcp`.
   - [x] SAMPLE-21: `.env.example`, istruzioni complete e test eseguibili su una copia pulita.
   - [x] PKG-5: dipendenze con vulnerabilità note aggiornate o rimosse.
-  - [ ] Le due immagini costruite con Docker, e `npm test` con `DATABASE_URL` su Postgres 18 con
+  - [x] Le due immagini costruite con Docker, e `npm test` con `DATABASE_URL` su Postgres 18 con
     pgvector.
   - 30 dicembre 2026: su un clone nuovo, `npm ci`, `npm run check-all` e `npm test` verdi, 47 test in
     tre suite (un tenant, due tenant, ricerca) su Postgres nel processo; senza `.env` e senza server.
@@ -300,6 +307,10 @@ che possiede la tabella.
     che entra nell'immagine, copiata a mano, applica le migrazioni del framework e del progetto e
     risponde. Nel framework 1.143 test di `test:lib`, 576 di `test:db`, 47 di migrazioni verdi, 53 in
     attesa di un server.
+  - 30 dicembre 2026, con Docker: le due immagini si costruiscono dagli archivi di `npm pack`. Quella di
+    produzione gira come utente `node`, applica le migrazioni, risponde 200 a `/health/ready` e si
+    chiude con codice 0 allo stop; quella di sviluppo è stata costruita, non avviata. Su Postgres 18.6
+    con pgvector i 47 test dell'esempio sono verdi.
   - Un avviso alla partenza nomina le rotte con `rateLimit` quando il plugin è spento: senza, il
     limite non lo applica nessuno.
   - Le mail di conferma e di nuova password le manda l'applicazione, dagli hook `global.postAuth` e

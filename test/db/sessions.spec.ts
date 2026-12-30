@@ -9,9 +9,10 @@
 // shift of `secret_hash` into `previous_secret_hash` inside a single UPDATE.
 //
 import { expect } from 'expect'
+import { eq, sql } from 'drizzle-orm'
 import { createSessionManager, hashSecret } from '../../lib/database/managers/session.js'
 import { uuidv7 } from '../../lib/util/uuid.js'
-import { migratedPglite, type Migrated } from './fixtures/migrated.js'
+import { DATABASE_URL, migratedPglite, migratedPostgres, type Migrated } from './fixtures/migrated.js'
 
 const sessions = createSessionManager()
 let db: Migrated
@@ -218,5 +219,43 @@ describe('database/managers · the session registry (T-11.5)', () => {
     expect((await sessions.findBySecret(handle, 'purge-revoked', 10)).outcome).toBe('revoked')
     expect((await sessions.findBySecret(handle, 'purge-dead', 10)).outcome).toBe('unknown')
     expect(live.scope).toBe('tenant')
+  })
+
+  it('revokes the sessions of a subject one request at a time, so two of them never wait for each other', async () => {
+    await open({ subjectId: 'u-queue', secret: 'queue-1' })
+    const queued = await handle.transaction(async (tx: any) => {
+      const bound = { ...handle, db: tx, transaction: (inner: any) => tx.transaction(inner) }
+      expect(await sessions.revokeAllOfSubject(bound, 'u-queue', 'blocked')).toBe(1)
+      const { rows } = await tx.execute(sql`select count(*)::int as n from pg_locks where locktype = 'advisory' and pid = pg_backend_pid()`)
+      return rows[0].n
+    })
+    expect(queued).toBe(1)
+  })
+})
+
+// One connection has nobody to wait for: PGlite cannot show this one.
+const onAServer = DATABASE_URL ? describe : describe.skip
+onAServer('database/managers · the purge of sessions beside other writers, on Postgres (needs DATABASE_URL)', function () {
+  this.timeout(30_000)
+  let server: Migrated
+  before(async () => {
+    server = await migratedPostgres({ control: 'test_purge_ctl', tenant: 'test_purge_acme' })
+  })
+  after(async () => await server?.close())
+
+  it('leaves a row somebody is writing to the next purge, instead of waiting for it', async () => {
+    const raw: any = server.raw
+    const past = new Date(Date.now() - 1000)
+    const sids = [uuidv7(), uuidv7()]
+    for (const sid of sids) {
+      const row = { sid, subjectId: 'u-1', scope: 'tenant' as const, secret: sid, idleExpiresAt: past, absoluteExpiresAt: past }
+      await sessions.openSession(raw, row)
+    }
+    await raw.transaction(async (tx: any) => {
+      const session = raw.tables.session
+      await tx.select().from(session).where(eq(session.sid, sids[0])).for('update')
+      expect(await sessions.purgeExpired(raw)).toBe(1)
+    })
+    expect(await sessions.purgeExpired(raw)).toBe(1)
   })
 })

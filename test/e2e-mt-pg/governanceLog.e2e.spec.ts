@@ -184,7 +184,11 @@ describe('The governance log on real Postgres (F76, T-15.2)', function () {
     expect(imported).toMatchObject({ outcome: 'success', tenant_id: twinId, detail: { sourceTenantId: acmeId, package: name, manifestSha256 } })
     expect(JSON.stringify(imported)).not.toContain('Twin-pw-1234567')
 
-    const out = body(await call('POST', `/tenants/${twinId}/exports`, OPERATOR))
+    // A tenant still in service does not move: the export that takes it out makes the package.
+    const early = body(await call('POST', `/tenants/${twinId}/exports`, OPERATOR))
+    const refused = await call('POST', `/tenants/${twinId}/move`, { destination: 'eu-west-2', package: early.package })
+    expect([refused.statusCode, body(refused).code]).toEqual([409, 'TENANT_NOT_MOVING'])
+    const out = body(await call('POST', `/tenants/${twinId}/exports`, { ...OPERATOR, move: true }))
     expect((await call('POST', `/tenants/${twinId}/move`, { destination: 'eu-west-2', package: out.package })).statusCode).toBe(200)
     const [moved] = await rows(`where action = 'tenant.moved'`)
     expect(moved).toMatchObject({

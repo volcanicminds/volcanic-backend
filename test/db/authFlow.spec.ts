@@ -12,11 +12,12 @@ import { eq } from 'drizzle-orm'
 import type { AuthFlowManagement, ChallengeLimits, DataHandle } from '../../types/global.js'
 import { decrypt } from '../../lib/database/crypto.js'
 import { createAuthFlowManager, challengeMac } from '../../lib/database/managers/authFlow.js'
+import { forgetAttempts, renameFlowSubject } from '../../lib/database/managers/flowAttempts.js'
 import { createExternalIdentityManager } from '../../lib/database/managers/externalIdentity.js'
 import { createIdentityProviderManager } from '../../lib/database/managers/identityProvider.js'
 import { hashSecret } from '../../lib/database/managers/session.js'
 import { column } from '../../lib/database/managers/runtime.js'
-import type { RuntimeHandle } from '../../lib/database/managers/runtime.js'
+import type { RuntimeHandle, TransactionalHandle } from '../../lib/database/managers/runtime.js'
 import { VERSION_MOVES, versionMovesOf } from '../lib/fixtures/flowVersion.js'
 import { DATABASE_URL, migratedPglite, migratedPostgres, type Migrated } from './fixtures/migrated.js'
 
@@ -304,6 +305,39 @@ function behaviours(name: string, open: () => Promise<Migrated>) {
       expect(results.filter((r) => r.outcome === 'limit' && r.scope === 'subject')).toHaveLength(21)
     })
 
+    it('lets everything that writes the flows of one subject run together, none ended by the server for waiting on another', async () => {
+      let subject = unique('subject')
+      const flowsOpen: { flowId: string; secret: string }[] = []
+      const openOne = async (named: object) => {
+        const one = { flowId: unique('flow'), secret: unique('s') }
+        await openFlow({ ...one, ...named })
+        flowsOpen.push(one)
+      }
+      for (let i = 0; i < 60; i++) await openOne({ candidateSubjectId: subject })
+      const some = () => flowsOpen[Math.floor(Math.random() * flowsOpen.length)]
+
+      const until = Date.now() + 2500
+      const failures: unknown[] = []
+      const keepDoing = async (work: () => Promise<unknown>) => {
+        while (Date.now() < until) await work().catch((err) => failures.push(err))
+      }
+      await Promise.all([
+        ...[1, 2].map(() => keepDoing(() => openOne({ subjectId: subject }))),
+        keepDoing(() => openOne({ candidateSubjectId: subject })),
+        keepDoing(async () => await flows.recordAttempt(tenant, some().flowId, { ...some(), maxAttempts: 99, perSubject: LIMITS.perSubject })),
+        ...[1, 2].map(() => keepDoing(() => forgetAttempts(db.raw, subject, 'tenant'))),
+        ...[1, 2].map(() =>
+          keepDoing(async () => {
+            const to = unique('subject')
+            await renameFlowSubject(db.raw, subject, to, 'tenant')
+            subject = to
+          })
+        ),
+        keepDoing(() => flows.purgeExpired(tenant, new Date(Date.now() + 86_400_000)))
+      ])
+      expect(failures).toEqual([])
+    })
+
     it('does not count one subject against another, nor a flow without a subject', async () => {
       const lone = { flowId: unique('flow'), secret: unique('s') }
       await openFlow(lone)
@@ -393,6 +427,22 @@ function behaviours(name: string, open: () => Promise<Migrated>) {
 
       await flows.purgeExpired(tenant, new Date(Date.now() + 86_400_000 + 60_000))
       expect(await rawFlow(db.raw, noisy.flowId)).toBeUndefined()
+    })
+
+    // One connection has nobody to wait for: PGlite cannot show this one.
+    const onAServer = name === 'Postgres' ? it : it.skip
+    onAServer('leaves a flow somebody is writing to the next purge, instead of waiting for it', async () => {
+      const busy = await openFlow({ expiresAt: new Date(Date.now() - 1000) })
+      const free = await openFlow({ expiresAt: new Date(Date.now() - 1000) })
+      const t = db.raw.tables.authFlow
+      await (db.raw as TransactionalHandle).transaction(async (tx) => {
+        await tx.select().from(t).where(eq(column(t, 'flowId'), busy.flowId as never)).for('update')
+        await flows.purgeExpired(tenant)
+        expect(await rawFlow(db.raw, free.flowId)).toBeUndefined()
+        expect(await rawFlow(db.raw, busy.flowId)).toBeDefined()
+      })
+      await flows.purgeExpired(tenant)
+      expect(await rawFlow(db.raw, busy.flowId)).toBeUndefined()
     })
 
     it('refuses to work without a handle instead of finding one', async () => {

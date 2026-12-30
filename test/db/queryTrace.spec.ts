@@ -47,6 +47,11 @@ function engineSuite(engine: string, open: () => Promise<PostgresProvider>) {
 
     beforeEach(() => tracing.reset())
 
+    // By its text: a server's connection is cleaned after SQL written by hand, in a span of its own
+    // that may end when the next case has already begun.
+    const spanOf = (text: string) =>
+      tracing.spans().find((s) => String(s.attributes['db.query.text']).includes(text))
+
     it('writes a CLIENT span under the active span, with the statement and no literal', async () => {
       const parent = trace.getTracer('test').startSpan('request')
       // Awaited inside: a Drizzle query runs at `then()`, not when it is built.
@@ -55,7 +60,7 @@ function engineSuite(engine: string, open: () => Promise<PostgresProvider>) {
       })
       parent.end()
 
-      const query = tracing.spans().find((s) => s.attributes['db.system.name'] === 'postgresql')
+      const query = spanOf('as secret')
       expect(query?.name).toBe('SELECT')
       expect(query?.kind).toBe(SpanKind.CLIENT)
       expect(query?.parentSpanContext?.spanId).toBe(parent.spanContext().spanId)
@@ -67,7 +72,7 @@ function engineSuite(engine: string, open: () => Promise<PostgresProvider>) {
 
     it('marks a failed statement with its SQLSTATE', async () => {
       await expect((provider.control() as any).db.execute(sql`select * from table_that_is_not_there`)).rejects.toThrow()
-      const query = tracing.spans().find((s) => s.attributes['db.system.name'] === 'postgresql')
+      const query = spanOf('table_that_is_not_there')
       expect(query?.status.code).toBe(SpanStatusCode.ERROR)
       expect(query?.attributes['db.response.status_code']).toBe('42P01')
       expect(query?.attributes['error.type']).toBe('42P01')

@@ -1,6 +1,6 @@
 import { and, arrayContains, eq, sql, type SQL } from 'drizzle-orm'
 import type { DataHandle } from '../../../types/global.js'
-import { executeOwn } from '../adapters/postgres/lend.js'
+import { takeTurn } from './alone.js'
 import { column, inTransaction, table } from './runtime.js'
 
 // Read by the controllers, which cannot import this file: the core never pulls a runtime value out
@@ -39,9 +39,7 @@ export async function keepingLastHolder<T>(
     const any = async (where: SQL | undefined): Promise<boolean> =>
       (await tx.db.select({ id: column(accounts, 'id') }).from(accounts).where(where).limit(1)).length > 0
 
-    // Advisory locks are per database and containers share one: the key carries the container.
-    const key = `volcanic:last-holder:${tx.tenantId ?? tx.kind}:${role}`
-    await executeOwn(tx.db, sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`)
+    await takeTurn(tx.db, `volcanic:last-holder:${tx.tenantId ?? tx.kind}:${role}`)
 
     const counted = await any(and(eq(column(accounts, 'id'), id), holders))
     const result = await change(tx as unknown as DataHandle)

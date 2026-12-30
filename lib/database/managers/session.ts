@@ -1,6 +1,7 @@
-import { and, eq, gt, isNull, lte, ne, or, sql } from 'drizzle-orm'
+import { and, eq, gt, inArray, isNull, lte, ne, or, sql } from 'drizzle-orm'
 import crypto from 'crypto'
 import type { DataHandle, Session, SessionLookup, SessionManagement } from '../../../types/global.js'
+import { aloneOn } from './alone.js'
 import { runtime, table, column } from './runtime.js'
 
 //
@@ -203,18 +204,21 @@ export function createSessionManager(): SessionManagement {
 
     async revokeAllOfSubject(ctx: DataHandle, subjectId: string, reason: string, exceptSid?: string) {
       const { handle, session } = sessions(ctx, 'revokeAllOfSubject')
-      const rows = await handle.db
-        .update(session)
-        .set({ revokedAt: new Date(), revokedReason: reason })
-        .where(
-          and(
-            eq(column(session, 'subjectId'), subjectId as never),
-            isNull(column(session, 'revokedAt')),
-            exceptSid ? ne(column(session, 'sid'), exceptSid as never) : undefined
+      // Two revocations of one subject write the same rows: they follow each other.
+      return await aloneOn(handle, `session:${subjectId}`, async (db) => {
+        const rows = await db
+          .update(session)
+          .set({ revokedAt: new Date(), revokedReason: reason })
+          .where(
+            and(
+              eq(column(session, 'subjectId'), subjectId as never),
+              isNull(column(session, 'revokedAt')),
+              exceptSid ? ne(column(session, 'sid'), exceptSid as never) : undefined
+            )
           )
-        )
-        .returning()
-      return rows.length
+          .returning()
+        return rows.length
+      })
     },
 
     /**
@@ -268,16 +272,22 @@ export function createSessionManager(): SessionManagement {
       const cutoff = before ? new Date(before as never) : new Date()
       // One statement, and the predicate in SQL: reading the table into the process to filter it
       // here would make housekeeping cost more the more there is to clean up, which is the wrong
-      // way round. `absolute_expires_at` is indexed for exactly this.
-      const rows = await handle.db
-        .delete(session)
+      // way round. `absolute_expires_at` is indexed for exactly this. A row somebody is writing is
+      // skipped, not waited for: the next purge takes it.
+      const past = handle.db
+        .select({ sid: column(session, 'sid') })
+        .from(session)
         .where(
           or(
             lte(column(session, 'absoluteExpiresAt'), cutoff as never),
             lte(column(session, 'idleExpiresAt'), cutoff as never)
           )
         )
-        .returning()
+        .for('update', { skipLocked: true })
+      const rows = await handle.db
+        .delete(session)
+        .where(inArray(column(session, 'sid'), past))
+        .returning({ sid: column(session, 'sid') })
       return rows.length
     }
   }
