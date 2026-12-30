@@ -2,7 +2,7 @@
 import { getParams, getData, getQueryData, getBodyData } from '../util/common.js'
 import { httpError } from '../util/httpError.js'
 import type { FastifyContextConfig, FastifyReply, FastifyRequest } from 'fastify'
-import type { AuthenticatedUser, ControlHandle, Role } from '../../types/global.js'
+import type { ControlHandle, Role } from '../../types/global.js'
 
 /** The claims this framework signs, as opposed to whatever else may verify with the same secret. */
 type SessionClaims = {
@@ -264,7 +264,7 @@ export default async (req: FastifyRequest, reply: FastifyReply) => {
           return finishGates(req, reply, cfg, claims)
         }
 
-        const user: (AuthenticatedUser & { blocked?: boolean }) | null = req.server['userManager']?.isImplemented()
+        const user = req.server['userManager']?.isImplemented()
           ? await req.server['userManager'].retrieveUserByExternalId(dataContext(req), subjectId)
           : null
         if (!user) {
@@ -322,7 +322,7 @@ function finishGates(req: FastifyRequest, reply: FastifyReply, cfg: FastifyConte
  * subject from a different plane, but the question asked of it, "do your roles intersect
  * what this route requires", must not be a second implementation that can drift.
  */
-function finishRoleGate(req: FastifyRequest, reply: FastifyReply, cfg: FastifyContextConfig) {
+function finishRoleGate(req: FastifyRequest, reply: FastifyReply, cfg: FastifyContextConfig): FastifyReply | undefined {
   const { method = '', url = '', requiredRoles = [] } = cfg
   if (requiredRoles.length === 0) return
   const authorizedRoles: string[] = req.roles()
@@ -346,4 +346,5 @@ function finishRoleGate(req: FastifyRequest, reply: FastifyReply, cfg: FastifyCo
       ? reply.status(401).send(httpError(401, 'Authentication required', 'UNAUTHORIZED'))
       : reply.status(403).send(httpError(403, 'Authorization denied', 'FORBIDDEN'))
   }
+  return undefined
 }

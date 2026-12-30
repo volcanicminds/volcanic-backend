@@ -1,5 +1,5 @@
 import { FastifyReply, FastifyRequest } from 'fastify'
-import type { ControlHandle, SystemUserManagement } from '../../../../types/global.js'
+import type { ControlHandle, SystemUserManagement, SystemUserRecord } from '../../../../types/global.js'
 import { httpError } from '../../../util/httpError.js'
 import { allowsEnrolment, controlPolicy, mfaAvailable, setupDeadline, setupExpired } from '../../../util/mfaPolicy.js'
 import { enableFactor } from '../../../util/mfaEnrolment.js'
@@ -31,9 +31,7 @@ function unavailable(req: FastifyRequest, reply: FastifyReply): boolean {
 }
 
 /** The public shape of a system user: the credential columns never leave the process. */
-export function present<T extends { password?: unknown; mfaSecret?: unknown; mfaEnrolment?: unknown }>(
-  user: T | null | undefined
-): Omit<T, 'password' | 'mfaSecret' | 'mfaEnrolment'> | null {
+export function present(user: Partial<SystemUserRecord> | null | undefined): Partial<SystemUserRecord> | null {
   if (!user) return null
   const { password, mfaSecret, mfaEnrolment, ...rest } = user
   void password

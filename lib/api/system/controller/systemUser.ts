@@ -164,7 +164,7 @@ export async function create(req: FastifyRequest, reply: FastifyReply) {
   try {
     const created = await governed(
       req,
-      (tx) => manager(req).createSystemUser(tx, data),
+      (tx) => manager(req).createSystemUser(tx, { ...data, email: data.email, password: data.password }),
       (row) => ({ action: 'system_user.created', targetId: row.id, detail: { roles: row.roles ?? [] } })
     )
     return reply.code(201).send(present(created))

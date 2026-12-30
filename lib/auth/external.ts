@@ -5,7 +5,9 @@ import type {
   AuthSubject,
   ControlHandle,
   ExternalAuthResult,
-  ExternalIdentityKey
+  ExternalIdentityKey,
+  SystemUserRecord,
+  UserRecord
 } from '../../types/global.js'
 import type { ResolvedProvider } from './providers.js'
 import { mayLogIn, systemUserMayLogIn, toSubject } from './subjects.js'
@@ -55,11 +57,11 @@ const waiting = (subjectId: string, event: 'idp.rejected' | 'account.pending', c
 
 const domainOf = (email: string) => email.slice(email.lastIndexOf('@') + 1).toLowerCase()
 
-/** A subject of the plane, when it may log in. */
-async function usable(ctx: AuthContext, row: unknown): Promise<AuthSubject | null> {
-  if (!row || typeof row !== 'object') return null
+/** A subject of the plane, when it may log in: the row is the one a manager of that plane answered. */
+async function usable(ctx: AuthContext, row: UserRecord | SystemUserRecord | null): Promise<AuthSubject | null> {
+  if (!row) return null
   if (ctx.plane === 'control') return systemUserMayLogIn(row) ? toSubject('control', row) : null
-  return (await mayLogIn(ctx.managers.userManager, row)) ? toSubject('tenant', row) : null
+  return (await mayLogIn(ctx.managers.userManager, row as UserRecord)) ? toSubject('tenant', row) : null
 }
 
 async function byExternalId(ctx: AuthContext, externalId: string) {

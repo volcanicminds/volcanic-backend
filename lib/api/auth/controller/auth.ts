@@ -268,7 +268,7 @@ export async function changePassword(req: FastifyRequest, reply: FastifyReply) {
 
   // A blocked account answers as a wrong secret does: telling the two apart tells whoever holds
   // the secret that the account exists and has been blocked.
-  if (!isValid || user.blocked) {
+  if (!isValid || !user || user.blocked) {
     return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'Wrong credentials' })
   }
 
@@ -350,7 +350,7 @@ export async function confirmEmail(req: FastifyRequest, reply: FastifyReply) {
 
   // A blocked account answers as a wrong secret does: telling the two apart tells whoever holds
   // the secret that the account exists and has been blocked.
-  if (!isValid || user.blocked) {
+  if (!isValid || !user || user.blocked) {
     return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'Wrong credentials' })
   }
 
@@ -410,7 +410,7 @@ export async function resetPassword(req: FastifyRequest, reply: FastifyReply) {
 
   // A blocked account answers as a wrong secret does: telling the two apart tells whoever holds
   // the secret that the account exists and has been blocked.
-  if (!isValid || user.blocked) {
+  if (!isValid || !user || user.blocked) {
     return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'Wrong credentials' })
   }
 

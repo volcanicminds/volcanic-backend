@@ -26,9 +26,13 @@ const assets = [
 
 for (const [from, to] of assets) {
   if (existsSync(from)) {
-    // Hidden entries (a tool's `.claude`, `.DS_Store`) are no asset, and inside a migrations
-    // `meta` folder drizzle-kit would read them as snapshots.
-    cpSync(from, to, { recursive: true, filter: (src) => !path.basename(src).startsWith('.') })
+    // Hidden entries (a tool's `.claude`, `.DS_Store`) are no asset, and neither is `meta`:
+    // drizzle-kit compares against its snapshots to write the next migration, the runner reads
+    // the `.sql` alone.
+    cpSync(from, to, {
+      recursive: true,
+      filter: (src) => !path.basename(src).startsWith('.') && path.basename(src) !== 'meta'
+    })
     console.log(`copy-assets: ${from} -> ${to}`)
   }
 }

@@ -1,6 +1,6 @@
 # volcanic-backend, piano operativo
 
-Ultimo aggiornamento: 30 dicembre 2026, fatte la 4.5 e la 4.7 tranne le prove su Postgres;
+Ultimo aggiornamento: 30 dicembre 2026, chiusa la 4.8, fatte la 4.5 e la 4.7 tranne le prove su Postgres;
 29 dicembre 2026, chiuse la 4.1, la 4.2, la 4.3, la 4.4 e la 4.6; 28 dicembre 2026, fase 4 dalla revisione del codice; 2 dicembre 2026, piano creato.
 
 ## Contesto
@@ -247,19 +247,33 @@ che possiede la tabella.
     `listen`, cursori e tabelle temporanee durano quanto una transazione. Con PgBouncer serve
     `ignore_startup_parameters`, o i limiti di tempo a 0. I pacchetti dei tenant esportati prima di
     questa versione vanno esportati di nuovo.
-- [ ] **4.8 Dipendenze, tipi e pacchetto.** Solo le dipendenze che servono, tipi al posto di `any`
+- [x] **4.8 Dipendenze, tipi e pacchetto.** Solo le dipendenze che servono, tipi al posto di `any`
   nei contratti pubblici, un pacchetto senza doppioni. Verifica: `npm run check-all`, `npm audit
   --omit=dev` senza segnalazioni, `npm pack --dry-run`.
-  - [ ] CORE-29: rimuovere `semver`, `object-sizeof`, `dayjs`, `root-require`, `dotenv`, `glob`,
+  - [x] CORE-29: rimuovere `semver`, `object-sizeof`, `dayjs`, `root-require`, `dotenv`, `glob`,
     `lodash`.
-  - [ ] CORE-30: `UserRecord`, `TokenRecord` e `NewUser` nei contratti dei manager.
-  - [ ] PKG-2: dipendenze con vulnerabilità note alla versione corretta.
-  - [ ] PKG-9: `useUnknownInCatchVariables` e `noImplicitReturns` attivi.
-  - [ ] PKG-10: una sola copia delle migrazioni e niente sorgenti nel pacchetto.
-  - [ ] PKG-11: `SECURITY.md`.
-  - [ ] PKG-12: flussi con `permissions: contents: read`, azioni fissate per hash, `--provenance`,
-    versioni esatte.
-  - [ ] PKG-13: `@types/node` alla versione del motore richiesto.
+  - [x] CORE-30: `UserRecord`, `TokenRecord` e `NewUser` nei contratti dei manager.
+  - [x] PKG-2: dipendenze con vulnerabilità note alla versione corretta.
+  - [x] PKG-9: `useUnknownInCatchVariables` e `noImplicitReturns` attivi.
+  - [x] PKG-10: una sola copia delle migrazioni e niente sorgenti nel pacchetto.
+  - [x] PKG-11: `SECURITY.md`.
+  - [x] PKG-12: flussi con `permissions: contents: read`, `--provenance`, versioni esatte.
+  - [!] PKG-12: azioni fissate per hash. Bloccata da: l'hash di ogni azione, da leggere su GitHub.
+    Restano alla versione major.
+  - [x] PKG-13: `@types/node` alla versione del motore richiesto.
+  - 30 dicembre 2026: `check-all`, `test:lib` (1.142 test), `test:db` (576), migrazioni (47) e
+    budget (2) verdi, 53 test in attesa di un server Postgres; `npm audit --omit=dev` dà 0
+    segnalazioni, quello completo 6 moderate, solo in sviluppo. Il pacchetto passa da 1.111 file e
+    902 kB a 453 file e 415 kB; i pacchetti di produzione installati da 155 a 146. Installato con
+    `npm install` in un progetto vuoto, applica le migrazioni su PGlite, legge il suo `.env`, fa
+    entrare l'amministratore e risponde alle rotte.
+  - `npm run check:package` rifiuta un pacchetto con sorgenti, mappe, o senza un file che si legge a
+    runtime.
+  - Il `.env` lo legge Node: righe `NOME=valore`, mai `NOME: valore`. Una lista scritta in uno
+    schema che ne estende uno del framework sostituisce la sua, `required` esclusa.
+  - Il manifest dice quale campo sta in un solo modulo, creazione o modifica (`form.visibleOn`).
+  - `@fastify/otel` resta alla 0.21: la 1.0 chiede OpenTelemetry SDK 3 e un altro avvio delle tracce.
+    `toad-scheduler` resta: al suo posto servirebbero un lettore di cron e i timer, scritti qui.
 - [ ] **4.9 Progetto di esempio (`volcanic-backend-sample`).** L'esempio è il codice da cui parte
   ogni progetto: deve essere sicuro così com'è. Verifica: `npm run check-all` e `npm test` verdi su
   una copia pulita.

@@ -6,14 +6,14 @@ import { expect } from 'expect'
 import { enableFactor } from '../../lib/util/mfaEnrolment.js'
 import { createUserManager } from '../../lib/database/managers/user.js'
 import { createSystemUserManager } from '../../lib/database/managers/systemUser.js'
-import type { DataHandle } from '../../types/global.js'
+import type { DataHandle, SystemUserRecord, UserRecord } from '../../types/global.js'
 import { DATABASE_URL, migratedPglite, migratedPostgres, type Migrated } from './fixtures/migrated.js'
 
 process.env.MFA_DB_SECRET = process.env.MFA_DB_SECRET || 'unit-test-secret-please-change-32xyz'
 
 const SECRET = 'JBSWY3DPEHPK3PXP'
 
-type Account = { id: string; externalId: string; mfaEnabled: boolean }
+type Account = Pick<UserRecord | SystemUserRecord, 'id' | 'externalId' | 'mfaEnabled'>
 
 interface Plane<H extends DataHandle> {
   name: string
@@ -22,13 +22,13 @@ interface Plane<H extends DataHandle> {
     resetExternalId(ctx: H, id: string): Promise<string | null>
   }
   handle: () => H
-  find: (id: string) => Promise<Account>
+  find: (id: string) => Promise<Account | null>
   create: (email: string) => Promise<Account>
 }
 
 function turningOn<H extends DataHandle>({ name, users, handle, find, create }: Plane<H>) {
   const factorOf = async (id: string) => ({
-    on: (await find(id)).mfaEnabled,
+    on: (await find(id))?.mfaEnabled,
     secret: await users.retrieveMfaSecret(handle(), id)
   })
 

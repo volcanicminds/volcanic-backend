@@ -9,7 +9,10 @@
 // quiet: a limit nobody set behaving like a limit somebody chose.
 //
 import { expect } from 'expect'
-import { envInt } from '../../lib/util/env.js'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { envInt, loadEnvFile } from '../../lib/util/env.js'
 
 const warnings: string[] = []
 let savedLog: any
@@ -93,6 +96,53 @@ describe('util/env · reading a tunable (T-9.4)', () => {
     } finally {
       ;(global as any).log = saved
     }
+  })
+})
+
+describe('util/env · the .env file', () => {
+  const NAMES = ['PROBE_A', 'PROBE_B', 'PROBE_C', 'PROBE_D']
+  let folder: string
+  let saved: Record<string, string | undefined>
+  const load = (text: string) => {
+    writeFileSync(path.join(folder, '.env'), text)
+    loadEnvFile(path.join(folder, '.env'))
+  }
+
+  beforeEach(() => {
+    folder = mkdtempSync(path.join(tmpdir(), 'vb-env-'))
+    saved = Object.fromEntries(NAMES.map((name) => [name, process.env[name]]))
+    for (const name of NAMES) delete process.env[name]
+  })
+
+  afterEach(() => {
+    for (const name of NAMES) {
+      if (saved[name] === undefined) delete process.env[name]
+      else process.env[name] = saved[name]
+    }
+    rmSync(folder, { recursive: true, force: true })
+  })
+
+  it('reads quotes, comments, `export` and a value on more lines', () => {
+    load('# a comment\nPROBE_A=one # the rest\nexport PROBE_B="two words"\r\nPROBE_C=\'# kept $PROBE_A\'\nPROBE_D="-----BEGIN\nEND-----"\n')
+    expect(NAMES.map((name) => process.env[name])).toEqual(['one', 'two words', '# kept $PROBE_A', '-----BEGIN\nEND-----'])
+  })
+
+  it('never replaces a variable of the deployment, one set to nothing included', () => {
+    process.env.PROBE_A = 'of the deployment'
+    process.env.PROBE_B = ''
+    load('PROBE_A=file\nPROBE_B=file\nPROBE_C=file\n')
+    expect([process.env.PROBE_A, process.env.PROBE_B, process.env.PROBE_C]).toEqual(['of the deployment', '', 'file'])
+  })
+
+  it('reads the first variable of a file saved with a byte order mark', () => {
+    load('\uFEFFPROBE_A=first\nPROBE_B=second\n')
+    expect([process.env.PROBE_A, process.env.PROBE_B]).toEqual(['first', 'second'])
+  })
+
+  it('goes on without a file, and stops on one it cannot read', () => {
+    expect(() => loadEnvFile(path.join(folder, 'missing'))).not.toThrow()
+    // A folder where the file should be: a mount that went wrong, and secrets that did not arrive.
+    expect(() => loadEnvFile(folder)).toThrow(/EISDIR/)
   })
 })
 

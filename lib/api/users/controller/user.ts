@@ -103,7 +103,7 @@ export async function create(req: FastifyRequest, reply: FastifyReply) {
       req.server.onUserCreated,
       req.server['userManager'],
       dataContext(req),
-      data,
+      { ...data, email: data.email },
       'admin',
       req.server.onUserCreated ? projectFields(req.server, 'userBodySchema', userBodySchema.properties, body) : {}
     )

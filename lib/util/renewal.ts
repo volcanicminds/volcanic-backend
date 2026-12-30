@@ -61,7 +61,7 @@ export interface RenewalContext<S = unknown> {
   /** The claims of the renewed access token, given the subject that was loaded. */
   claims: (subject: S) => Record<string, unknown>
   /** Loads the subject and says whether it may still renew. */
-  loadSubject: (subjectId: string) => Promise<{ subject: S; valid: boolean }>
+  loadSubject: (subjectId: string) => Promise<{ subject: S | null; valid: boolean }>
 }
 
 /** The credential presented on this request: the cookie in cookie mode, the body in bearer mode. */
@@ -154,7 +154,7 @@ async function attempt<S>(context: RenewalContext<S>, credential: RefreshCredent
   }
 
   const { subject, valid } = await context.loadSubject(session.subjectId)
-  if (!valid) {
+  if (!valid || !subject) {
     // Only while the row names the subject that was looked up: a password change moves the session that
     // goes on to a new identifier, and nobody has the old one then.
     if (!(await manager.revokeSession(ctx, session.sid, 'subject is no longer valid', session.subjectId))) return null

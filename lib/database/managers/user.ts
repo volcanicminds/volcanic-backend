@@ -1,6 +1,6 @@
 import { randomBytes } from 'crypto'
 import { eq, ne, and, gte, isNull, lte, or, sql, type SQL, type Table } from 'drizzle-orm'
-import type { UserManagement, DataHandle, VQuery } from '../../../types/global.js'
+import type { UserManagement, DataHandle, NewUser, UserRecord, VQuery } from '../../../types/global.js'
 import { executeFind, executeCount } from '../query/index.js'
 import { encrypt, decryptStored, encryptUntil, decryptUntil } from '../crypto.js'
 import { runtime, table, column, inTransaction, type TransactionalHandle, type UntypedDb } from './runtime.js'
@@ -229,7 +229,7 @@ export function createUserManager(): UserManagement {
      * is over: on Postgres an aborted transaction answers nothing more, and on PGlite a call on the
      * outer handle would wait for the transaction.
      */
-    async createUser(ctx: DataHandle, data: Record<string, unknown>, created?: (tx: DataHandle, user: unknown) => Promise<void>) {
+    async createUser(ctx: DataHandle, data: NewUser, created?: (tx: DataHandle, user: UserRecord) => Promise<void>) {
       const { user } = users(ctx, 'createUser')
       const email = normalizeEmail(data.email)
       if (!email) throw new Error('A user needs an email')
@@ -420,7 +420,7 @@ export function createUserManager(): UserManagement {
       const found = await this.retrieveUserByEmail(ctx, email)
       if (!found || found.deletedAt || found.blocked || found.confirmed) return null
       const kept = column(user, 'confirmationToken')
-      const before: string | null = found.confirmationToken ?? null
+      const before = (found.confirmationToken as string | null | undefined) ?? null
       if (before !== null && justMinted(before, ttlSeconds)) return null
 
       const token = mailedToken(ttlSeconds)

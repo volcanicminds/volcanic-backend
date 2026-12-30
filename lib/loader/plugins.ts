@@ -1,6 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { normalizePatterns } from '../util/path.js'
-import { globSync } from 'glob'
+import { filesOf, normalizePatterns } from '../util/path.js'
 
 export async function load() {
   const plugins: any = {}
@@ -9,7 +8,7 @@ export async function load() {
 
   for (const pattern of patterns) {
     if (log.t) log.trace('Looking for ' + pattern)
-    const files = globSync(pattern, { windowsPathsNoEscape: true })
+    const files = filesOf(pattern)
 
     for (const f of files) {
       const module = await import(f)

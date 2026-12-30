@@ -1,5 +1,24 @@
 'use strict'
 
+import { readFileSync } from 'node:fs'
+import { parseEnv } from 'node:util'
+
+/**
+ * Adds to the environment the variables of a `.env` file; one already set wins, an empty one too.
+ * No file is a normal start, a file that cannot be read stops it. Not `process.loadEnvFile`, which
+ * loses the first variable of a file saved with a byte order mark.
+ */
+export function loadEnvFile(file = '.env'): void {
+  let text: string
+  try {
+    text = readFileSync(file, 'utf8')
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return
+    throw e
+  }
+  for (const [name, value] of Object.entries(parseEnv(text.replace(/^\uFEFF/, '')))) process.env[name] ??= value
+}
+
 //
 // Reading a number out of the environment, once and in one place.
 //

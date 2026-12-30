@@ -169,6 +169,10 @@ The documents under `docs/` go deeper on one subject each:
 [volcanic-backend-sample](https://github.com/volcanicminds/volcanic-backend-sample) is a running project
 built on this package.
 
+## Security
+
+A vulnerability is reported by mail, never in a public issue: see [SECURITY.md](SECURITY.md).
+
 ## License
 
 [MIT](LICENSE)

@@ -14,7 +14,7 @@
 //
 import { expect } from 'expect'
 import { installTracing } from '../db/fixtures/tracing.js'
-// Before httpWorld: it imports index.ts, whose dotenv.config() adds the developer's .env, and a
+// Before httpWorld: it imports index.ts, whose loadEnvFile() adds the developer's .env, and a
 // DATABASE_URL found there is not a database anybody offered to these schemas.
 import { DATABASE_URL } from '../db/fixtures/migrated.js'
 import { openWorld, SCENARIOS, type HttpWorld, type WorldOptions } from '../../scripts/httpWorld.js'

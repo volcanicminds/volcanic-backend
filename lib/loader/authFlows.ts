@@ -1,7 +1,6 @@
 import type { AuthFlowLimits, AuthFlowsConfig, AuthPlane, ResolvedAuthFlows } from '../../types/global.js'
-import { normalizePatterns } from '../util/path.js'
+import { filesOf, normalizePatterns } from '../util/path.js'
 import { envInt } from '../util/env.js'
-import { globSync } from 'glob'
 
 const PLANES: readonly AuthPlane[] = ['tenant', 'control']
 
@@ -51,7 +50,7 @@ export function resolveAuthFlows(framework: AuthFlowsConfig, project: AuthFlowsC
 }
 
 async function readConfig(pattern: string): Promise<AuthFlowsConfig | null> {
-  const [file] = globSync(pattern, { windowsPathsNoEscape: true })
+  const [file] = filesOf(pattern)
   if (!file) return null
   const module = await import(file)
   return (module.default ?? module) as AuthFlowsConfig

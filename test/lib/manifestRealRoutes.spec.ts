@@ -132,6 +132,12 @@ describe('manifest · the framework own routes, through the loader', () => {
     const tenants = () => manifest.resources.find((r: any) => r.name === 'tenant')
     const action = (name: string) => tenants().capabilities.find((c: any) => c.name === name)
 
+    it('keeps on the create form alone what the edit of a tenant refuses', () => {
+      const onCreate = tenants().fields.filter((f: any) => f.form?.visibleOn === 'create')
+      expect(onCreate.map((f: any) => f.name).sort()).toEqual(['admin', 'engine', 'locator', 'slug', 'strategy'])
+      for (const name of ['name', 'config']) expect(tenants().fields.find((f: any) => f.name === name).form).toBeUndefined()
+    })
+
     it('asks phase 2 for the token, the slug and the second factor, all three required', () => {
       // Two calls tied together: the token is shown once, and the second call wants it back
       // along with the slug typed by hand. Without an input the console has a button and no

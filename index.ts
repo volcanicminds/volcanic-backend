@@ -1,10 +1,9 @@
 'use strict'
 
-import dotenv from 'dotenv'
-dotenv.config()
+import { envInt, loadEnvFile } from './lib/util/env.js'
+loadEnvFile()
 
 import yn from './lib/util/yn.js'
-import { envInt } from './lib/util/env.js'
 import { trustedProxies } from './lib/util/proxies.js'
 import { createLogger, requestLogger } from './lib/util/logger.js'
 import * as mark from './lib/util/mark.js'
@@ -84,7 +83,7 @@ import type {
 } from './types/global.js'
 // `lib/config/general.js` is deliberately NOT imported here. It is the framework's
 // layer of defaults and `loaderConfig.load()` merges it with the project's; reading it directly
-// skips that merge. A static import is also hoisted above `dotenv.config()`, so the
+// skips that merge. A static import is also hoisted above `loadEnvFile()`, so the
 // `process.env` reads inside it would run before `.env` is loaded.
 import { MfaPolicy } from './lib/config/constants.js'
 import { loadAuthMode } from './lib/util/credential.js'
@@ -113,7 +112,7 @@ import { buildAuthenticatorRegistry } from './lib/auth/registry.js'
 import { authFlowProblems, canImport, isImplemented, listsMethod, OIDC, OIDC_LIBRARY } from './lib/auth/validate.js'
 import { captureDeploymentSecrets } from './lib/auth/providers.js'
 
-// Here and not at import: ESM evaluates every import above before `dotenv.config()` runs, and the
+// Here and not at import: ESM evaluates every import above before `loadEnvFile()` runs, and the
 // logger has to see the `LOG_*` and `NODE_ENV` that live in `.env`.
 const logger = createLogger()
 global.log = logger
@@ -660,6 +659,14 @@ export type {
   ConfiguredRoute,
   UserManagement,
   TokenManagement,
+  SystemUserManagement,
+  // The rows those managers take and answer: a manager of one's own is written against these.
+  UserRecord,
+  NewUser,
+  SystemUserRecord,
+  NewSystemUser,
+  TokenRecord,
+  NewToken,
   TrackingManagement,
   // The session registry. A consumer that injects its own store implements this, and
   // a consumer that lists a user's devices reads `Session` without describing it again.

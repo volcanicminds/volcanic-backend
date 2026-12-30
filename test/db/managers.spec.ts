@@ -208,21 +208,22 @@ describe('database/managers (T-2.5)', () => {
         password: 'Attr-pw-123456',
         attributes: { department: ['sales'], project: ['north', 'south'] }
       })
-      expect((await users.retrieveUserById(tenant, created.id)).attributes).toEqual({
+      expect((await users.retrieveUserById(tenant, created.id))?.attributes).toEqual({
         department: ['sales'],
         project: ['north', 'south']
       })
 
       await users.updateUserById(tenant, created.id, { attributes: { department: ['management'] } })
-      expect((await users.retrieveUserById(tenant, created.id)).attributes).toEqual({ department: ['management'] })
+      expect((await users.retrieveUserById(tenant, created.id))?.attributes).toEqual({ department: ['management'] })
 
       // A single value that is not a list would make every reader handle two shapes.
       await expect(users.updateUserById(tenant, created.id, { attributes: { department: 'sales' } })).rejects.toThrow(/list/)
-      await expect(users.createUser(tenant, { email: 'flat@acme.test', password: 'Flat-pw-123456', attributes: ['sales'] })).rejects.toThrow(
+      const flat = ['sales'] as unknown as Record<string, string[]>
+      await expect(users.createUser(tenant, { email: 'flat@acme.test', password: 'Flat-pw-123456', attributes: flat })).rejects.toThrow(
         /object of lists/
       )
       await expect(users.updateUserById(tenant, created.id, { attributes: { department: [''] } })).rejects.toThrow(/non-empty/)
-      expect((await users.retrieveUserById(tenant, created.id)).attributes).toEqual({ department: ['management'] })
+      expect((await users.retrieveUserById(tenant, created.id))?.attributes).toEqual({ department: ['management'] })
     })
 
     it('finds and counts through the Magic Query', async () => {
@@ -423,9 +424,9 @@ describe('database/managers (T-2.5)', () => {
     it('blocks and unblocks', async () => {
       const user: any = await systemUsers.retrieveSystemUserByEmail(control, 'root@system.test')
       await systemUsers.blockSystemUserById(control, user.id, 'left the company')
-      expect((await systemUsers.retrieveSystemUserById(control, user.id)).blocked).toBe(true)
+      expect((await systemUsers.retrieveSystemUserById(control, user.id))?.blocked).toBe(true)
       await systemUsers.unblockSystemUserById(control, user.id)
-      expect((await systemUsers.retrieveSystemUserById(control, user.id)).blocked).toBe(false)
+      expect((await systemUsers.retrieveSystemUserById(control, user.id))?.blocked).toBe(false)
     })
   })
 

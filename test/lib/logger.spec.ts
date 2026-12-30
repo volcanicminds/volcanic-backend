@@ -10,12 +10,11 @@
 // What is written is checked on the line itself: a secret in a logged object, a provider's code in
 // a URL, and the lines Fastify writes for a request, which go through the same instance.
 //
-import { readFileSync } from 'node:fs'
+import { globSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { Writable } from 'node:stream'
 import { expect } from 'expect'
 import fastify, { LogController } from 'fastify'
-import { globSync } from 'glob'
 import pino from 'pino'
 import { createLogger, getLogFormat, getLogLevel, requestLogger, withoutQuery } from '../../lib/util/logger.js'
 

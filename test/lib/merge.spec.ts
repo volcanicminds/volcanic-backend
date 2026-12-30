@@ -4,7 +4,7 @@
 // nested block and silently losing that block's siblings.
 //
 import { expect } from 'expect'
-import { deepMerge } from '../../lib/util/merge.js'
+import { deepMerge, withDefaults } from '../../lib/util/merge.js'
 import { normalizeOptions, load } from '../../lib/loader/general.js'
 
 describe('lib/util/merge · deepMerge', () => {
@@ -47,6 +47,39 @@ describe('lib/util/merge · deepMerge', () => {
   it('replaces non-plain values wholesale', () => {
     const when = new Date('2026-09-07T00:00:00Z')
     expect(deepMerge({ when: new Date(0) }, { when }).when).toBe(when)
+  })
+})
+
+describe('lib/util/merge · withDefaults', () => {
+  it('keeps what the first side declares, `null`, `false` and a list included, and adds what it leaves out', () => {
+    const own = { a: null, b: false, list: ['x'], deep: { one: 1, gone: undefined } }
+    const merged = withDefaults(own, { a: 1, b: true, list: ['y', 'z'], deep: { one: 2, two: 2, gone: 3 }, extra: 'e' })
+
+    expect(merged).toEqual({ a: null, b: false, list: ['x'], deep: { one: 1, two: 2, gone: 3 }, extra: 'e' })
+  })
+
+  it('puts the keys of the first side first, at every depth', () => {
+    const merged = withDefaults({ z: 1, deep: { y: 1 } }, { a: 1, deep: { b: 1, y: 2 }, z: 2 })
+
+    expect(Object.keys(merged)).toEqual(['z', 'deep', 'a'])
+    expect(Object.keys(merged.deep)).toEqual(['y', 'b'])
+  })
+
+  it('writes to neither side', () => {
+    const own = { deep: { one: 1 } }
+    const defaults = { deep: { two: 2 }, other: { three: 3 } }
+    withDefaults(own, defaults)
+
+    expect(own).toEqual({ deep: { one: 1 } })
+    expect(defaults).toEqual({ deep: { two: 2 }, other: { three: 3 } })
+  })
+
+  it('does not reach the prototype', () => {
+    const merged = withDefaults({ deep: {} }, JSON.parse('{ "__proto__": { "bad": 1 }, "deep": { "__proto__": { "bad": 1 } } }'))
+
+    expect((merged as any).bad).toBeUndefined()
+    expect((merged.deep as any).bad).toBeUndefined()
+    expect(({} as any).bad).toBeUndefined()
   })
 })
 

@@ -173,7 +173,7 @@ function planeOf(req: FastifyRequest, reply: FastifyReply, plane: AuthPlane): Fl
       (await accountCreationOf({ settings: req.server.settingManager, control: req.control as ControlHandle, handle, tenant: req.tenantInfo })).mode,
     loadSubject: async (externalId) => {
       const user = await users.retrieveUserByExternalId(handle, externalId)
-      if (!(await mayLogIn(users, user))) return null
+      if (!user || !(await mayLogIn(users, user))) return null
       return { record: user, subject: toSubject('tenant', user) }
     },
     issue: async (user, _subject, methods) => {

@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import type { AuthPlane, AuthSubject, UserManagement } from '../../types/global.js'
+import type { AuthPlane, AuthSubject, SystemUserRecord, UserManagement, UserRecord } from '../../types/global.js'
 
 /** Role codes, whether a manager hands back codes or `{ code }` rows. */
 export function roleCodes(roles: unknown, fallback: string[] = []): string[] {
@@ -12,7 +12,7 @@ export function roleCodes(roles: unknown, fallback: string[] = []): string[] {
  * MFA floor ask about: today only the TOTP flag of the row. A system user has no confirmation
  * step (it is provisioned), so it is confirmed by construction.
  */
-export function toSubject(plane: AuthPlane, user: any): AuthSubject {
+export function toSubject(plane: AuthPlane, user: UserRecord | SystemUserRecord): AuthSubject {
   const publicRole = global.roles?.public?.code || 'public'
   return {
     id: String(user.id),
@@ -31,7 +31,7 @@ export function toSubject(plane: AuthPlane, user: any): AuthSubject {
  * question, so a condition added here reaches all of them. The cause is for the log only: the
  * caller answers the uniform refusal whichever it is.
  */
-export async function tenantRefusal(users: UserManagement, user: any): Promise<string | null> {
+export async function tenantRefusal(users: UserManagement, user: UserRecord | null | undefined): Promise<string | null> {
   if (!user || !(await users.isValidUser(user))) return 'AUTH_INVALID_USER'
   if (user.confirmed !== true) return 'AUTH_UNCONFIRMED'
   if (user.blocked) return 'AUTH_BLOCKED'
@@ -39,7 +39,8 @@ export async function tenantRefusal(users: UserManagement, user: any): Promise<s
   return null
 }
 
-export const mayLogIn = async (users: UserManagement, user: any): Promise<boolean> => (await tenantRefusal(users, user)) === null
+export const mayLogIn = async (users: UserManagement, user: UserRecord | null | undefined): Promise<boolean> =>
+  (await tenantRefusal(users, user)) === null
 
 /**
  * Whether a platform user may log in and act: present, not blocked, not removed. A system user has
@@ -47,4 +48,5 @@ export const mayLogIn = async (users: UserManagement, user: any): Promise<boolea
  * every door of the control plane asks this one question or a removed administrator keeps its
  * sessions, its renewals and its emailed codes.
  */
-export const systemUserMayLogIn = (user: any): boolean => !!user && !user.blocked && !user.deletedAt
+export const systemUserMayLogIn = (user: SystemUserRecord | null | undefined): user is SystemUserRecord =>
+  !!user && !user.blocked && !user.deletedAt

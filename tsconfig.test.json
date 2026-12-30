@@ -1,9 +1,10 @@
 {
-  // Type-checks the test suites and the scripts without emitting them: `include` of the base
-  // config deliberately leaves both out, so the published `dist` never carries them.
+  // Type-checks the test suites, the scripts and the drizzle-kit config without emitting them: the
+  // base config deliberately leaves them out, so the published `dist` never carries them.
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "noEmit": true
   },
-  "include": ["test/**/*", "scripts/**/*"]
+  "include": ["test/**/*", "scripts/**/*", "drizzle.config.ts"],
+  "exclude": ["node_modules", "dist"]
 }

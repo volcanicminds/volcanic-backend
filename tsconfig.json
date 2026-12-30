@@ -6,9 +6,8 @@
     "lib": ["ES2022"],
     "outDir": "dist",
     "rootDir": ".",
-    "sourceMap": true,
+    // No maps: the package publishes no source for them to point at.
     "declaration": true,
-    "declarationMap": true,
     "removeComments": true,
     "allowSyntheticDefaultImports": true,
     "esModuleInterop": true,
@@ -18,7 +17,7 @@
     // with the flag off, a call to a method that does not exist compiles.
     "noImplicitAny": true,
     "strictPropertyInitialization": false,
-    "useUnknownInCatchVariables": false,
+    "noImplicitReturns": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,
     "paths": {
@@ -26,5 +25,5 @@
     }
   },
   "include": ["*.ts", "*.d.ts", "lib/**/*", "types/**/*"],
-  "exclude": ["node_modules", "dist"]
+  "exclude": ["node_modules", "dist", "drizzle.config.ts"]
 }

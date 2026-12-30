@@ -1,6 +1,5 @@
 import type { FrameworkSystemCapability, Role, Roles, SystemCapability, SystemRole, SystemRoles } from '../../types/global.js'
-import { normalizePatterns } from '../util/path.js'
-import { globSync } from 'glob'
+import { filesOf, normalizePatterns } from '../util/path.js'
 import builtinSystemRoles from '../config/systemRoles.js'
 
 // `admin` and `public` are protected built-ins: a consumer's config/roles.ts may
@@ -125,7 +124,7 @@ export async function load() {
 
   for (const pattern of patterns) {
     if (log.t) log.trace('Looking for ' + pattern)
-    const files = globSync(pattern, { windowsPathsNoEscape: true })
+    const files = filesOf(pattern)
 
     for (const f of files) {
       const module = await import(f)
@@ -169,7 +168,7 @@ export async function loadSystem(): Promise<{ roles: SystemRoles; capabilities: 
   const modules: { file: string; roles: SystemRole[] }[] = []
   const capabilities = new Set<SystemCapability>(SYSTEM_CAPABILITIES)
   for (const pattern of patterns) {
-    const files = globSync(pattern, { windowsPathsNoEscape: true })
+    const files = filesOf(pattern)
     for (const f of files) {
       const module = await import(f)
       // A file may declare capabilities alone, with no roles.

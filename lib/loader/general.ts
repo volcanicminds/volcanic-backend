@@ -1,7 +1,6 @@
 import type { GeneralConfig } from '../../types/global.js'
-import { normalizePatterns } from '../util/path.js'
+import { filesOf, normalizePatterns } from '../util/path.js'
 import { deepMerge } from '../util/merge.js'
-import { globSync } from 'glob'
 
 
 // Defaults of the `tenants` block. They are applied only when the block is declared: the
@@ -50,7 +49,7 @@ export async function load() {
 
   for (const pattern of [frameworkPattern, projectPattern]) {
     if (log.t) log.trace('Looking for ' + pattern)
-    const files = globSync(pattern, { windowsPathsNoEscape: true })
+    const files = filesOf(pattern)
 
     for (const f of files) {
       const module = await import(f)

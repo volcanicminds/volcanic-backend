@@ -464,7 +464,7 @@ describe('auth · account creation, the registration and the wait (F49, T-12.48)
 
   it('keeps a waiting account out, with the cause for the log only', async () => {
     const users: any = { isValidUser: async (u: any) => !!u?.email && !!u?.password }
-    const row = { email: 'a@acme.test', password: 'h', confirmed: true, blocked: false }
+    const row = { id: 'u1', externalId: 'x-u1', email: 'a@acme.test', roles: ['public'], password: 'h', confirmed: true, blocked: false }
     expect(await tenantRefusal(users, row)).toBeNull()
     expect(await tenantRefusal(users, { ...row, approved: false })).toBe('AUTH_PENDING_APPROVAL')
     expect(await tenantRefusal(users, { ...row, approved: false, blocked: true })).toBe('AUTH_BLOCKED')

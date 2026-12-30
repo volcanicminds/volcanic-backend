@@ -67,7 +67,7 @@ async function eligibleByEmail(ctx: AuthContext, email: string): Promise<AuthSub
   }
   const users = ctx.managers.userManager
   const user = await users.retrieveUserByEmail(ctx.handle, email)
-  if (!(await mayLogIn(users, user))) return null
+  if (!user || !(await mayLogIn(users, user))) return null
   return toSubject('tenant', user)
 }
 

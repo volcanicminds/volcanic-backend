@@ -1,38 +1,20 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 /* eslint-disable @typescript-eslint/no-empty-object-type */
 import { FastifyRequest } from 'fastify'
-// Fastify's own, with `payloadSize` from the module augmentation below.
 export { FastifyInstance, FastifyReply } from 'fastify'
 import { MfaPolicy } from '../lib/config/constants.js'
 import { VQuery, VFindResult, VHeaders } from './orm.js'
 
 export { MfaPolicy, VQuery, VFindResult, VHeaders }
 
-export interface AuthenticatedUser {
-  /**
-   * The row's own identifier.
-   *
-   * The framework hands back plain rows, so the identifier is a field: the ORM is not part of
-   * the API, and a data row that answers method calls is the ORM pretending otherwise.
-   * `req.user.getId()` is not a function, and the failure surfaces three layers away as an
-   * unexplained 401.
-   */
-  id: string
-  username: string
-  email: string
-  roles: Role[]
-  /** Facts about the person a policy reads, always a list per name (`{ department: ['sales'] }`). */
-  attributes: Record<string, string[]>
-  externalId: string
-  mfaEnabled?: boolean
-}
+/**
+ * `req.user`: the row its manager answered, as it is. The identifier is the field `id` and the roles
+ * are codes; `req.roles()` gives the ones this request runs with.
+ */
+export type AuthenticatedUser = UserRecord
 
-export interface AuthenticatedToken {
-  /** The row's own identifier. See `AuthenticatedUser.id`: the framework hands back rows, not entities. */
-  id: string
-  name: string
-  roles: Role[]
-}
+/** `req.token`, the machine credential of the request. */
+export type AuthenticatedToken = TokenRecord
 
 export interface Role {
   code: string
@@ -428,7 +410,7 @@ export type UserOrigin = 'register' | 'admin' | 'provider' | 'genesis' | 'tenant
  * project keyed by `user.id`, such as a profile: it should only write, since the transaction stays
  * open and the response waits for it.
  */
-export type OnUserCreated = (tx: DataHandle, user: any, context: { origin: UserOrigin; fields: Record<string, unknown> }) => Promise<void>
+export type OnUserCreated = (tx: DataHandle, user: UserRecord, context: { origin: UserOrigin; fields: Record<string, unknown> }) => Promise<void>
 
 /**
  * A package's part in the life of a tenant, passed to `start({ tenantLifecycles })`.
@@ -790,6 +772,97 @@ export interface TrackChangesList {
 }
 
 // ---------------------------------------------------------------------------------------
+// What the managers of the accounts, the operators and the machine credentials exchange.
+// ---------------------------------------------------------------------------------------
+
+/**
+ * An account as a user manager answers it: the fields the framework reads, and whatever else the
+ * row holds. The required ones are those it cannot do without: an account with no `confirmed`
+ * could never sign in, and one with no `blocked` always could.
+ */
+export interface UserRecord {
+  id: string
+  /** The public identifier, and the subject of every token of the account. */
+  externalId: string
+  email: string
+  roles: string[]
+  confirmed: boolean
+  blocked: boolean
+  username?: string | null
+  /** False while the account waits for an administrator. */
+  approved?: boolean
+  /** Facts about the person a policy reads, always a list per name (`{ department: ['sales'] }`). */
+  attributes?: Record<string, string[]>
+  isFounder?: boolean
+  mfaEnabled?: boolean
+  passwordChangedAt?: Date | string | null
+  deletedAt?: Date | string | null
+  version?: number
+  [field: string]: unknown
+}
+
+/** What `createUser` takes. Without a password the account gets one nobody knows. */
+export interface NewUser {
+  email: string
+  username?: string | null
+  password?: string
+  roles?: string[]
+  attributes?: Record<string, string[]>
+  confirmed?: boolean
+  approved?: boolean
+  isFounder?: boolean
+  /** Seconds the confirmation token of an unconfirmed account stays good, a day by default. */
+  confirmationTokenTtl?: number
+  /** A taken username leaves the account without one, where it would refuse it. */
+  usernameOptional?: boolean
+  [field: string]: unknown
+}
+
+/** An operator of the platform as its manager answers it. */
+export interface SystemUserRecord {
+  id: string
+  externalId: string
+  email: string
+  /** System role codes, all prefixed `system:`. */
+  roles: string[]
+  blocked: boolean
+  mfaEnabled?: boolean
+  deletedAt?: Date | string | null
+  version?: number
+  [field: string]: unknown
+}
+
+export interface NewSystemUser {
+  email: string
+  password: string
+  roles?: string[]
+  mfaEnabled?: boolean
+  [field: string]: unknown
+}
+
+/** A machine credential as its manager answers it; the bearer itself is on no row. */
+export interface TokenRecord {
+  id: string
+  externalId: string
+  name: string
+  roles: string[]
+  blocked: boolean
+  description?: string | null
+  expiresAt?: Date | string | null
+  deletedAt?: Date | string | null
+  version?: number
+  [field: string]: unknown
+}
+
+export interface NewToken {
+  name: string
+  description?: string | null
+  roles?: string[]
+  expiresAt?: Date | string | number | null
+  [field: string]: unknown
+}
+
+// ---------------------------------------------------------------------------------------
 // Managers: the integration surface a consumer injects through start(decorators).
 // Contract: docs/MANAGERS_V5.md. Three rules hold everywhere:
 //   - the handle is the FIRST argument, always named ctx: a call without a context does
@@ -799,9 +872,9 @@ export interface TrackChangesList {
 // ---------------------------------------------------------------------------------------
 export interface UserManagement {
   isImplemented(): boolean
-  isValidUser(data: any): boolean
+  isValidUser(data: UserRecord | null | undefined): boolean
   /** Whether the password has aged past `PASSWORD_EXPIRATION_DAYS`. Reads the row, asks nothing. */
-  isPasswordToBeChanged(user: any): boolean
+  isPasswordToBeChanged(user: UserRecord | null | undefined): boolean
 
   /**
    * With `created`, the insert and `created` run in one transaction, `created` on the handle bound
@@ -815,7 +888,11 @@ export interface UserManagement {
    * A taken username throws `USERNAME_ALREADY_REGISTERED`, unless `data.usernameOptional` is true:
    * the account is then created without one. A taken address is told before a taken username.
    */
-  createUser(ctx: DataHandle, data: any, created?: (tx: DataHandle, user: any) => Promise<void>): Promise<any>
+  createUser(
+    ctx: DataHandle,
+    data: NewUser,
+    created?: (tx: DataHandle, user: UserRecord) => Promise<void>
+  ): Promise<UserRecord>
   /**
    * An address held by another account throws `EMAIL_ALREADY_REGISTERED`, a username
    * `USERNAME_ALREADY_REGISTERED`, and nothing is written. An address that really changes, compared
@@ -826,7 +903,7 @@ export interface UserManagement {
    * one the update throws `VERSION_CONFLICT`. `confirmedAt` follows `confirmed` and is not taken
    * from `data`.
    */
-  updateUserById(ctx: DataHandle, id: string, data: any): Promise<any | null>
+  updateUserById(ctx: DataHandle, id: string, data: Record<string, unknown>): Promise<UserRecord | null>
   deleteUser(ctx: DataHandle, id: string): Promise<boolean>
   /**
    * Rotates the public identifier, which invalidates every token of that user and ends their logins
@@ -836,14 +913,14 @@ export interface UserManagement {
    */
   resetExternalId(ctx: DataHandle, id: string, options?: { from?: string | null }): Promise<string | null>
 
-  retrieveUserById(ctx: DataHandle, id: string): Promise<any | null>
-  retrieveUserByExternalId(ctx: DataHandle, externalId: string): Promise<any | null>
-  retrieveUserByEmail(ctx: DataHandle, email: string): Promise<any | null>
-  retrieveUserByUsername(ctx: DataHandle, username: string): Promise<any | null>
-  retrieveUserByResetPasswordToken(ctx: DataHandle, token: string): Promise<any | null>
-  retrieveUserByConfirmationToken(ctx: DataHandle, token: string): Promise<any | null>
+  retrieveUserById(ctx: DataHandle, id: string): Promise<UserRecord | null>
+  retrieveUserByExternalId(ctx: DataHandle, externalId: string): Promise<UserRecord | null>
+  retrieveUserByEmail(ctx: DataHandle, email: string): Promise<UserRecord | null>
+  retrieveUserByUsername(ctx: DataHandle, username: string): Promise<UserRecord | null>
+  retrieveUserByResetPasswordToken(ctx: DataHandle, token: string): Promise<UserRecord | null>
+  retrieveUserByConfirmationToken(ctx: DataHandle, token: string): Promise<UserRecord | null>
   /** Constant-time comparison, also for an email that does not exist. */
-  retrieveUserByPassword(ctx: DataHandle, email: string, password: string): Promise<any | null>
+  retrieveUserByPassword(ctx: DataHandle, email: string, password: string): Promise<UserRecord | null>
 
   /**
    * False when the old password is not the account's, also when another one, a block or a removal
@@ -861,7 +938,7 @@ export interface UserManagement {
    * With `token`, the reset that token allows: one conditional `UPDATE` that spends it, false when the
    * account holds another token or none. Without, the act of an administrator.
    */
-  resetPassword(ctx: DataHandle, user: any, password: string, token?: string): Promise<boolean>
+  resetPassword(ctx: DataHandle, user: { id: string }, password: string, token?: string): Promise<boolean>
   /**
    * Another confirmation token for an account that still waits for one, minted and kept as
    * `createUser` does; the one before stops working. Null, and nothing written, for an address
@@ -870,7 +947,7 @@ export interface UserManagement {
    */
   renewConfirmationToken(ctx: DataHandle, email: string, ttlSeconds?: number): Promise<string | null>
   /** `token` as in `resetPassword`: with it the confirmation spends the mailed token. */
-  userConfirmation(ctx: DataHandle, user: any, token?: string): Promise<boolean>
+  userConfirmation(ctx: DataHandle, user: { id: string }, token?: string): Promise<boolean>
 
   blockUserById(ctx: DataHandle, id: string, reason: string): Promise<boolean>
   unblockUserById(ctx: DataHandle, id: string): Promise<boolean>
@@ -891,7 +968,8 @@ export interface UserManagement {
   within?<H extends DataHandle, T>(ctx: H, change: (tx: H) => Promise<T>): Promise<T>
 
   countQuery(ctx: DataHandle, data: VQuery): Promise<number>
-  findQuery(ctx: DataHandle, data: VQuery): Promise<VFindResult<any>>
+  /** `_fields` narrows the rows, so any field may be missing from them. */
+  findQuery(ctx: DataHandle, data: VQuery): Promise<VFindResult<Partial<UserRecord>>>
 
   /** Keeps the secret of a setup, encrypted, until `expiresAt`; a second setup replaces it. */
   saveMfaEnrolment(ctx: DataHandle, userId: string, secret: string, expiresAt: Date): Promise<boolean>
@@ -917,26 +995,26 @@ export interface UserManagement {
 
 export interface TokenManagement {
   isImplemented(): boolean
-  isValidToken(data: any): boolean
+  isValidToken(data: TokenRecord | null | undefined): boolean
 
-  createToken(ctx: DataHandle, data: any): Promise<any>
+  createToken(ctx: DataHandle, data: NewToken): Promise<TokenRecord>
   /** `token.version` is a condition, as in `UserManagement.updateUserById`. */
-  updateTokenById(ctx: DataHandle, id: string, token: any): Promise<any | null>
+  updateTokenById(ctx: DataHandle, id: string, token: Record<string, unknown>): Promise<TokenRecord | null>
   removeTokenById(ctx: DataHandle, id: string): Promise<boolean>
   resetExternalId(ctx: DataHandle, id: string): Promise<string>
   /** Keeps the code's hash and end on the row, replacing any previous code. */
   setPairingCode(ctx: DataHandle, id: string, code: string, expiresAt: Date): Promise<void>
   /** Spends a live code of a live token and returns that token's row, or null. */
-  claimPairingCode(ctx: DataHandle, code: string): Promise<any | null>
+  claimPairingCode(ctx: DataHandle, code: string): Promise<TokenRecord | null>
 
-  retrieveTokenById(ctx: DataHandle, id: string): Promise<any | null>
-  retrieveTokenByExternalId(ctx: DataHandle, externalId: string): Promise<any | null>
+  retrieveTokenById(ctx: DataHandle, id: string): Promise<TokenRecord | null>
+  retrieveTokenByExternalId(ctx: DataHandle, externalId: string): Promise<TokenRecord | null>
 
-  blockTokenById(ctx: DataHandle, id: string, reason: string): Promise<any>
-  unblockTokenById(ctx: DataHandle, id: string): Promise<any>
+  blockTokenById(ctx: DataHandle, id: string, reason: string): Promise<boolean>
+  unblockTokenById(ctx: DataHandle, id: string): Promise<boolean>
 
   countQuery(ctx: DataHandle, data: VQuery): Promise<number>
-  findQuery(ctx: DataHandle, data: VQuery): Promise<VFindResult<any>>
+  findQuery(ctx: DataHandle, data: VQuery): Promise<VFindResult<Partial<TokenRecord>>>
 }
 
 /**
@@ -2088,18 +2166,18 @@ export interface TenantManagement {
 /** Platform administrators, in the control plane. They are never tenant users. */
 export interface SystemUserManagement {
   isImplemented(): boolean
-  createSystemUser(ctx: ControlHandle, data: any): Promise<any>
+  createSystemUser(ctx: ControlHandle, data: NewSystemUser): Promise<SystemUserRecord>
   /** `data.version` is a condition, as in `UserManagement.updateUserById`. */
-  updateSystemUserById(ctx: ControlHandle, id: string, data: any): Promise<any | null>
+  updateSystemUserById(ctx: ControlHandle, id: string, data: Record<string, unknown>): Promise<SystemUserRecord | null>
   deleteSystemUser(ctx: ControlHandle, id: string): Promise<boolean>
-  retrieveSystemUserById(ctx: ControlHandle, id: string): Promise<any | null>
-  retrieveSystemUserByEmail(ctx: ControlHandle, email: string): Promise<any | null>
-  retrieveSystemUserByExternalId(ctx: ControlHandle, externalId: string): Promise<any | null>
-  retrieveSystemUserByPassword(ctx: ControlHandle, email: string, password: string): Promise<any | null>
+  retrieveSystemUserById(ctx: ControlHandle, id: string): Promise<SystemUserRecord | null>
+  retrieveSystemUserByEmail(ctx: ControlHandle, email: string): Promise<SystemUserRecord | null>
+  retrieveSystemUserByExternalId(ctx: ControlHandle, externalId: string): Promise<SystemUserRecord | null>
+  retrieveSystemUserByPassword(ctx: ControlHandle, email: string, password: string): Promise<SystemUserRecord | null>
   /** As `resetExternalId` of the tenant users: a new public identifier, and null when `from` is not the one held. */
   resetExternalId(ctx: ControlHandle, id: string, options?: { from?: string | null }): Promise<string | null>
-  blockSystemUserById(ctx: ControlHandle, id: string, reason: string): Promise<any>
-  unblockSystemUserById(ctx: ControlHandle, id: string): Promise<any>
+  blockSystemUserById(ctx: ControlHandle, id: string, reason: string): Promise<boolean>
+  unblockSystemUserById(ctx: ControlHandle, id: string): Promise<boolean>
   /** As `UserManagement.keepingLastHolder`, on the control plane. */
   keepingLastHolder<T>(ctx: ControlHandle, id: string, role: string, change: (tx: ControlHandle) => Promise<T>): Promise<T>
   /**
@@ -2120,7 +2198,7 @@ export interface SystemUserManagement {
   /** As `UserManagement.recordMfaCounter`, on the control plane. */
   recordMfaCounter(ctx: ControlHandle, userId: string, counter: number): Promise<boolean>
   countQuery(ctx: ControlHandle, data: VQuery): Promise<number>
-  findQuery(ctx: ControlHandle, data: VQuery): Promise<VFindResult<any>>
+  findQuery(ctx: ControlHandle, data: VQuery): Promise<VFindResult<Partial<SystemUserRecord>>>
 }
 
 declare module 'fastify' {
@@ -2137,7 +2215,6 @@ declare module 'fastify' {
     parameters(): Data
     roles(): string[]
     hasRole(role: Role): boolean
-    payloadSize?: number
     trackingData?: any
     /** The control plane. Present whenever a data layer is loaded. */
     control?: ControlHandle
@@ -2151,7 +2228,7 @@ declare module 'fastify' {
      * Deliberately NOT `req.user`: a system user is not a tenant user, and one field holding
      * either would put the two identities back in the same slot.
      */
-    systemUser?: any
+    systemUser?: SystemUserRecord
     /** What this request borrowed from the data layer, and gives back exactly once. */
     dataScope?: DataRequestScope
     /**
@@ -2188,9 +2265,6 @@ declare module 'fastify' {
     isMultipart(): boolean
     file(options?: any): Promise<any>
     files(options?: any): AsyncIterableIterator<any>
-  }
-  export interface FastifyReply {
-    payloadSize?: number
   }
   /**
    * What the ROUTER writes onto a route's config, which is not what an author writes in the route
@@ -2269,7 +2343,6 @@ export interface FastifyRequest extends FastifyRequest {
   parameters(): Data
   roles(): string[]
   hasRole(role: Role): boolean
-  payloadSize?: number
   trackingData?: any
   control?: ControlHandle
   tenant?: TenantHandle

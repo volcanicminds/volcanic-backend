@@ -19,7 +19,7 @@
 //
 const FORBIDDEN = new Set(['__proto__', 'constructor', 'prototype'])
 
-const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+export const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null)
 
 export function deepMerge<T extends Record<string, any>>(base: T, override: Record<string, any> | undefined | null): T {
@@ -37,6 +37,23 @@ export function deepMerge<T extends Record<string, any>>(base: T, override: Reco
     }
 
     out[key] = isPlainObject(value) && isPlainObject(out[key]) ? deepMerge(out[key], value) : value
+  }
+
+  return out as T
+}
+
+/**
+ * The same merge for a schema, where the order of the keys is that of the answer and of the columns:
+ * those `own` declares come first, and what it leaves out follows. Neither side is written to.
+ */
+export function withDefaults<T extends Record<string, any>>(own: T, defaults: Record<string, any>): T {
+  const out: Record<string, any> = { ...own }
+
+  for (const key of Object.keys(defaults)) {
+    if (FORBIDDEN.has(key)) continue
+
+    if (out[key] === undefined) out[key] = defaults[key]
+    else if (isPlainObject(out[key]) && isPlainObject(defaults[key])) out[key] = withDefaults(out[key], defaults[key])
   }
 
   return out as T

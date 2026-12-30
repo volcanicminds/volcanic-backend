@@ -105,7 +105,7 @@ export async function create(req: FastifyRequest, reply: FastifyReply) {
 
   const token = await governedToken(
     req,
-    (tx) => req.server['tokenManager'].createToken(tx, data),
+    (tx) => req.server['tokenManager'].createToken(tx, { ...data, name: data.name }),
     (row) =>
       row?.id
         ? { action: 'token.created', targetId: row.id, detail: { roles: row.roles ?? [], expiresAt: expiresAt?.toISOString() ?? null } }

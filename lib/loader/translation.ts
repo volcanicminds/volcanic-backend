@@ -1,13 +1,9 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 /* eslint-disable prefer-const */
 import path from 'path'
-import { globSync } from 'glob'
 import { I18n } from 'i18n'
-import { fileURLToPath } from 'url'
+import { filesOf, normalizePatterns } from '../util/path.js'
 import require from '../util/require.js'
-
-const __filename = fileURLToPath(import.meta.url)
-const __dirname = path.dirname(__filename)
 
 export function load(): any {
   const i18n = new I18n({
@@ -28,10 +24,10 @@ export function load(): any {
     logErrorFn: (msg: string) => log.error(msg)
   })
 
-  const basePath = path.join(__dirname, '..', 'locales', '*.json').replaceAll('\\', '/')
+  const [basePath, addPath] = normalizePatterns(['..', 'locales', '*.json'], ['src', 'locales', '*.json'])
 
   const languages: Record<string, boolean> = {}
-  globSync(basePath, { windowsPathsNoEscape: true }).forEach((f: string) => {
+  filesOf(basePath).forEach((f: string) => {
     if (log.d) log.debug('* Loading base dictionary %s', path.parse(f).base)
     try {
       const content = require(f)
@@ -42,9 +38,7 @@ export function load(): any {
     }
   })
 
-  const addPath = path.join(process.cwd(), 'src', 'locales', '*.json').replaceAll('\\', '/')
-
-  globSync(addPath, { windowsPathsNoEscape: true }).forEach((f: string) => {
+  filesOf(addPath).forEach((f: string) => {
     if (log.d) log.debug('* Loading additional dictionary %s', path.parse(f).base)
     try {
       const content = require(f)

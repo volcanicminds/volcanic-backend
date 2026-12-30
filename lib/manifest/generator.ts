@@ -59,6 +59,11 @@ export interface FieldSpec {
    * field belongs.
    */
   writeOnly?: boolean
+  /**
+   * The one form a written field belongs to, when the create body takes it and the update body does
+   * not, or the reverse: sent with the other, it is refused with a 400.
+   */
+  form?: { visibleOn: 'create' | 'edit' }
   /** `false` on a field the list does not sort by, from the route's `resource.sort`; absent otherwise. */
   sortable?: boolean
   enum?: { value: string; label: string }[]
@@ -448,11 +453,14 @@ function collectFields(
   depth = 1
 ): FieldSpec[] {
   const byName = new Map<string, FieldAcc>()
+  // The names each write body takes; a form is told apart only where both bodies are described.
+  const taken: { create?: Set<string>; edit?: Set<string> } = {}
 
-  const addSide = (schema: any, side: 'read' | 'write') => {
+  const addSide = (schema: any, side: 'read' | 'write', form?: 'create' | 'edit') => {
     const s = deref(schema, schemas)
     const props = s?.properties
     if (!props) return
+    if (form) taken[form] = new Set([...(taken[form] ?? []), ...Object.keys(props)])
     const required: string[] = Array.isArray(s.required) ? s.required : []
     for (const [fname, ps] of Object.entries<any>(props)) {
       if (sensitiveAlways.includes(fname)) continue
@@ -488,7 +496,8 @@ function collectFields(
     // update (e.g. PUT /company), which crudKind classifies as 'action'. Restricted to the
     // base path so sub-route action payloads (e.g. /posts/:id/attachments/reorder) don't leak in.
     const isSingletonWrite = rest.length === 0 && (r.method === 'PUT' || r.method === 'PATCH')
-    if (kind === 'create' || kind === 'update' || isSingletonWrite) addSide(r.doc?.body, 'write')
+    if (kind === 'create') addSide(r.doc?.body, 'write', 'create')
+    else if (kind === 'update' || isSingletonWrite) addSide(r.doc?.body, 'write', 'edit')
     if (kind === 'read' || kind === 'list') {
       const resp = r.doc?.response
       const schema = resp && typeof resp === 'object' && !resp.type && !resp.$ref ? resp['200'] || resp[200] || Object.values(resp)[0] : resp
@@ -501,6 +510,9 @@ function collectFields(
     const { _read, _write, ...rest } = f
     if (_read && !_write) rest.readOnly = true
     if (_write && !_read) rest.writeOnly = true
+    if (_write && taken.create && taken.edit && taken.create.has(f.name) !== taken.edit.has(f.name)) {
+      rest.form = { visibleOn: taken.create.has(f.name) ? 'create' : 'edit' }
+    }
     out.push(rest)
   }
   return out

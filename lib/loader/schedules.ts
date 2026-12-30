@@ -1,10 +1,9 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import _ from 'lodash'
 import type { DataHandle, DataProvider, JobFunction, JobRun, JobSchedule, Tenant, TenantManagement } from '../../types/global.js'
-import { normalizePatterns } from '../util/path.js'
+import { deepMerge, isPlainObject } from '../util/merge.js'
+import { filesOf, normalizePatterns } from '../util/path.js'
 import { CronJob, SimpleIntervalJob, AsyncTask } from 'toad-scheduler'
 import { Cron } from 'croner'
-import { globSync } from 'glob'
 import path from 'path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'url'
@@ -85,7 +84,7 @@ export async function load(): Promise<any[]> {
   // are a second copy of those modules, and state a job writes would not reach the requests.
   for (const pattern of patterns) {
     if (log.t) log.trace('Looking for ' + pattern)
-    for (const f of globSync(pattern, { windowsPathsNoEscape: true })) {
+    for (const f of filesOf(pattern)) {
       if (log.t) log.trace(`* Add job schedule from ${f}`)
 
       const fileName = path.basename(f, path.extname(f))
@@ -102,7 +101,7 @@ export async function load(): Promise<any[]> {
         refuse('exports `jobs` next to `job` or `schedule`')
         continue
       }
-      if (!_.isPlainObject(several)) {
+      if (!isPlainObject(several)) {
         refuse('`jobs` must be an object of `{ job, schedule }` by name')
         continue
       }
@@ -118,8 +117,7 @@ export async function load(): Promise<any[]> {
     if (s && s.active) {
       isLoadedAndEnabled = true
 
-      let schedule = _.cloneDeep(jobScheduleDefaults)
-      schedule = _.merge(schedule, s)
+      const schedule = deepMerge(jobScheduleDefaults, s)
 
       // Reported at error level, not trace: a job that silently does not exist is the
       // same operational surprise as a job that runs in the wrong place.

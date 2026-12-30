@@ -652,8 +652,10 @@ LOG_FASTIFY=false
 # OTEL_SERVICE_NAME=my-api
 ```
 
-The framework loads `.env` from the working directory before anything else (`dotenv`, at the top of
-`index.ts`), so the logger already sees the `LOG_*` variables. The table lists every variable the
+The framework loads `.env` from the working directory before anything else (Node's own parser, at the
+top of `index.ts`), so the logger already sees the `LOG_*` variables. A line is `NAME=value`, with an
+optional `export` in front, and a value in quotes may take more lines; `NAME: value` is not read. A
+variable the environment already sets wins over the file, one set to nothing included. The table lists every variable the
 package reads, grouped by area. Where a row says *feeds* an option, the variable sets the framework's
 default for that key of `config/general.ts`; a project that writes the key in its own
 `src/config/general.ts` replaces the variable, because the two files are deep-merged with the
@@ -698,7 +700,7 @@ it, and either case logs a warning.
 | `CONFIRMATION_TOKEN_TTL` | `86400` | Seconds a confirmation token stays usable, the first or one asked again with `/auth/resend-confirmation`. Feeds `confirmation_token_ttl`. |
 | `PASSWORD_EXPIRATION_DAYS` | unset (never) | Days after which a password must be changed; past them a password login fails with `PASSWORD_TO_BE_CHANGED`. A value that is not a positive number makes every password login fail rather than read as "never". |
 | `IMPERSONATION_TTL` | `1800` | Seconds an impersonation token lasts, capped at 14400 whatever is written. Feeds `impersonation_ttl`. |
-| `ADMIN_EMAIL` | none | Read at every boot and never at request time.² Without tenants it creates this user with the admin role, or adds the role to an existing user only while nobody holds it. With a `tenants` block it creates a platform administrator (`system:admin`), or promotes an existing system user only while no superuser that can sign in exists. Otherwise an existing row is left as it is, with a warning. **Required** while no such identity exists: without one the boot fails fast. |
+| `ADMIN_EMAIL` | none | Read at every boot and never at request time.² Without tenants it creates this user with the admin role, or adds the role to an existing user only while nobody holds it. With a `tenants` block it creates a platform administrator (`system:admin`), or promotes an existing system user only while no superuser that can sign in exists. Otherwise an existing row is left as it is, with a warning. **Required** while no such identity exists: without one the boot fails fast, and so it does with a value that is not an address. |
 | `ADMIN_PASSWORD` | generated | Password of the identity `ADMIN_EMAIL` creates. One the password rule (§11.1) refuses stops the boot, and nobody is created; in production so does one that the samples, scripts or tests of these packages publish. Unset, a strong one is generated and printed to stdout, never to the structured log. |
 | the name in `clientSecretEnv` | none | Each identity provider of `config/authFlows.ts` names the variable that holds its client secret. Read once at boot, so a secret rotates with a restart. |
 | **MFA** | | |
@@ -2645,7 +2647,8 @@ config: {
 If you define a schema with the same `$id` as a native framework schema (e.g., `authLoginResponseSchema`), the loader will perform a **Deep Merge**. This allows adding custom fields (e.g., `companyId` in login) without forking the library.
 
 The project's schema wins on every key it declares, keys it leaves out are filled from the framework's
-schema at any depth, and `required` becomes the union of both lists. The merge is logged as a warning at boot.
+schema at any depth, and `required` becomes the union of both lists. Any other list it writes (`enum`,
+`type`, `anyOf`) is the list, never joined with the framework's. The merge is logged as a warning at boot.
 
 ---
 
@@ -3403,11 +3406,12 @@ the result to the route as typed fields of `FastifyRequest`; what the applicatio
 
 ### 1. What the framework sets (`types/global.d.ts`)
 
-- `req.user`: the authenticated user as a plain row (`AuthenticatedUser`: `id`, `username`, `email`, `roles`,
-  `externalId`, `mfaEnabled?`), read again through the user manager on every request, so a role removed a moment
-  ago is already gone. There is no single `role` field and no `role` claim: a JWT carrying one is refused with 401.
-- `req.token`: the integration token (`AuthenticatedToken`: `id`, `name`, `roles`) when the request authenticated
-  with one instead of a user session.
+- `req.user`: the authenticated user as the row the user manager answers (`UserRecord`: `id`, `externalId`,
+  `email`, `roles` as codes, `confirmed`, `blocked`, the optional `username`, `approved`, `attributes` and
+  `mfaEnabled`, and whatever else the row holds), read again on every request, so a role removed a moment ago is
+  already gone. There is no single `role` field and no `role` claim: a JWT carrying one is refused with 401.
+- `req.token`: the integration token (`TokenRecord`: `id`, `externalId`, `name`, `roles`, `blocked`, `expiresAt?`)
+  when the request authenticated with one instead of a user session.
 - `req.roles()`: the caller's role codes, `['public']` when nobody is authenticated; `req.hasRole(roles.manager)`
   checks one.
 - `req.systemUser`: the platform operator on a control-scope request. It is deliberately not `req.user`.
@@ -4699,8 +4703,8 @@ without saying which container it acts on.
 | `mfaManager` | `MfaManagement` | `@volcanicminds/tools` (mfa) wrapped in an adapter | TOTP setup/verify used by `/auth/mfa/*` | `generateSetup(appName, email)`, `verify(token, secret)` |
 | `transferManager` | `TransferManagement` | `@volcanicminds/tools` (transfer/TUS) | Mounts a TUS upload endpoint at `getPath()` | `getPath`, `getServer`, `handle(req,res,owner)`, `isValid`, `removeOwned(owns)`, `onUploadCreate/Finish/Terminate` |
 | `tenantManager` | `TenantManagement` | `@volcanicminds/backend/db` | Tenant resolution and `/tenants/*` | `getTenant`/`getTenantBySlug`/`listTenants`, `listActiveTenants` (every active tenant, for the loops of the framework, with no page clamp), `createTenant`, `updateTenant` (`name` and `config` alone), `changeTenantStatus`, `suspendTenant`/`restoreTenant`, `softDeleteTenant`, `markTenantMoved`, `markTenantDestroyed`, `isImplemented` |
-| `systemUserManager` | `SystemUserManagement` | `@volcanicminds/backend/db` | `/system/auth/*` and `/system/users/*`: the platform's own identities | `retrieveSystemUserByEmail`/`ByExternalId`/`ById`, `createSystemUser`, `blockSystemUser`, `retrieveMfaSecret`, `recordMfaCounter`, `findQuery`/`countQuery` |
-| `impersonationManager` | `ImpersonationManagement` | `@volcanicminds/backend/db` | `/tenants/:id/impersonate`: a **persisted, revocable** session | `open`, `retrieveImpersonation`, `end` |
+| `systemUserManager` | `SystemUserManagement` | `@volcanicminds/backend/db` | `/system/auth/*` and `/system/users/*`: the platform's own identities | `retrieveSystemUserByEmail`/`ByExternalId`/`ById`, `createSystemUser`, `blockSystemUserById`,`retrieveMfaSecret`, `recordMfaCounter`, `findQuery`/`countQuery` |
+| `impersonationManager` | `ImpersonationManagement` | `@volcanicminds/backend/db` | `/tenants/:id/impersonate`: a **persisted, revocable** session | `openImpersonation`, `getImpersonation`, `revokeImpersonation`, `findQuery` |
 | `destructionManager` | `DestructionManagement` | `@volcanicminds/backend/db` | The two-phase destruction of a container | `openRequest`, `findLiveRequest`, `spendAttempt`, `checkCode`, `consumeRequest` |
 | `sessionManager` | `SessionManagement` | `@volcanicminds/backend/db`, or your own (Redis, say) | The session registry: renewal, rotation, reuse detection, logout. Without it there is **no renewal** | `openSession`, `findBySecret`, `rotate`, `revokeSession`, `revokeAllOfSubject`, `moveSession`, `listOfSubject`, `purgeExpired` |
 
@@ -5096,6 +5100,9 @@ UI. The full contract lives in the admin repo (`MANIFEST_DESIGN.md` + `manifest.
   only when declared in the schema; the rest is filled by admin-side overrides. A list of strings goes out as an
   `enum` with `multiple: true`, its options taken from `items.enum` when the items declare one and absent otherwise
   (the console then takes values typed one by one); any other list or object is `json`.
+- **One form alone**: a field the create body takes and the update body does not goes out with
+  `form: { visibleOn: 'create' }`, and the reverse with `'edit'` (the `slug`, `strategy`, `engine`, `locator` and
+  `admin` of a tenant). It is told only where both bodies have a schema.
 - **Structural hints** (optional, domain-only) live under `config.manifest` of a `routes.ts` (file-level, overridable
   per-route): `manifest: { group, resource: { name, titleField, subtitleField, globalSearch, sort } }`. `sort` names
   the fields a list sorts by when it is not a Magic Query collection (`[]` for none): every other field goes out

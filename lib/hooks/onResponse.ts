@@ -16,9 +16,9 @@ export default async (req: FastifyRequest, reply: FastifyReply) => {
     extraMessage = `(${elapsed}ms)`
   }
   if (log.t) {
-    const reqSize = `req ${req.payloadSize || 0}`
-    const replySize = (reply.payloadSize ?? 0) > 0 ? ` res ${reply.payloadSize}` : ''
-    extraMessage += `[${reqSize}${replySize} bytes]`
+    // What the two sides declare: a streamed or compressed answer has no length to tell.
+    const sent = Number(reply.getHeader('content-length'))
+    extraMessage += `[req ${Number(req.headers['content-length']) || 0}${sent > 0 ? ` res ${sent}` : ''} bytes]`
   }
 
   log[levelOf(reply.statusCode)](`${req.method} ${withoutQuery(req.url)} ${reply.statusCode} ${extraMessage}`.trim())

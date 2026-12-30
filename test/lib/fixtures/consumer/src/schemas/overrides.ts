@@ -14,6 +14,15 @@ export const onlyIdSchema = {
   }
 }
 
+// A project that has tenants on schemas alone: a list shorter than the framework's.
+export const tenantBodySchema = {
+  $id: 'tenantBodySchema',
+  properties: {
+    strategy: { enum: ['schema'] },
+    region: { type: ['string', 'null'] }
+  }
+}
+
 export const consumerOwnSchema = {
   $id: 'consumerOwnSchema',
   type: 'object',

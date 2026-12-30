@@ -36,7 +36,7 @@ Every suite runs in **its own mocha process**: they own singletons (`global.conf
 
 `test:lib` runs with `AUTH_MODE=BEARER` set by the script, not by the specs: most of them present
 a session in the `Authorization` header, which cookie mode (the default) refuses, and one of them
-imports `index.ts`, whose `dotenv.config()` loads the developer's `.env` into the process. A mode
+imports `index.ts`, whose `loadEnvFile()` loads the developer's `.env` into the process. A mode
 left to the environment would make the result depend on whose machine it ran on. The cookie mode
 is covered by `test/lib/authChannels.spec.ts`, which sets it for itself and restores it after.
 

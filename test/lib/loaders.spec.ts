@@ -81,6 +81,31 @@ describe('loaders · what a consuming project may override (T-9.5)', () => {
     expect(added.filter((s) => s.$id === 'onlyIdSchema').length).toBe(1)
   })
 
+  it('takes a list the consumer writes as the list, and leaves the exports of both as they are', async () => {
+    const added: any[] = []
+    await loaderSchemas.apply({ addSchema: (s: any) => added.push(s) })
+    const merged = added.find((s) => s.$id === 'tenantBodySchema')
+    const own: any = await import('./fixtures/consumer/src/schemas/overrides.js')
+    const core: any = await import('../../lib/schemas/tenant.js')
+
+    // Joined by position with the framework's, the second value would come back.
+    expect(merged.properties.strategy).toEqual({ type: 'string', enum: ['schema'] })
+    expect(merged.properties.region).toEqual({ type: ['string', 'null'] })
+    // What the consumer does not mention holds, the union of `required` included.
+    expect(merged.properties.slug).toEqual(core.tenantBodySchema.properties.slug)
+    expect(merged.required).toEqual(core.tenantBodySchema.required)
+    // An answer is written in the order of its schema: the consumer's fields come first.
+    expect(Object.keys(merged.properties).slice(0, 3)).toEqual(['strategy', 'region', 'name'])
+
+    // A project reads its own export too, and a second server in the process loads both again.
+    expect(own.tenantBodySchema).toEqual({
+      $id: 'tenantBodySchema',
+      properties: { strategy: { enum: ['schema'] }, region: { type: ['string', 'null'] } }
+    })
+    expect(core.tenantBodySchema.properties.strategy.enum).toEqual(['schema', 'container'])
+    expect(core.tenantBodySchema.properties.region).toBeUndefined()
+  })
+
   it('adds the consumer hooks to the framework ones instead of replacing them', async () => {
     const added: Array<[string, unknown]> = []
     await loaderHooks.apply({ addHook: (name: string, fn: unknown) => added.push([name, fn]) })

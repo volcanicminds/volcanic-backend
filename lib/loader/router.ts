@@ -2,13 +2,12 @@
 import yn from '../util/yn.js'
 import type { Role, Route, ConfiguredRoute, RouteConfig } from '../../types/global.js'
 import { FastifyReply, FastifyRequest } from 'fastify'
-import { normalizePatterns } from '../util/path.js'
+import { filesOf, normalizePatterns } from '../util/path.js'
 import { normalizeRouteCache, buildCacheHooks, cacheEnabled } from '../util/cache.js'
 import { isSystemRoleCode, SHARED_CAPABILITIES, SYSTEM_CAPABILITIES, SYSTEM_PREFIX } from './roles.js'
 import { isTenancyEnabled } from '../util/tenancy.js'
 import { problemIn, relative } from './problems.js'
 import { whileHandling } from './tenant.js'
-import { globSync } from 'glob'
 import { existsSync } from 'node:fs'
 import path from 'path'
 import { fileURLToPath, pathToFileURL } from 'url'
@@ -383,7 +382,7 @@ async function load(problems: string[]): Promise<ConfiguredRoute[]> {
     // The first pattern is the framework's own `lib/api`, the second the project's `src/api`.
     const framework = position === 0
     if (log.t) log.trace('Looking for ' + pattern)
-    const files = globSync(pattern, { windowsPathsNoEscape: true })
+    const files = filesOf(pattern)
 
     for (const f of files) {
       if (f.endsWith('.d.ts')) continue

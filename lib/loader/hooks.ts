@@ -1,8 +1,7 @@
 /* eslint-disable @typescript-eslint/no-unsafe-function-type */
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { normalizePatterns } from '../util/path.js'
+import { filesOf, normalizePatterns } from '../util/path.js'
 import { problemIn } from './problems.js'
-import { globSync } from 'glob'
 import path from 'path'
 
 /** Every hook Fastify has: a file of `src/hooks` is named after one. */
@@ -33,7 +32,7 @@ export async function apply(server: any): Promise<string[]> {
 
   for (const pattern of patterns) {
     if (log.t) log.trace('Looking for ' + pattern)
-    const files = globSync(pattern, { windowsPathsNoEscape: true })
+    const files = filesOf(pattern)
 
     for (const f of files) {
       if (f.endsWith('.d.ts')) continue

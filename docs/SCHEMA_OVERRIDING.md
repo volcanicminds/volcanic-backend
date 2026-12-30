@@ -10,9 +10,14 @@ The Schema Loader (`lib/loader/schemas.ts`) follows a specific loading order:
 
 1.  **Load Base Schemas**: Loads schemas from the framework's internal `lib/schemas` directory.
 2.  **Load Custom Schemas**: Loads schemas from your application's `src/schemas` directory.
-3.  **Deep Merge**: If a Custom Schema shares the same `$id` as a Base Schema, the framework performs a **Smart Deep Merge** using `lodash.defaultsDeep`.
+3.  **Deep Merge**: If a Custom Schema shares the same `$id` as a Base Schema, the framework merges the two.
 
-**Rule:** Your custom schema properties take precedence or are added to the base definition.
+The rules of the merge:
+
+- what your schema declares wins, and what it leaves out is taken from the base; objects are merged at every depth;
+- a list you write (`enum`, `type`, `anyOf`) is the list: `enum: ['schema']` over `['schema', 'container']` accepts `schema` alone;
+- `required` is the exception, the union of the two lists: an override adds a required field and never removes one;
+- your fields come first in the merged schema, so they come first in an answer written with it.
 
 ## Step-by-Step Example: Extending Login Response
 
@@ -100,4 +105,4 @@ When the server starts, it merges the two definitions. The effective schema used
 
 1.  **Keep IDs Unique**: Unless you intend to override, ensure your custom schemas have unique `$id`s.
 2.  **Avoid `additionalProperties: true`**: While it allows any data to pass through, it disables Fastify's serialization optimizations and weakens API contracts. Always define your fields explicitly in the override.
-3.  **Check Required Fields**: The merge logic attempts to merge `required` arrays. If you add a new field that must be present, add it to the `required` array in your custom schema.
+3.  **Check Required Fields**: If you add a new field that must be present, add it to the `required` array in your custom schema.

@@ -192,7 +192,7 @@ where it is used without passing through the configuration at all.
 | `ACCESS_LOG_CONTROL_RETENTION_DAYS` | `180` | days a platform row of the access log is kept | `accessLog.controlRetentionDays`, same rule |
 | `ACCOUNT_CREATION_ALLOWED` | `invite,approval,open` | the modes a tenant may choose from, when neither the platform nor the tenant's registry row says otherwise | `accountCreation.allowed`; a configured value replaces it |
 | `ACCOUNT_CREATION_DEFAULT` | `invite` | the mode that applies until a tenant's administrator chooses; must be among the allowed ones, or the boot is refused | `accountCreation.default`, same rule |
-| `ADMIN_EMAIL` | none | read at boot, never at request time: creates a system user with `system:admin` when no row has the address, and promotes an existing one only while no superuser that can sign in exists | no key |
+| `ADMIN_EMAIL` | none | read at boot, never at request time: creates a system user with `system:admin` when no row has the address, and promotes an existing one only while no superuser that can sign in exists; a value that is not an address stops the boot | no key |
 | `DESTRUCTION_TOKEN_TTL` | `600` | seconds a destruction request stays valid | no key |
 | `TENANT_DRAIN_TIMEOUT` | `30` | seconds the requests already on a container are waited for before the export of a destruction or of a move, 0 to 3600; past them the operation answers 409 `TENANT_BUSY` and the tenant returns to its status (API_V5 §6.6) | no key |
 | `IMPERSONATION_TTL` | `1800` | seconds an impersonation token lasts; hard maximum 14400 | `impersonation_ttl` |

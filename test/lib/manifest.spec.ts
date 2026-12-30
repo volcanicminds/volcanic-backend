@@ -245,6 +245,38 @@ describe('manifest · fields, and what never leaves the server (T-9.5)', () => {
     expect(fieldOf(m, 'name', 'things').readOnly).toBeFalsy()
   })
 
+  describe('a field only one of the two forms writes', () => {
+    const things = (create: any, edit: any, path = '/things/:id') =>
+      buildManifest({
+        routes: [
+          route({ method: 'GET', path: '/things/:id', doc: { response: { 200: { $ref: 'thingRow#' } } } }),
+          route({ method: 'POST', path: '/things', doc: create && { body: { $id: 'c', type: 'object', properties: create } } }),
+          route({ method: 'PUT', path, doc: edit && { body: { $id: 'e', type: 'object', properties: edit } } })
+        ] as any,
+        schemas: { thingRow: { $id: 'thingRow', type: 'object', properties: { id: text, name: text, slug: text, note: text, version: text } } },
+        options: {}
+      })
+    const text = { type: 'string' }
+
+    it('names the form of a field one body takes and the other refuses', () => {
+      const m = things({ name: text, slug: text, secret: text }, { name: text, note: text, version: { type: 'integer', readOnly: true } })
+      expect(fieldOf(m, 'slug', 'things').form).toEqual({ visibleOn: 'create' })
+      expect(fieldOf(m, 'secret', 'things').form).toEqual({ visibleOn: 'create' })
+      expect(fieldOf(m, 'note', 'things').form).toEqual({ visibleOn: 'edit' })
+      // In both bodies, in neither, and sent back as it was read: no form to name.
+      for (const name of ['name', 'id', 'version']) expect(fieldOf(m, name, 'things').form).toBeUndefined()
+    })
+
+    it('reads the singleton update as the edit form', () => {
+      expect(fieldOf(things({ name: text, slug: text }, { name: text }, '/things'), 'slug', 'things').form).toEqual({ visibleOn: 'create' })
+    })
+
+    it('says nothing when a body has no schema to compare with', () => {
+      expect(fieldOf(things({ name: text, slug: text }, undefined), 'slug', 'things').form).toBeUndefined()
+      expect(fieldOf(things(undefined, { note: text }), 'note', 'things').form).toBeUndefined()
+    })
+  })
+
   it('honours a caller who redefines what counts as sensitive', () => {
     // A consuming project has its own secrets, and the alternative to this option is forking
     // the generator.

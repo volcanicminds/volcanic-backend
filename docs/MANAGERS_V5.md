@@ -87,6 +87,11 @@ major version and the migration is documented, not emulated.
    context **throws**.
 6. **Sensitive fields never leave a manager.** Password verification happens inside
    `retrieveUserByPassword`; the hash is not returned to the caller under any circumstance.
+7. **A row says what the core reads of it.** `UserRecord`, `SystemUserRecord` and `TokenRecord`,
+   exported by the package, require `id`, `externalId`, `roles` (codes) and `blocked`, with `email` for
+   the two kinds of person, `confirmed` for an account and `name` for a token; the other fields the core
+   reads are optional, and a row may hold more. A manager that leaves out a required one does not
+   compile. The rows of a `findQuery` are partial, because `_fields` narrows them.
 
 ---
 
@@ -97,31 +102,31 @@ Operates on the `user` table, in the **application data** container.
 ```ts
 export interface UserManagement {
   isImplemented(): boolean
-  isValidUser(data: unknown): boolean
+  isValidUser(data: UserRecord | null | undefined): boolean
   /** Whether the password is older than `PASSWORD_EXPIRATION_DAYS`. Reads the row, asks nothing. */
-  isPasswordToBeChanged(user: User): boolean
+  isPasswordToBeChanged(user: UserRecord | null | undefined): boolean
 
   // `created`, when given, runs in the transaction that inserts the user, with that transaction as
   // its handle: a throw undoes both. Not run when the address is taken (EMAIL_ALREADY_REGISTERED).
   // Without a password the account gets a random secret nobody knows. A taken username throws
   // USERNAME_ALREADY_REGISTERED; with `usernameOptional` the account is created without one.
-  createUser(ctx: DataHandle, data: NewUser, created?: (tx: DataHandle, user: User) => Promise<void>): Promise<User>
+  createUser(ctx: DataHandle, data: NewUser, created?: (tx: DataHandle, user: UserRecord) => Promise<void>): Promise<UserRecord>
   // An address or a username another account holds throws as on a creation. `version` is a condition:
   // a row that has another one throws VERSION_CONFLICT, and null still means that nobody has `id`.
-  updateUserById(ctx: DataHandle, id: string, data: Partial<User>): Promise<User | null>
+  updateUserById(ctx: DataHandle, id: string, data: Record<string, unknown>): Promise<UserRecord | null>
   deleteUser(ctx: DataHandle, id: string): Promise<boolean>            // soft delete: sets deleted_at
   /** Invalidates every token of the user, and a pending reset code. Null when nobody has `id`, or when
    *  `from` is given and is not the identifier of the row any more. */
   resetExternalId(ctx: DataHandle, id: string, options?: { from?: string | null }): Promise<string | null>
 
-  retrieveUserById(ctx: DataHandle, id: string): Promise<User | null>
-  retrieveUserByExternalId(ctx: DataHandle, externalId: string): Promise<User | null>
-  retrieveUserByEmail(ctx: DataHandle, email: string): Promise<User | null>
-  retrieveUserByUsername(ctx: DataHandle, username: string): Promise<User | null>
-  retrieveUserByResetPasswordToken(ctx: DataHandle, token: string): Promise<User | null>
-  retrieveUserByConfirmationToken(ctx: DataHandle, token: string): Promise<User | null>
+  retrieveUserById(ctx: DataHandle, id: string): Promise<UserRecord | null>
+  retrieveUserByExternalId(ctx: DataHandle, externalId: string): Promise<UserRecord | null>
+  retrieveUserByEmail(ctx: DataHandle, email: string): Promise<UserRecord | null>
+  retrieveUserByUsername(ctx: DataHandle, username: string): Promise<UserRecord | null>
+  retrieveUserByResetPasswordToken(ctx: DataHandle, token: string): Promise<UserRecord | null>
+  retrieveUserByConfirmationToken(ctx: DataHandle, token: string): Promise<UserRecord | null>
   /** Constant-time comparison, also for an email that does not exist. */
-  retrieveUserByPassword(ctx: DataHandle, email: string, password: string): Promise<User | null>
+  retrieveUserByPassword(ctx: DataHandle, email: string, password: string): Promise<UserRecord | null>
 
   changePassword(ctx: DataHandle, email: string, password: string, oldPassword: string): Promise<boolean>
   /** With `spaced`, null while the token before is younger than a minute: it stays good. */
@@ -129,8 +134,8 @@ export interface UserManagement {
   // The tokens that travel by mail are stored as SHA-256: createUser and forgotPassword return the
   // clear one, once. With `token`, these two spend it in the same UPDATE, and false means that
   // another request spent it first.
-  resetPassword(ctx: DataHandle, user: User, password: string, token?: string): Promise<boolean>
-  userConfirmation(ctx: DataHandle, user: User, token?: string): Promise<boolean>
+  resetPassword(ctx: DataHandle, user: { id: string }, password: string, token?: string): Promise<boolean>
+  userConfirmation(ctx: DataHandle, user: { id: string }, token?: string): Promise<boolean>
   /** Another confirmation token for an account that waits for one, or null; one a minute at the most. */
   renewConfirmationToken(ctx: DataHandle, email: string, ttlSeconds?: number): Promise<string | null>
 
@@ -144,7 +149,7 @@ export interface UserManagement {
   within?<H extends DataHandle, T>(ctx: H, change: (tx: H) => Promise<T>): Promise<T>
 
   countQuery(ctx: DataHandle, data: VQuery): Promise<number>
-  findQuery(ctx: DataHandle, data: VQuery): Promise<VFindResult<User>>
+  findQuery(ctx: DataHandle, data: VQuery): Promise<VFindResult<Partial<UserRecord>>>
 
   /** The secret of a setup, encrypted, until `expiresAt`; `saveMfaSecret` and `disableMfa` close it. */
   saveMfaEnrolment(ctx: DataHandle, userId: string, secret: string, expiresAt: Date): Promise<boolean>
@@ -219,25 +224,25 @@ without one.
 ```ts
 export interface TokenManagement {
   isImplemented(): boolean
-  isValidToken(data: unknown): boolean
+  isValidToken(data: TokenRecord | null | undefined): boolean
 
-  createToken(ctx: DataHandle, data: NewToken): Promise<Token>
-  updateTokenById(ctx: DataHandle, id: string, data: Partial<Token>): Promise<Token | null>
+  createToken(ctx: DataHandle, data: NewToken): Promise<TokenRecord>
+  updateTokenById(ctx: DataHandle, id: string, data: Record<string, unknown>): Promise<TokenRecord | null>
   removeTokenById(ctx: DataHandle, id: string): Promise<boolean>
   resetExternalId(ctx: DataHandle, id: string): Promise<string>
   /** Keeps the hash of the code and its end on the row, in place of any code before it. */
   setPairingCode(ctx: DataHandle, id: string, code: string, expiresAt: Date): Promise<void>
   /** Spends a live code of a live token and returns the row of that token, or null. */
-  claimPairingCode(ctx: DataHandle, code: string): Promise<Token | null>
+  claimPairingCode(ctx: DataHandle, code: string): Promise<TokenRecord | null>
 
-  retrieveTokenById(ctx: DataHandle, id: string): Promise<Token | null>
-  retrieveTokenByExternalId(ctx: DataHandle, externalId: string): Promise<Token | null>
+  retrieveTokenById(ctx: DataHandle, id: string): Promise<TokenRecord | null>
+  retrieveTokenByExternalId(ctx: DataHandle, externalId: string): Promise<TokenRecord | null>
 
   blockTokenById(ctx: DataHandle, id: string, reason: string): Promise<boolean>
   unblockTokenById(ctx: DataHandle, id: string): Promise<boolean>
 
   countQuery(ctx: DataHandle, data: VQuery): Promise<number>
-  findQuery(ctx: DataHandle, data: VQuery): Promise<VFindResult<Token>>
+  findQuery(ctx: DataHandle, data: VQuery): Promise<VFindResult<Partial<TokenRecord>>>
 }
 ```
 
@@ -314,13 +319,13 @@ self-registration.
 ```ts
 export interface SystemUserManagement {
   isImplemented(): boolean
-  createSystemUser(ctx: ControlHandle, data: NewSystemUser): Promise<SystemUser>
-  updateSystemUserById(ctx: ControlHandle, id: string, data: Partial<SystemUser>): Promise<SystemUser | null>
+  createSystemUser(ctx: ControlHandle, data: NewSystemUser): Promise<SystemUserRecord>
+  updateSystemUserById(ctx: ControlHandle, id: string, data: Record<string, unknown>): Promise<SystemUserRecord | null>
   deleteSystemUser(ctx: ControlHandle, id: string): Promise<boolean>
-  retrieveSystemUserById(ctx: ControlHandle, id: string): Promise<SystemUser | null>
-  retrieveSystemUserByEmail(ctx: ControlHandle, email: string): Promise<SystemUser | null>
-  retrieveSystemUserByExternalId(ctx: ControlHandle, externalId: string): Promise<SystemUser | null>
-  retrieveSystemUserByPassword(ctx: ControlHandle, email: string, password: string): Promise<SystemUser | null>
+  retrieveSystemUserById(ctx: ControlHandle, id: string): Promise<SystemUserRecord | null>
+  retrieveSystemUserByEmail(ctx: ControlHandle, email: string): Promise<SystemUserRecord | null>
+  retrieveSystemUserByExternalId(ctx: ControlHandle, externalId: string): Promise<SystemUserRecord | null>
+  retrieveSystemUserByPassword(ctx: ControlHandle, email: string, password: string): Promise<SystemUserRecord | null>
   blockSystemUserById(ctx: ControlHandle, id: string, reason: string): Promise<boolean>
   unblockSystemUserById(ctx: ControlHandle, id: string): Promise<boolean>
   /** As `UserManagement.resetExternalId`. */
@@ -330,7 +335,7 @@ export interface SystemUserManagement {
   /** Runs `change` in one transaction. Optional: left out where there is none to offer. */
   within?<T>(ctx: ControlHandle, change: (tx: ControlHandle) => Promise<T>): Promise<T>
   countQuery(ctx: ControlHandle, data: VQuery): Promise<number>
-  findQuery(ctx: ControlHandle, data: VQuery): Promise<VFindResult<SystemUser>>
+  findQuery(ctx: ControlHandle, data: VQuery): Promise<VFindResult<Partial<SystemUserRecord>>>
   // The second factor, as in UserManagement: `saveMfaEnrolment`, `retrieveMfaEnrolment`,
   // `saveMfaSecret`, `retrieveMfaSecret`, `enableMfa`, `disableMfa` and `recordMfaCounter`.
 }
@@ -977,3 +982,61 @@ as a literal, never as a `LIKE` pattern: `_` is a legal character of a source na
 of `LIKE`. It keeps the two scopes apart, so an id of one table never reads the marks of the other.
 **Without this manager** `/notices` and `/system/notices` answer 404: a notice that pops up at
 every login is noise, not a notice.
+
+---
+
+## 20. `ImpersonationManagement` (new in v5)
+
+The record of an operator acting as a user of a tenant (docs/AUTHORIZATION_V5.md §6), on the control
+plane.
+
+```ts
+export interface ImpersonationManagement {
+  isImplemented(): boolean
+  /** Written before any token is issued. */
+  openImpersonation(ctx: ControlHandle, data: Omit<Impersonation, 'id' | 'createdAt' | 'revokedAt'>): Promise<Impersonation>
+  /** Null for a record that is missing, revoked or past `expiresAt`. */
+  getImpersonation(ctx: ControlHandle, id: string): Promise<Impersonation | null>
+  /** Whether this call revoked it; false, and no error, for one already revoked. */
+  revokeImpersonation(ctx: ControlHandle, id: string): Promise<boolean>
+  findQuery(ctx: ControlHandle, data: VQuery): Promise<VFindResult<Impersonation>>
+}
+```
+
+The core asks `getImpersonation` at every request that carries an impersonation token and refuses the
+request on null: it does not look at `revokedAt` nor at `expiresAt`, so a manager that answers a record
+past its end keeps the session open, and one that answers from a cache keeps it open after the
+revocation.
+
+---
+
+## 21. `DestructionManagement` (new in v5)
+
+The request that has to exist before a tenant's data is dropped (docs/API_V5.md §6.2), on the
+control plane. The token and the emailed code are stored as hashes only.
+
+```ts
+export interface DestructionManagement {
+  isImplemented(): boolean
+  openRequest(ctx: ControlHandle, data: {
+    tenantId: string
+    systemUserId: string
+    token: string
+    code?: string                      // the emailed factor of an operator without TOTP
+    preview: Record<string, unknown>
+    expiresAt: Date | string
+  }): Promise<DestructionRequest>
+  /** Null for an unknown, an expired and a spent request alike. */
+  findLiveRequest(ctx: ControlHandle, tenantId: string, token: string): Promise<DestructionRequest | null>
+  /** Spends an attempt before the factor is checked; `ok` is false when none was left. */
+  spendAttempt(ctx: ControlHandle, id: string, input: { token: string; maxAttempts: number }): Promise<{ ok: boolean; remaining: number }>
+  /** Checks the emailed code, and spends an attempt before the comparison. */
+  checkCode(ctx: ControlHandle, id: string, input: { token: string; code: string; maxAttempts: number }): Promise<{ ok: boolean; remaining: number }>
+  /** Spends the request and records the export; null when another call spent it first. */
+  consumeRequest(ctx: ControlHandle, id: string, exportRef: string | null): Promise<DestructionRequest | null>
+}
+```
+
+`spendAttempt`, `checkCode` and `consumeRequest` each write in one conditional statement: two calls at
+the same time share neither an attempt nor a request. The container is dropped only after
+`consumeRequest` has answered a row.
