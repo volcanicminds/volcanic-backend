@@ -1,6 +1,6 @@
 # volcanic-backend, piano operativo
 
-Ultimo aggiornamento: 30 dicembre 2026, chiusa la 4.8, fatte la 4.5 e la 4.7 tranne le prove su Postgres;
+Ultimo aggiornamento: 30 dicembre 2026, chiusa la 4.8, fatte la 4.5, la 4.7 e la 4.9 tranne le prove su Postgres e Docker;
 29 dicembre 2026, chiuse la 4.1, la 4.2, la 4.3, la 4.4 e la 4.6; 28 dicembre 2026, fase 4 dalla revisione del codice; 2 dicembre 2026, piano creato.
 
 ## Contesto
@@ -274,16 +274,30 @@ che possiede la tabella.
   - Il manifest dice quale campo sta in un solo modulo, creazione o modifica (`form.visibleOn`).
   - `@fastify/otel` resta alla 0.21: la 1.0 chiede OpenTelemetry SDK 3 e un altro avvio delle tracce.
     `toad-scheduler` resta: al suo posto servirebbero un lettore di cron e i timer, scritti qui.
-- [ ] **4.9 Progetto di esempio (`volcanic-backend-sample`).** L'esempio è il codice da cui parte
+- [~] **4.9 Progetto di esempio (`volcanic-backend-sample`).** L'esempio è il codice da cui parte
   ogni progetto: deve essere sicuro così com'è. Verifica: `npm run check-all` e `npm test` verdi su
   una copia pulita.
-  - [ ] SAMPLE-3 (con TOOLS-7): rotte di ricerca semantica riservate ai ruoli del progetto.
-  - [ ] SAMPLE-4: limite di tentativi attivo sulle rotte di accesso.
-  - [ ] SAMPLE-5: ricerca semantica funzionante per ogni tenant.
-  - [ ] SAMPLE-6: l'immagine di produzione si costruisce e porta le migrazioni del progetto.
-  - [ ] SAMPLE-7: `.env` e database locali fuori dall'immagine.
-  - [ ] SAMPLE-13: un corpo non valido risponde 400.
-  - [ ] SAMPLE-14: rotte dimostrative riservate e nessun contenuto di file nel log.
-  - [ ] SAMPLE-15: collegamento MCP preso da `@volcanicminds/tools/mcp`.
-  - [ ] SAMPLE-21: `.env.example`, istruzioni complete e test eseguibili su una copia pulita.
-  - [ ] PKG-5: dipendenze con vulnerabilità note aggiornate o rimosse.
+  - [x] SAMPLE-3 (con TOOLS-7): rotte di ricerca semantica riservate ai ruoli del progetto.
+  - [x] SAMPLE-4: limite di tentativi attivo sulle rotte di accesso.
+  - [x] SAMPLE-5: ricerca semantica funzionante per ogni tenant.
+  - [x] SAMPLE-6: l'immagine di produzione si costruisce e porta le migrazioni del progetto.
+  - [x] SAMPLE-7: `.env` e database locali fuori dall'immagine.
+  - [x] SAMPLE-13: un corpo non valido risponde 400.
+  - [x] SAMPLE-14: rotte dimostrative riservate e nessun contenuto di file nel log.
+  - [x] SAMPLE-15: collegamento MCP preso da `@volcanicminds/tools/mcp`.
+  - [x] SAMPLE-21: `.env.example`, istruzioni complete e test eseguibili su una copia pulita.
+  - [x] PKG-5: dipendenze con vulnerabilità note aggiornate o rimosse.
+  - [ ] Le due immagini costruite con Docker, e `npm test` con `DATABASE_URL` su Postgres 18 con
+    pgvector.
+  - 30 dicembre 2026: su un clone nuovo, `npm ci`, `npm run check-all` e `npm test` verdi, 47 test in
+    tre suite (un tenant, due tenant, ricerca) su Postgres nel processo; senza `.env` e senza server.
+    `npm audit --omit=dev` dà 0 segnalazioni, quello completo 7 moderate, solo in sviluppo. La cartella
+    che entra nell'immagine, copiata a mano, applica le migrazioni del framework e del progetto e
+    risponde. Nel framework 1.143 test di `test:lib`, 576 di `test:db`, 47 di migrazioni verdi, 53 in
+    attesa di un server.
+  - Un avviso alla partenza nomina le rotte con `rateLimit` quando il plugin è spento: senza, il
+    limite non lo applica nessuno.
+  - Le mail di conferma e di nuova password le manda l'applicazione, dagli hook `global.postAuth` e
+    `global.postForgotPassword`: la risposta non le aspetta, e una mail che fallisce resta nel log.
+  - Lo schema del control plane, se non è `public`, va creato prima del primo avvio: le migrazioni
+    creano quello dei tenant, non questo.

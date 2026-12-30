@@ -459,6 +459,10 @@ async function applyRoutes(server: any, routes: ConfiguredRoute[], problems: str
 
   if (log.t) log.trace(`Apply ${routes.length} routes to server with pid ${process.pid}`)
 
+  // What `@fastify/rate-limit` adds to the server: without it a route's `rateLimit` is read by nobody.
+  const limits = typeof server.rateLimit === 'function'
+  const unlimited: string[] = []
+
   let countRoutes = 0
   for (const route of routes) {
     if (route?.enable) {
@@ -526,12 +530,19 @@ async function applyRoutes(server: any, routes: ConfiguredRoute[], problems: str
       try {
         server.route(routeDef)
         countRoutes++
+        if (rateLimit && !limits) unlimited.push(`${method} ${path}`)
       } catch (e) {
         refuse((e as Error).message)
       }
     }
   }
 
+  if (unlimited.length > 0 && log.w) {
+    log.warn(
+      `The rateLimit plugin is off, and ${unlimited.length} routes declare a limit nobody applies: ${unlimited.join(', ')}. ` +
+        'Take the entry out of config/plugins.ts, or limit these paths in front of the server'
+    )
+  }
   if (log.i) log.info(`Routes loaded: ${countRoutes}`)
 }
 

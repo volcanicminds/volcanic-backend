@@ -893,6 +893,8 @@ rules on top of whatever they say:
   any of them set in `options.limits` wins.
 - `cookie`: disabling it in cookie mode refuses the boot; enable it or set `AUTH_MODE=BEARER`.
 - `rateLimit`: while it is enabled, requests to unknown routes (404) are limited to 30 per 30 seconds.
+  Disabled, no `rateLimit` of a route is applied, the login's included: the boot says so in one warning
+  that names those routes.
 
 ### Raw Body
 

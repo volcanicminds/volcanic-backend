@@ -1,6 +1,6 @@
 //
 // What refuses to start, and what does not: a whole application in a process of its own, read from the
-// project it is run in (fixtures/broken, fixtures/disabled).
+// project it is run in (fixtures/broken, fixtures/disabled, fixtures/unlimited).
 //
 import { expect } from 'expect'
 import os from 'node:os'
@@ -49,6 +49,18 @@ describe('start() · what refuses the boot', () => {
     expect(await app.exit).toEqual([3, null])
     expect(await app.said('refused')).toContain('SOMETIMES')
     expect(app.events()).not.toContain('started')
+  })
+
+  it('names, once, the routes whose limit nobody applies while the plugin is off', async () => {
+    const off = runProject('unlimited', 'start.ts', { LOG_LEVEL: 'warn' })
+    expect(await off.exit).toEqual([0, null])
+    const lines = off.output().split('\n').filter((line) => line.includes('rateLimit plugin is off'))
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toContain('POST /auth/flow/start')
+
+    const on = runProject('unlimited', 'start.ts', { LOG_LEVEL: 'warn', LIMITED: 'true' })
+    expect(await on.exit).toEqual([0, null])
+    expect(on.output()).not.toContain('rateLimit plugin')
   })
 
   it('a manifest dump that fails ends with 1, one that is written with 0', async () => {
