@@ -2,8 +2,11 @@ import type { Table } from 'drizzle-orm'
 import { appTables } from './schema/pg.js'
 import { declaredFields, fieldsDeclaredAnywhere } from './schema/sensitive.js'
 
-/** The credentials of a `user`, protected by name in every table, whether it declares them or not. */
-export const DEFAULT_SENSITIVE_FIELDS: readonly string[] = declaredFields(appTables('public').user)
+/**
+ * The credentials of a `user`, protected by name in every table, whether it declares them or not.
+ * `confirmationToken` is no column: a created account is answered with the token it is mailed, in clear.
+ */
+export const DEFAULT_SENSITIVE_FIELDS: readonly string[] = [...declaredFields(appTables('public').user), 'confirmationToken']
 
 /**
  * The fields of `table` that never leave the data layer: the default ones, those the table

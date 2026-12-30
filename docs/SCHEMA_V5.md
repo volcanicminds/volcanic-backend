@@ -542,7 +542,8 @@ themselves in `lib/database/schema/pg.ts`:
 The declaration has three readers, and none of them keeps a list of its own:
 
 - the query layer never selects these fields, and refuses them in a filter, a sort or `_fields`;
-- the change tracker never writes their values to `change_log`, nested objects included;
+- the change tracker never writes their values to `change_log`, nested objects included, nor the
+  clear `confirmationToken` a created account is answered with, which is no column;
 - the scrub of a tenant's package has to know what to do with each one (emptied, or its rows
   deleted), and fails on a field nobody gave it a treatment for.
 

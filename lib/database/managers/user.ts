@@ -185,7 +185,8 @@ export function createUserManager(): UserManagement {
    * One more token for the account `id`, beside those still good, while `waiting` holds for it. The row
    * is locked, so of two requests together the second sees the token of the first. With `spaced` null,
    * and nothing written, while the last one is less than a minute old or the ceiling is reached;
-   * without it a token is always made, in place of the oldest past the ceiling.
+   * without it a token is always made, in place of the oldest past the ceiling. `waiting` compares the
+   * address too: the one the caller mails may have left the account since it was looked up.
    */
   const mintMailed = async (
     ctx: unknown,
@@ -439,7 +440,7 @@ export function createUserManager(): UserManagement {
       if (!found) return null
       return await mintMailed(ctx, 'forgotPassword', found.id, 'resetPasswordTokens', ttlSeconds, {
         spaced,
-        waiting: (user) => eq(column(user, 'blocked'), false as never)
+        waiting: (user) => and(hasEmail(column(user, 'email'), email), eq(column(user, 'blocked'), false as never))
       })
     },
 
@@ -449,7 +450,12 @@ export function createUserManager(): UserManagement {
       return await mintMailed(ctx, 'renewConfirmationToken', found.id, 'confirmationTokens', ttlSeconds, {
         spaced: true,
         waiting: (user) =>
-          and(eq(column(user, 'confirmed'), false as never), eq(column(user, 'blocked'), false as never), isNull(column(user, 'deletedAt')))
+          and(
+            hasEmail(column(user, 'email'), email),
+            eq(column(user, 'confirmed'), false as never),
+            eq(column(user, 'blocked'), false as never),
+            isNull(column(user, 'deletedAt'))
+          )
       })
     },
 

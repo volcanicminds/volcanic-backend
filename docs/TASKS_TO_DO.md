@@ -347,3 +347,7 @@ che possiede la tabella.
   - 30 dicembre 2026: su Postgres 18.6 verdi 769 test di `test:db` (1 in attesa), 1.145 di `test:lib`,
     73 di migrazioni, 4 sul numero di query e 126 a più tenant; 48 dell'esempio. Con un solo link per
     volta, tre test falliscono.
+  - 30 dicembre 2026, due difetti della stessa modifica corretti: il token di conferma in chiaro di un
+    account creato finiva nel registro delle modifiche, se il progetto traccia `POST /users`; un link
+    chiesto mentre l'indirizzo cambiava restava valido per chi riceveva la posta al vecchio. Un test
+    per ciascuno, che fallisce senza la correzione.

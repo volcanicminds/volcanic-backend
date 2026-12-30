@@ -13,6 +13,8 @@ import { DEFAULT_SENSITIVE_FIELDS, sensitiveFieldsOf } from '../../lib/database/
 import { scrubPlan } from '../../lib/database/containers/scrub.js'
 import { parseQuery } from '../../lib/database/query/index.js'
 import { createTrackingManager } from '../../lib/database/managers/tracking.js'
+import { createUserManager } from '../../lib/database/managers/user.js'
+import { track } from '../../lib/util/tracker.js'
 import { migratedPglite, type Migrated } from './fixtures/migrated.js'
 
 const customer = () =>
@@ -88,6 +90,36 @@ describe('database/sensitive · one list of what is secret', () => {
       expect(await fields('Token')).not.toContain('taxCode')
       for (const entity of ['customer', undefined]) {
         expect(await fields(entity)).toEqual(expect.arrayContaining(['taxCode', 'password', 'pairingCodeHash', 'secretEnc']))
+      }
+    })
+
+    it('keeps the secrets of a created account out of the entry, the token it is mailed included', async () => {
+      const globals = global as any
+      const kept = [globals.tracking, globals.log]
+      globals.tracking = { 'POST::/users': { enable: true, method: 'POST', path: '/users', entity: 'user', primaryKey: 'id' } }
+      globals.log = {}
+      try {
+        const created: any = await createUserManager().createUser(db.control as any, { email: 'new@acme.test', password: 'Password-123!' } as any)
+        expect(created.confirmationToken).toEqual(expect.any(String))
+
+        const added: any[] = []
+        const trackingManager = { ...createTrackingManager(), addChange: async (_ctx: unknown, change: any) => added.push(change) }
+        const req: any = {
+          method: 'POST',
+          url: '/users',
+          routeOptions: { config: {} },
+          parameters: () => ({}),
+          server: { trackingManager },
+          control: db.control
+        }
+        await track(req, { statusCode: 200 } as any, created)
+
+        expect(added).toHaveLength(1)
+        expect(added[0].contents).toContainEqual({ key: 'email', new: 'new@acme.test' })
+        const written = JSON.stringify(added[0])
+        for (const secret of [created.confirmationToken, created.confirmationTokens[0], created.password]) expect(written).not.toContain(secret)
+      } finally {
+        ;[globals.tracking, globals.log] = kept
       }
     })
   })

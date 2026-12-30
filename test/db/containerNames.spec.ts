@@ -46,7 +46,8 @@ describe('containers · the names a container may not take (§6)', function () {
 })
 
 describe('containers · the environment of pg_dump and psql (§6.4)', () => {
-  const saved = { ...process.env }
+  // Read before each test: a file loaded after this one may set a name of its own.
+  let saved: NodeJS.ProcessEnv
   const planted: Record<string, string> = {
     JWT_SECRET: 'planted-jwt',
     MFA_DB_SECRET: 'planted-mfa',
@@ -54,7 +55,10 @@ describe('containers · the environment of pg_dump and psql (§6.4)', () => {
     PGSERVICE: 'elsewhere',
     PGSSLMODE: 'verify-full'
   }
-  beforeEach(() => Object.assign(process.env, planted))
+  beforeEach(() => {
+    saved = { ...process.env }
+    Object.assign(process.env, planted)
+  })
   afterEach(() => {
     for (const name of Object.keys(planted)) {
       if (saved[name] === undefined) delete process.env[name]

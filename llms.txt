@@ -2030,7 +2030,8 @@ manifest is for.
 
   A table built by a factory, one per container, calls it inside the factory. On every table,
   declared or not, `DEFAULT_SENSITIVE_FIELDS` applies (`password`, `mfaSecret`, `mfaEnrolment`,
-  `resetPasswordTokens`, `confirmationTokens`). `sensitiveFields` in `QueryOptions` **adds** to the
+  `resetPasswordTokens`, `confirmationTokens`, and `confirmationToken`, the clear token a created
+  account is answered with). `sensitiveFields` in `QueryOptions` **adds** to the
   two and never takes away: an empty list changes nothing.
 - **`extraWhere` is AND-ed last**, after everything the URL asked for and `_logic` included, so no
   expression a client can write reaches around a row-level-security rule.

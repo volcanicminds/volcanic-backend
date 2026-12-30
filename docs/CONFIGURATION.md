@@ -14,7 +14,7 @@ Pass an options object to `start()` to configure the connection and the data-lay
 
 | Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `sensitiveFields` | `string[]` | `['password', 'mfaSecret', 'mfaEnrolment', 'resetPasswordTokens', 'confirmationTokens']` | Sensitive fields blocked from filtering. |
+| `sensitiveFields` | `string[]` | `['password', 'mfaSecret', 'mfaEnrolment', 'resetPasswordTokens', 'confirmationTokens', 'confirmationToken']` | Sensitive fields blocked from filtering. |
 | `cacheTimeout` | `number` | `30000` | Global cache timeout in milliseconds. |
 | `logging` | `boolean` | `true` | Enables global logging. |
 | ... | | | All the other standard TypeORM initialization options. |

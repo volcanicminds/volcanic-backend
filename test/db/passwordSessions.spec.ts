@@ -751,6 +751,24 @@ describe('database/managers · a new password and the sessions of the account', 
       expect(await users.renewConfirmationToken(tenant, 'waits.new@acme.test')).toBeTruthy()
     })
 
+    it('are not minted for an address the account leaves while they are asked for', async () => {
+      const anna = await account('anna@acme.test')
+      const waits: any = await users.createUser(tenant, { email: 'waits@acme.test', password: PASSWORD })
+      // The address changes between the search of the account and the lock on its row.
+      const moving = {
+        ...users,
+        retrieveUserByEmail: async (ctx: any, email: string) => {
+          const found: any = await users.retrieveUserByEmail(ctx, email)
+          await users.updateUserById(tenant, found.id, { email: `new.${email}` } as any)
+          return found
+        }
+      }
+      expect(await moving.forgotPassword(tenant, 'anna@acme.test', 600)).toBeNull()
+      expect(await moving.renewConfirmationToken(tenant, 'waits@acme.test', 7200)).toBeNull()
+      expect((await row(anna.id)).resetPasswordTokens).toEqual([])
+      expect((await row(waits.id)).confirmationTokens).toEqual([])
+    })
+
     it('reset nothing after a new identifier, which leaves the confirmation of an address alone', async () => {
       await serve('BEARER')
       const anna = await account('anna@acme.test')
