@@ -1037,6 +1037,20 @@ export interface TrackingManagement {
    */
   sensitiveFields(ctx: DataHandle, entityName?: string): Promise<string[]>
   addChange(ctx: DataHandle, change: NewChange): Promise<any>
+  /** The recorded changes a Magic Query asks for, each with the name of its author. */
+  findQuery(ctx: DataHandle, query: VQuery): Promise<VFindResult<ChangeRecord>>
+  countQuery(ctx: DataHandle, query: VQuery): Promise<number>
+}
+
+/** A row of the change log as it is read. */
+export interface ChangeRecord extends NewChange {
+  id: string
+  createdAt: Date
+  /**
+   * The email of the user or the name of the integration token that wrote, read when the log is:
+   * `null` when nobody was authenticated or the account is no longer in the container.
+   */
+  actor: string | null
 }
 
 /** What the tracker asks to be recorded. Append-only: a change is never updated. */

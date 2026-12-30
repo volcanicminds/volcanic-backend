@@ -362,6 +362,9 @@ export interface TrackingManagement {
   /** The fields of an entity whose values never enter the trail; without a name, those of every table. */
   sensitiveFields(ctx: DataHandle, entityName?: string): Promise<string[]>
   addChange(ctx: DataHandle, change: NewChange): Promise<Change>
+  /** The trail read back, with `actor`: the email or the token's name of who wrote. */
+  findQuery(ctx: DataHandle, query: VQuery): Promise<VFindResult<ChangeRecord>>
+  countQuery(ctx: DataHandle, query: VQuery): Promise<number>
 }
 ```
 

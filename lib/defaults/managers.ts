@@ -70,7 +70,7 @@ const TOKEN_METHODS = [
   'countQuery', 'findQuery'
 ] as const
 
-const TRACKING_METHODS = ['retrieveBy', 'sensitiveFields', 'addChange'] as const
+const TRACKING_METHODS = ['retrieveBy', 'sensitiveFields', 'addChange', 'findQuery', 'countQuery'] as const
 
 const TENANT_METHODS = [
   'listTenants', 'listActiveTenants', 'getTenant', 'getTenantBySlug', 'createTenant', 'updateTenant',

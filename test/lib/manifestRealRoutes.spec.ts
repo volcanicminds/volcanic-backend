@@ -17,10 +17,11 @@ import * as commonSchemas from '../../lib/schemas/common.js'
 import * as systemUserSchemas from '../../lib/schemas/systemUser.js'
 import * as tenantSchemas from '../../lib/schemas/tenant.js'
 import * as accessLogSchemas from '../../lib/schemas/accessLog.js'
+import * as changeLogSchemas from '../../lib/schemas/changeLog.js'
 import * as userSchemas from '../../lib/schemas/user.js'
 
 const SCHEMAS: Record<string, any> = {}
-for (const mod of [commonSchemas, systemUserSchemas, tenantSchemas, accessLogSchemas, userSchemas]) {
+for (const mod of [commonSchemas, systemUserSchemas, tenantSchemas, accessLogSchemas, changeLogSchemas, userSchemas]) {
   for (const value of Object.values(mod) as any[]) {
     if (value && typeof value === 'object' && value.$id) SCHEMAS[value.$id] = value
   }
@@ -199,6 +200,16 @@ describe('manifest · the framework own routes, through the loader', () => {
       expect(log.capabilities[0].roles).toEqual(['admin'])
       expect(control(routes).resources.find((r: any) => r.name === 'accessLog')).toBeUndefined()
     })
+  })
+
+  it('the change log is a read-only resource of the tenant plane, with who and when', async () => {
+    const routes = await routesOf('change-log')
+    const tenant = buildManifest({ routes, schemas: SCHEMAS, options: { plane: 'tenant', splitPlanes: true } })
+    const log = tenant.resources.find((r: any) => r.name === 'changeLog') as any
+    expect(log.capabilities.map((c: any) => `${c.kind} ${c.method} ${c.path}`)).toEqual(['list GET /change-log'])
+    const types = Object.fromEntries(log.fields.map((f: any) => [f.name, f.type]))
+    expect(types).toMatchObject({ createdAt: 'datetime', actor: 'string', status: 'enum', contents: 'json' })
+    expect(control(routes).resources.find((r: any) => r.name === 'changeLog')).toBeUndefined()
   })
 
   describe('the notices stay out of both manifests: the console draws them on a page of its own', () => {

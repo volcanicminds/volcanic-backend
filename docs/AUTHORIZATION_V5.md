@@ -109,6 +109,10 @@ either plane. A credential that holds it and is not a person, as an integration 
 with 403 by the notice routes: a notice has a reader. Every other control capability is refused on a tenant route
 at boot (`SHARED_CAPABILITIES`, `lib/loader/roles.ts`).
 
+`change-log` gates `GET /change-log` on the tenant plane alone: the control plane has no such route.
+A row carries the old and the new values of any tracked entity, so grant it only to a role that may
+read all of them (docs/API_V5.md §4).
+
 The control catalogue is **new and reserved**:
 
 | Capability | Grants | Framework routes |

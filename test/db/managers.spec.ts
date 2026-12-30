@@ -269,6 +269,33 @@ describe('database/managers (T-2.5)', () => {
       expect(await ids(db.schemas.control)).not.toContain(written.id)
     })
 
+    it('reads the changes back with who wrote them, by name', async () => {
+      const user: any = await users.createUser(tenant, { email: 'author@acme.test', password: 'Author-pw-12345' })
+      const token: any = await tokens.createToken(tenant, { name: 'importer' })
+      const entityName = 'readBack'
+      const change = (entityId: string, by: object) =>
+        tracking.addChange(tenant, { status: 'update', entityName, entityId, contents: [{ key: 'price', new: 1 }], ...by })
+      await change('1', { userId: user.id })
+      await change('2', { tokenId: token.id })
+      await change('3', {})
+      await change('4', { userId: 'purged' })
+
+      const read = async (query: object = {}) =>
+        (await tracking.findQuery(tenant, { 'entityName:eq': entityName, _sort: 'entityId', ...query } as never)).records as any[]
+      const all = await read()
+      expect(all.map((row) => row.actor)).toEqual(['author@acme.test', 'importer', null, null])
+      expect(all[0]).toMatchObject({ userId: user.id, status: 'update', contents: [{ key: 'price', new: 1 }] })
+      expect(all[0].createdAt).toBeInstanceOf(Date)
+      expect(await tracking.countQuery(tenant, { 'entityName:eq': entityName } as never)).toBe(4)
+
+      // A removed author keeps the name: the row in the trail is still theirs.
+      await users.deleteUser(tenant, user.id)
+      expect((await read({ 'entityId:eq': '1' }))[0].actor).toBe('author@acme.test')
+
+      // Asked without the ids, the row does not claim that nobody wrote it.
+      expect(await read({ 'entityId:eq': '1', _fields: 'entityName' })).toEqual([{ entityName }])
+    })
+
     // `retrieveBy` is the baseline of the diff, not the audit history: the method has one caller,
     // the tracker, and what the tracker needs is the row as it stands before the request writes
     // to it.

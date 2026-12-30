@@ -16,6 +16,7 @@
 | `/settings/*` | tenant | choices of the tenant's administrator, inside what the platform allows (§2.5) |
 | `/token/*` | tenant | machine credentials inside a tenant |
 | `/governance-log/*` | tenant | what was done to the tenant's integration tokens, read by its administrator (§4) |
+| `/change-log/*` | tenant | what the tracked routes changed, by whom and when (§4) |
 | `/notices/*` | tenant | what the packages tell the tenant's administrators, and which notices each has seen (§4, §5.2) |
 | `/exports/*` | tenant | the tenant administrator's copy of the tenant's data, mounted only with tenants (§4.1) |
 | `/health`, `/health/ready` | control | liveness and readiness (§7) |
@@ -430,6 +431,20 @@ by a client; neither the framework nor the database lets a row be changed or rem
 |---|---|---|---|
 | GET | `/governance-log` | capability `governance-log` | Magic Query over `action`, `actorId`, `actorKind`, `outcome`, `targetId`, `occurredAt`. Only the `token.*` acts, a condition the URL cannot relax: without tenants the operators' rows sit in the same log and are read at `/system/governance-log`. 404 `NOT_FOUND` in a build without the governance log manager |
 | GET | `/governance-log/count` | capability `governance-log` | |
+
+### `/change-log` (tenant scope, new in v5)
+
+What the tracked routes changed, by whom and when: the rows the tracker writes in `change_log`
+(docs/SCHEMA_V5.md §2.3), in the container the request works on. No route writes or removes one.
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| GET | `/change-log` | capability `change-log` | Magic Query over `id`, `createdAt`, `status`, `entityName`, `entityId`, `contents`, `userId`, `tokenId`, `impersonationId`. Each row also carries `actor`, the email of the user or the name of the token, `null` when neither wrote or its row is no longer there (a removed account keeps its name); it is resolved when the log is read, so it neither filters nor sorts. 404 `NOT_FOUND` when the tracking manager is not implemented |
+| GET | `/change-log/count` | capability `change-log` | |
+
+An entry of `contents` is `{ key, old, new }`: with no `old` the previous value was not captured, and
+a sensitive field is `{ key, redacted: true }`. The log holds the values of every tracked entity, so
+whoever holds the capability reads them without the roles those entities ask for.
 
 ### `/access-log` (tenant scope, new in v5)
 

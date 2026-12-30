@@ -144,7 +144,9 @@ export default async (req: FastifyRequest, reply: FastifyReply) => {
     // at the same credential. The plane picks the cookie: an operator's browser may hold a
     // control session and an impersonated tenant session at once.
     const plane: Plane = controlIdentity ? 'control' : 'tenant'
-    const credential = credentialOf(req, plane)
+    //
+    // A path no route answers is a 404 whoever asks: it has no tenant to look the subject up in.
+    const credential = req.is404 ? null : credentialOf(req, plane)
     // The claims of the credential that authenticated this request, for the freshness gate.
     let claims: SessionClaims | null = null
 

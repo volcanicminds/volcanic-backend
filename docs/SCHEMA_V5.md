@@ -157,6 +157,8 @@ The audit trail. **Append-only**: rows are never updated and never soft-deleted.
 
 **Indexes**: `(entity_name, entity_id)`, `created_at`.
 
+**Reading**: `GET /change-log` (docs/API_V5.md §4), with the name of who wrote beside the ids.
+
 **No `updated_at`**: a change record is immutable. The v4 column is dropped.
 
 ### 2.4 `migration`

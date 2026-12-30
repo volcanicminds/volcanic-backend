@@ -3817,6 +3817,11 @@ Every tracked write appends a row to the `change_log` table **inside the contain
 tenant's audit trail lives next to the data it describes. There is one `change_log` table per container and no entity
 to configure for it.
 
+`GET /change-log` and `/count` read it back (capability `change-log`, Magic Query), each row with `actor`, the email of
+the user or the name of the token, resolved at the reading: it neither filters nor sorts. A row carries the values of
+any tracked entity, so grant the capability only to a role that may read all of them. In the admin it is the
+`changeLog` resource.
+
 ### Configuration (`src/config/tracking.ts`)
 
 ```typescript
@@ -4701,7 +4706,7 @@ without saying which container it acts on.
 | :--- | :--- | :--- | :--- | :--- |
 | `userManager` | `UserManagement` | `@volcanicminds/backend/db`, or your own | All of `/auth/*` and `/users/*`; user resolution in `onRequest` | `retrieveUserByPassword`, `retrieveUserByExternalId`, `createUser`, `changePassword`, `forgotPassword`, `resetPassword`, `renewConfirmationToken`, `userConfirmation`, `isValidUser`, `isPasswordToBeChanged`, `blockUserById`, `saveMfaEnrolment`/`retrieveMfaEnrolment`, `saveMfaSecret`/`retrieveMfaSecret`/`enableMfa`/`disableMfa`, `recordMfaCounter` (spends a TOTP step: `true` when it wrote, `false` when that step or a later one is already spent, and the caller refuses the code), `findQuery`/`countQuery`, `isImplemented` |
 | `tokenManager` | `TokenManagement` | `@volcanicminds/backend/db` | `/token/*` (machine-to-machine API tokens); token-subject resolution in `onRequest` | `createToken`, `retrieveTokenByExternalId`, `isValidToken`, `blockTokenById`/`unblockTokenById`, `removeTokenById`, `findQuery`/`countQuery` |
-| `trackingManager` | `TrackingManagement` | `@volcanicminds/backend/db` | The audit trail: one `change_log` table **inside each container** | `addChange`, `retrieveBy`, `sensitiveFields` |
+| `trackingManager` | `TrackingManagement` | `@volcanicminds/backend/db` | The audit trail: one `change_log` table **inside each container** | `addChange`, `retrieveBy`, `sensitiveFields`, `findQuery`, `countQuery` |
 | `mfaManager` | `MfaManagement` | `@volcanicminds/tools` (mfa) wrapped in an adapter | TOTP setup/verify used by `/auth/mfa/*` | `generateSetup(appName, email)`, `verify(token, secret)` |
 | `transferManager` | `TransferManagement` | `@volcanicminds/tools` (transfer/TUS) | Mounts a TUS upload endpoint at `getPath()` | `getPath`, `getServer`, `handle(req,res,owner)`, `isValid`, `removeOwned(owns)`, `onUploadCreate/Finish/Terminate` |
 | `tenantManager` | `TenantManagement` | `@volcanicminds/backend/db` | Tenant resolution and `/tenants/*` | `getTenant`/`getTenantBySlug`/`listTenants`, `listActiveTenants` (every active tenant, for the loops of the framework, with no page clamp), `createTenant`, `updateTenant` (`name` and `config` alone), `changeTenantStatus`, `suspendTenant`/`restoreTenant`, `softDeleteTenant`, `markTenantMoved`, `markTenantDestroyed`, `isImplemented` |
@@ -4821,6 +4826,7 @@ each becomes *functional* only when its backing manager is implemented (Part 10.
 | Token | `GET /token` · `/count` · `/:id` | `tokens` cap | (read)³ | `tokenManager` |
 | Token | `POST /token` · `PUT /token/:id` · `DELETE /token/:id` · `POST /token/:id/block` · `/:id/unblock` · `/:id/reissue` · `/:id/pairing-code` (fresh: create, update, unblock, reissue, pairing-code) · `POST /token/pair` (public, 10/min per IP; both opt-in with `options.tokenPairing.enabled`) | `tokens` cap⁵ | **yes** | `tokenManager` + `governanceLogManager` |
 | Governance log | `GET /governance-log` · `/count` (tenant plane, the `token.*` acts only) | `governance-log` cap | **yes** | `governanceLogManager` |
+| Change log | `GET /change-log` · `/count` (tenant plane) | `change-log` cap | **yes** | `trackingManager` |
 | Notices | `GET /notices` · `POST /notices/seen` (tenant plane; a person only, 403 to a token) | `notices` cap | **yes** | `noticeManager` + the `noticeSources` (§2.8) |
 | Tenants | `GET /tenants` · `GET /tenants/:id` | `tenants:read` cap | **yes** | `tenantManager` |
 | Tenants | `POST /tenants` · `PUT /tenants/:id` · `POST /tenants/:id/suspend` · `/restore` · `DELETE /tenants/:id` | `tenants` cap | **yes** | `tenantManager` |
@@ -4841,7 +4847,7 @@ each becomes *functional* only when its backing manager is implemented (Part 10.
 and a route that rewrites a production schema on request is not a feature.
 
 `X cap` = `admin` **or** any role that declares the `X` capability (route gated with `requireCapability: 'X'`). The
-framework reserves `users`, `tokens`, `manifest` and `governance-log`; a consumer grants them to its own roles in `config/roles.ts`.
+framework reserves `users`, `tokens`, `manifest`, `governance-log`, `change-log` and `notices`; a consumer grants them to its own roles in `config/roles.ts`.
 
 ¹ `/refresh-token` consumes the refresh credential (body or cookie) and issues a new one; `/logout` revokes the
 session row and, in COOKIE mode, clears the cookies. Both need `sessionManager`.
@@ -5143,7 +5149,7 @@ must require authentication, or the boot refuses it.
 
 **Capabilities.** A role may declare `capabilities: string[]`; a route gates on one with `requireCapability: 'X'`
 (top-level, alongside/instead of `roles`). At **boot** the allowed set is resolved to `admin` ∪ {every role that
-declares `X`}; the request gate is unchanged. The framework reserves five capability names and gates its native
+declares `X`}; the request gate is unchanged. The framework reserves six capability names and gates its native
 surfaces with them:
 
 | Capability | Native routes | Grant it to a role to allow… |
@@ -5152,6 +5158,7 @@ surfaces with them:
 | `tokens` | `/token/*` | non-admin integration-token management |
 | `manifest` | `GET /admin/manifest` | loading the admin console without being admin |
 | `governance-log` | `GET /governance-log` · `/count` | reading what was done to the tenant's integration tokens |
+| `change-log` | `GET /change-log` · `/count` | reading what the tracked routes changed, the values of every tracked entity included |
 | `notices` | `GET /notices` · `POST /notices/seen` | reading the administrators' notices without being admin |
 
 Consumers coin their **own** capability names for their **own** routes. Capabilities live only on consumer roles
