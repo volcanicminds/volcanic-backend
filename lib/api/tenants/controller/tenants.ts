@@ -1344,7 +1344,7 @@ export async function endImpersonation(req: FastifyRequest, reply: FastifyReply)
   // impersonation, so ending one never drops a tenant session opened after it.
   const held = accessCookieOf(req, 'tenant')
   if (held) {
-    let claims: { imp?: string } | null = null
+    let claims: { imp?: string } | null
     try {
       claims = req.server.jwt.verify(held, { ignoreExpiration: true }) as { imp?: string }
     } catch {

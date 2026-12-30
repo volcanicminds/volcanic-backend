@@ -227,7 +227,7 @@ export async function apply(server: FastifyInstance) {
       return reply.code(401).send(httpError(401, 'This token names no tenant', 'TOKEN_TENANT_MISSING'))
     }
 
-    let tenant: Tenant | null = null
+    let tenant: Tenant | null
 
     if (cfg.tenantFrom === 'flow-state') {
       // A return from a provider: a navigation that carries no token and, with the

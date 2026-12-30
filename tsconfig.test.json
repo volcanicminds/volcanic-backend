@@ -3,6 +3,7 @@
   // base config deliberately leaves them out, so the published `dist` never carries them.
   "extends": "./tsconfig.json",
   "compilerOptions": {
+    "types": ["node", "mocha"],
     "noEmit": true
   },
   "include": ["test/**/*", "scripts/**/*", "drizzle.config.ts"],

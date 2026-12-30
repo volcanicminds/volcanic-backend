@@ -231,7 +231,7 @@ describe('loader/schedules · what loads and what does not (T-3.4)', () => {
     const previousLog = (global as any).log
     const errors: string[] = []
     ;(global as any).log = { e: true, error: (m: string) => errors.push(m) }
-    let jobs: any[] = []
+    let jobs: any[]
     try {
       jobs = await load()
     } finally {
@@ -257,7 +257,7 @@ describe('loader/schedules · what loads and what does not (T-3.4)', () => {
     const errors: string[] = []
     ;(global as any).log = { e: true, error: (m: string) => errors.push(m) }
     ;(global as any).config = { options: { ...previousConfig.options, scheduler: false } }
-    let jobs: any[] = []
+    let jobs: any[]
     try {
       jobs = await load()
     } finally {

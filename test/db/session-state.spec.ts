@@ -70,7 +70,7 @@ async function refused(run: () => Promise<unknown>): Promise<SessionStateError> 
     await run()
   } catch (e: any) {
     for (let err = e; err; err = err.cause) if (err instanceof SessionStateError) return err
-    throw new Error(`expected the statement to be refused by the guard, got: ${e?.message}`)
+    throw new Error(`expected the statement to be refused by the guard, got: ${e?.message}`, { cause: e })
   }
   throw new Error('expected the statement to be refused, it went through')
 }

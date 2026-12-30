@@ -1,6 +1,6 @@
 # volcanic-backend, piano operativo
 
-Ultimo aggiornamento: 30 dicembre 2026, chiuse la 4.5, la 4.7, la 4.8, la 4.9, la 4.10 e la 4.11, con le prove su Postgres 18 e Docker;
+Ultimo aggiornamento: 30 dicembre 2026, fatta la 1.3 tranne TypeScript 7, chiuse la 4.5, la 4.7, la 4.8, la 4.9, la 4.10 e la 4.11, con le prove su Postgres 18 e Docker;
 29 dicembre 2026, chiuse la 4.1, la 4.2, la 4.3, la 4.4 e la 4.6; 28 dicembre 2026, fase 4 dalla revisione del codice; 2 dicembre 2026, piano creato.
 
 ## Contesto
@@ -25,10 +25,16 @@ e le fasi); questo file tiene solo il lavoro aperto. Le voci comuni ai quattro p
 - [ ] **1.2 `main` passa alla 5.** Se `v5` confluisce in `develop` o lo sostituisce, e quando
   `main` passa alla 5 nei repository che li hanno; decisione del titolare, nello stesso momento di
   1.1. Verifica: `git rev-list --left-right --count origin/main...origin/v5` dà `0 0`.
-- [ ] **1.3 Major degli strumenti di sviluppo.** TypeScript 7 (qui `^5.9.3`, su npm 7.0.2), ESLint
-  10 (`^9.39.2`, 10.16.0), `globals` 17 (`^16.5.0`, 17.15.0), PGlite 0.6 (0.5.3, 0.6.1); versioni
-  lette su npm il 2 dicembre 2026. Verifica: con `DATABASE_URL` su Postgres 18 in Docker,
+- [!] **1.3 Major degli strumenti di sviluppo.** TypeScript 7, ESLint 10, `globals` 17, PGlite.
+  Bloccata da: un `typescript-eslint` che accetti TypeScript 7. Verifica: con `DATABASE_URL` su Postgres 18 in Docker,
   `npm run check-all`, `npm test` e `npm run test:e2e:mt:pg` verdi.
+  - [x] TypeScript 6.0, ESLint 10.17, `globals` 17.15, PGlite 0.5.17. 30 dicembre 2026: `npm run check-all`
+    senza errori; su Postgres 18 in Docker 769 test del database, 1145 di libreria, 73 delle
+    migrazioni, 2 di budget e 126 di `test:e2e:mt:pg`, tutti verdi.
+  - [!] TypeScript 7: `typescript-eslint` 8.79.0 accetta `<6.1.0` (npm, 30 dicembre 2026).
+  - PGlite 0.6 contiene PostgreSQL 19, la produzione è sul 18: i test accetterebbero SQL che il 18
+    rifiuta. PGlite resta sulla 0.5, l'ultima linea con il 18, in versione esatta insieme a
+    `pglite-pgvector`, che ne pretende una sola.
 
 ## Fase 2, prove aperte
 

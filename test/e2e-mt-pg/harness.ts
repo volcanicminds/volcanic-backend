@@ -157,7 +157,8 @@ export async function setup(
   } catch (e: any) {
     throw new Error(
       `data layer not available: expected ${dataLayerPath} to export start() and the managers ` +
-        `(contract in docs/MANAGERS_V5.md). Underlying error: ${e?.message}`
+        `(contract in docs/MANAGERS_V5.md). Underlying error: ${e?.message}`,
+      { cause: e }
     )
   }
 

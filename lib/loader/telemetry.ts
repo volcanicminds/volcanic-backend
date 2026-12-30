@@ -75,7 +75,8 @@ export async function importPeer<T>(specifier: string, load: () => Promise<T>): 
     if (code === 'ERR_MODULE_NOT_FOUND' && typeof message === 'string' && message.includes(specifier)) {
       throw new Error(
         `Telemetry is on (OTEL_* variables, or an SDK started with --import) but ${specifier} is not installed: ` +
-          `npm install ${TELEMETRY_PEERS.join(' ')}`
+          `npm install ${TELEMETRY_PEERS.join(' ')}`,
+        { cause: error }
       )
     }
     throw error
