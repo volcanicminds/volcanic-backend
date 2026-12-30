@@ -188,7 +188,9 @@ for it.
 
 **`/auth/forgot-password` makes one token a minute for an address.** Within that minute the token already
 mailed stays good, no other is made and `global.postForgotPassword` finds none to deliver. The answer is
-the same either way. A request by an administrator always gets a new one.
+the same either way. A request by an administrator always gets a new one. Deliver the token to the address
+the account holds, read with the same lookup, never to the one in the request: the two can be written
+differently. An `email` that is not valid answers 400, with a `username` beside it too.
 
 **A cookie left behind does not close a public route.** On a public route a cookie that names nobody, or
 somebody who may not act, or an impersonation that has ended, does not count and the request goes on as

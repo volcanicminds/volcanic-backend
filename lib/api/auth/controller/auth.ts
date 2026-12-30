@@ -305,7 +305,9 @@ export async function forgotPassword(req: FastifyRequest, reply: FastifyReply) {
     throw new Error('Not implemented')
   }
 
-  if (!username && !isEmail(email)) {
+  // An address is checked with a username beside it too: it is the one looked up, and a letter outside
+  // ASCII whose lowercase is an ASCII one would find an account under an address that is not its own.
+  if (email ? !isEmail(email) : !username) {
     return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'Missing a valid user identifier' })
   }
 

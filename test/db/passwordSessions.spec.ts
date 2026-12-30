@@ -599,6 +599,20 @@ describe('database/managers · a new password and the sessions of the account', 
     const reset = async (code: string | null) =>
       (await server.inject({ method: 'POST', url: '/auth/reset-password', payload: { code, newPassword1: NEXT, newPassword2: NEXT } })).statusCode
 
+    it('are never made for an address that only lowercases to the one of an account, a username beside it or not', async () => {
+      await serve('BEARER')
+      await account('mark@acme.test')
+      // U+212A, the Kelvin sign: JavaScript lowercases it to an ASCII k.
+      const email = 'mar\u212A@acme.test'
+      for (const payload of [{ email }, { email, username: 'anyone' }]) {
+        const res = await server.inject({ method: 'POST', url: '/auth/forgot-password', payload })
+        expect(res.statusCode).toBe(400)
+      }
+      expect(resets.filter(Boolean)).toEqual([])
+      await forgot('MARK@acme.test')
+      expect(resets.filter(Boolean)).toHaveLength(1)
+    })
+
     it('reset a password with one link a minute, whoever asks again', async () => {
       await serve('BEARER')
       const anna = await account('anna@acme.test')
