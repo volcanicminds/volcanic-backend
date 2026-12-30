@@ -75,7 +75,7 @@ describe('containers · what the catalog says of one (§6.4)', function () {
 
   it('empties the credentials with the triggers of the application off, and leaves each as it was', async () => {
     await run('create schema tenant_t')
-    await run('create table tenant_t."user" (id text primary key, password text, reset_password_token text)')
+    await run('create table tenant_t."user" (id text primary key, password text, reset_password_tokens text[])')
     await run('create table tenant_t.session (id text primary key)')
     await run('create table tenant_t.device (id text primary key, session_id text references tenant_t.session (id) on delete cascade)')
     await run('create table tenant_t.audit (what text)')
@@ -93,7 +93,7 @@ describe('containers · what the catalog says of one (§6.4)', function () {
     await run('alter table tenant_t."user" enable always trigger b_always')
     await run('alter table tenant_t."user" disable trigger c_off')
     await run('alter table tenant_t."user" enable replica trigger d_replica')
-    await run(`insert into tenant_t."user" values ('u1', 'hash', 'code')`)
+    await run(`insert into tenant_t."user" values ('u1', 'hash', '{code}')`)
     await run(`insert into tenant_t.session values ('s1')`)
     await run(`insert into tenant_t.device values ('d1', 's1')`)
     await run('alter schema tenant_t rename to vm_package')
@@ -108,7 +108,7 @@ describe('containers · what the catalog says of one (§6.4)', function () {
     expect(before.map(([, state]: string[]) => state).sort()).toEqual(['A', 'D', 'O', 'O', 'R'])
 
     await scrubCredentials(copy, 'vm_package')
-    expect((await run('select * from vm_package."user"')).rows).toEqual([{ id: 'u1', password: RESTORED_PASSWORD, reset_password_token: null }])
+    expect((await run('select * from vm_package."user"')).rows).toEqual([{ id: 'u1', password: RESTORED_PASSWORD, reset_password_tokens: [] }])
     expect(await countRows(copy, 'vm_package')).toEqual({ audit: 0, device: 0, orderLine: 0, session: 0, user: 1 })
     expect(await states()).toEqual(before)
 

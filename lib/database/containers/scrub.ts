@@ -30,8 +30,8 @@ const TREATMENT: { [T in keyof AppTables]?: 'rows deleted' | Record<string, { [C
     password: { password: `'${RESTORED_PASSWORD}'` },
     mfaSecret: { mfaSecret: 'null', mfaEnabled: 'false', mfaType: 'null', mfaLastUsedCounter: 'null' },
     mfaEnrolment: { mfaEnrolment: 'null' },
-    resetPasswordToken: { resetPasswordToken: 'null', resetPasswordTokenAt: 'null' },
-    confirmationToken: { confirmationToken: 'null' }
+    resetPasswordTokens: { resetPasswordTokens: "'{}'" },
+    confirmationTokens: { confirmationTokens: "'{}'" }
   },
   token: {
     pairingCodeHash: { pairingCodeHash: 'null', pairingCodeExpiresAt: 'null' }

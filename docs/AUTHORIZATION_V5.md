@@ -270,7 +270,7 @@ one.
 
 A login writes a row in the `session` table of the subject's container (`docs/SCHEMA_V5.md` §2.5)
 and hands back two credentials with different jobs. The **access token** is the JWT above: short,
-stateless, verified without reading anything. The **refresh credential** is an opaque secret whose
+verified by its signature, and good while the session it names goes on. The **refresh credential** is an opaque secret whose
 only meaning is that row, and it is what turns "log me back in without a password" into an act the
 server can observe, count and stop.
 
@@ -372,11 +372,17 @@ moves forward is a session that never ends, and a fixed one throws out someone i
 their work. The values come from the `sessions` block (`docs/CONFIGURATION_V5.md` §4), 30 and 180
 days by default.
 
-The access token stays stateless, and the row is read and written **only** at renewal. Touching
-`last_used_at` on every request would make one row of every active session the hottest and most
-contended row in the container. The price is that a revocation takes effect for the access token
-only when it expires, which is acceptable precisely because that lifetime is short (`1h` by
-default).
+The row is **read** at every request that carries a session token, by its unique `sid`, and
+**written** only at renewal. The read is what makes a logout a logout: a session closed or run out
+answers 401 `SESSION_ENDED` at the next request, whoever holds a copy of the access token and however
+long its signature still lasts. On a public route the request goes on as anonymous, and in cookie mode
+the cookies of the plane are cleared. The row is not written there, because touching `last_used_at` on
+every request would make one row of every active session the hottest and most contended row in the
+container.
+
+Three credentials carry no `sid` and are decided by a row of their own, read at every request too: an
+integration token, an impersonation, and the token of a deployment without the registry, where only
+the account is read and the token lasts until it expires.
 
 ### 9.5 Revocation, at three levels
 

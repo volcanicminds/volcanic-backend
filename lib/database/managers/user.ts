@@ -1,5 +1,5 @@
 import { randomBytes } from 'crypto'
-import { eq, ne, and, gte, isNull, lte, or, sql, type SQL, type Table } from 'drizzle-orm'
+import { eq, ne, and, isNull, sql, type SQL, type Table } from 'drizzle-orm'
 import type { UserManagement, DataHandle, NewUser, UserRecord, VQuery } from '../../../types/global.js'
 import { executeFind, executeCount } from '../query/index.js'
 import { encrypt, decryptStored, encryptUntil, decryptUntil } from '../crypto.js'
@@ -34,25 +34,34 @@ const CONFIRMATION_TOKEN_TTL = 24 * 60 * 60
 const mailedToken = (ttlSeconds: number): string =>
   `${Math.floor(Date.now() / 1000) + ttlSeconds}.${crypto.randomUUID().replace(/-/g, '')}`
 
+/** The columns that keep what was mailed, a list each. */
+type MailedField = 'resetPasswordTokens' | 'confirmationTokens'
+
 /**
- * What the row keeps of a confirmation token, `<epochSeconds>.<hashSecret(token)>`. The hash is what
+ * What the row keeps of a mailed token, `<epochSeconds>.<hashSecret(token)>`. The hash is what
  * recognises it; the deadline beside it, less the lifetime, tells when it was minted.
  */
-const keptConfirmation = (token: string): string => `${String(token).split('.')[0]}.${hashSecret(token)}`
+const kept = (token: string): string => `${String(token).split('.')[0]}.${hashSecret(token)}`
 
-/** What each column keeps of the token mailed for it. */
-const keptToken = { resetPasswordToken: hashSecret, confirmationToken: keptConfirmation }
+const deadlineOf = (entry: string): number => Number(entry.split('.')[0])
 
-/** Between two tokens anybody can ask for by knowing the address: the one just mailed stays good. */
+/** Between two tokens anybody can ask for by knowing the address. */
 const MAILED_TOKEN_SPACING_SECONDS = 60
 
 /**
- * Whether the token behind `kept` is less than a minute old. The distance counts in both directions,
+ * How many tokens of one kind an account has good at once. Every link lasts its whole life, so a
+ * stranger who keeps asking cannot take away the one the owner is about to open; the ceiling is what
+ * keeps their requests from filling the owner's mailbox.
+ */
+const MAILED_TOKENS_AT_ONCE = 5
+
+/**
+ * Whether the token behind `entry` is less than a minute old. The distance counts in both directions,
  * for two processes whose clocks differ, and so that a lifetime changed in the configuration does
  * not hold an account back.
  */
-const justMinted = (kept: string, ttlSeconds: number): boolean =>
-  Math.abs(Date.now() / 1000 - (Number(kept.split('.')[0]) - ttlSeconds)) < MAILED_TOKEN_SPACING_SECONDS
+const justMinted = (entry: string, ttlSeconds: number): boolean =>
+  Math.abs(Date.now() / 1000 - (deadlineOf(entry) - ttlSeconds)) < MAILED_TOKEN_SPACING_SECONDS
 
 // Same literal as `EMAIL_ALREADY_REGISTERED` in lib/config/constants.ts, which is where it is
 // documented. It cannot be imported from there: the boundary checked in CI forbids the data
@@ -159,12 +168,53 @@ export function createUserManager(): UserManagement {
     return await one(ctx, what, eq(column(user, field), value as never))
   }
 
+  const holds = (user: Table, field: MailedField, token: string): SQL => sql`${column(user, field)} @> array[${kept(token)}]::text[]`
+
+  const byMailed = async (ctx: unknown, what: string, field: MailedField, token: string) =>
+    await one(ctx, what, holds(users(ctx, what).user, field, token))
+
   /**
    * The row a mailed token is spent on: the account, and with a token only while `field` still holds
-   * what is kept of it. The UPDATE empties that column, so of two requests with one token one finds the row.
+   * what is kept of it. The UPDATE empties that column, so one use ends every link mailed for it, and
+   * of two requests with one token one finds the row.
    */
-  const spending = (user: Table, id: unknown, field: keyof typeof keptToken, token?: string) =>
-    and(eq(column(user, 'id'), id as never), token === undefined ? undefined : eq(column(user, field), keptToken[field](token) as never))
+  const spending = (user: Table, id: unknown, field: MailedField, token?: string) =>
+    and(eq(column(user, 'id'), id as never), token === undefined ? undefined : holds(user, field, token))
+
+  /**
+   * One more token for the account `id`, beside those still good, while `waiting` holds for it. The row
+   * is locked, so of two requests together the second sees the token of the first. With `spaced` null,
+   * and nothing written, while the last one is less than a minute old or the ceiling is reached;
+   * without it a token is always made, in place of the oldest past the ceiling.
+   */
+  const mintMailed = async (
+    ctx: unknown,
+    what: string,
+    id: unknown,
+    field: MailedField,
+    ttlSeconds: number,
+    { spaced, waiting }: { spaced: boolean; waiting: (user: Table) => SQL | undefined }
+  ): Promise<string | null> =>
+    await inTransaction(ctx, `${NAME}.${what}`, async (handle) => {
+      const user = table(handle, 'user')
+      const mine = eq(column(user, 'id'), id as never)
+      const [held] = await handle.db
+        .select({ tokens: column(user, field) })
+        .from(user)
+        .where(and(mine, waiting(user)))
+        .for('update')
+      if (!held) return null
+
+      const good = (held.tokens as string[]).filter((entry) => deadlineOf(entry) > Date.now() / 1000)
+      if (spaced && (good.length >= MAILED_TOKENS_AT_ONCE || good.some((entry) => justMinted(entry, ttlSeconds)))) return null
+
+      const token = mailedToken(ttlSeconds)
+      await handle.db
+        .update(user)
+        .set({ [field]: [...good, kept(token)].slice(-MAILED_TOKENS_AT_ONCE), updatedAt: new Date() })
+        .where(mine)
+      return token
+    })
 
   /** What of `values` an account other than `id` holds already. The address is told before the username. */
   const takenOf = async (ctx: unknown, what: string, values: Record<string, unknown>, id: string): Promise<Error | null> => {
@@ -254,7 +304,7 @@ export function createUserManager(): UserManagement {
             password,
             confirmed: data.confirmed ?? false,
             confirmedAt: data.confirmed ? new Date() : null,
-            confirmationToken: confirmationToken && keptConfirmation(confirmationToken),
+            confirmationTokens: confirmationToken ? [kept(confirmationToken)] : [],
             // Only a self-created account under `approval` waits; every other path passes nothing.
             approved: data.approved ?? true,
             roles: data.roles ?? [],
@@ -305,15 +355,15 @@ export function createUserManager(): UserManagement {
         values.email = email
         // What was mailed to the address the account leaves ends with it. The statement compares, so the
         // same address saved again ends nothing, and no address read before decides.
-        for (const field of ['resetPasswordToken', 'resetPasswordTokenAt', 'confirmationToken']) {
-          values[field] = sql`case when ${hasEmail(column(user, 'email'), email)} then ${column(user, field)} end`
+        for (const field of ['resetPasswordTokens', 'confirmationTokens']) {
+          values[field] = sql`case when ${hasEmail(column(user, 'email'), email)} then ${column(user, field)} else '{}'::text[] end`
         }
       }
       if (values.confirmed === true) {
         const now = new Date()
         values.confirmedAt = sql`case when ${column(user, 'confirmed')} then ${column(user, 'confirmedAt')} else ${now.toISOString()}::timestamptz end`
         // Spent with the wait it ends: kept, it would confirm again an account unconfirmed later.
-        values.confirmationToken = null
+        values.confirmationTokens = []
       } else if (values.confirmed === false) values.confirmedAt = null
 
       if (!values.email && !values.username) return await updateVersioned(handle.db, user, id, values)
@@ -344,10 +394,8 @@ export function createUserManager(): UserManagement {
       return await firstBy(handle.db, user, 'externalId', externalId)
     },
     retrieveUserByUsername: (ctx, username) => byColumn(ctx, 'retrieveUserByUsername', 'username', username),
-    retrieveUserByResetPasswordToken: (ctx, token) =>
-      byColumn(ctx, 'retrieveUserByResetPasswordToken', 'resetPasswordToken', hashSecret(token)),
-    retrieveUserByConfirmationToken: (ctx, token) =>
-      byColumn(ctx, 'retrieveUserByConfirmationToken', 'confirmationToken', keptConfirmation(token)),
+    retrieveUserByResetPasswordToken: (ctx, token) => byMailed(ctx, 'retrieveUserByResetPasswordToken', 'resetPasswordTokens', token),
+    retrieveUserByConfirmationToken: (ctx, token) => byMailed(ctx, 'retrieveUserByConfirmationToken', 'confirmationTokens', token),
 
     retrieveUserByEmail: async (ctx, email) => {
       const { user } = users(ctx, 'retrieveUserByEmail')
@@ -387,57 +435,22 @@ export function createUserManager(): UserManagement {
     },
 
     async forgotPassword(ctx: DataHandle, email: string, ttlSeconds = 3600, { spaced = false }: { spaced?: boolean } = {}) {
-      const { handle, user } = users(ctx, 'forgotPassword')
       const found = await this.retrieveUserByEmail(ctx, email)
-      if (!found || found.blocked) return null
-
-      const token = mailedToken(ttlSeconds)
-      const now = Date.now()
-      const mintedAt = column(user, 'resetPasswordTokenAt')
-      const rows = await handle.db
-        .update(user)
-        .set({ resetPasswordToken: hashSecret(token), resetPasswordTokenAt: new Date(now), updatedAt: new Date(now) })
-        .where(
-          and(
-            eq(column(user, 'id'), found.id as never),
-            eq(column(user, 'blocked'), false as never),
-            // The distance counts in both directions, as in `justMinted`.
-            spaced
-              ? or(
-                  isNull(mintedAt),
-                  lte(mintedAt, new Date(now - MAILED_TOKEN_SPACING_SECONDS * 1000) as never),
-                  gte(mintedAt, new Date(now + MAILED_TOKEN_SPACING_SECONDS * 1000) as never)
-                )
-              : undefined
-          )
-        )
-        .returning({ id: column(user, 'id') })
-      return rows.length > 0 ? token : null
+      if (!found) return null
+      return await mintMailed(ctx, 'forgotPassword', found.id, 'resetPasswordTokens', ttlSeconds, {
+        spaced,
+        waiting: (user) => eq(column(user, 'blocked'), false as never)
+      })
     },
 
     async renewConfirmationToken(ctx: DataHandle, email: string, ttlSeconds = CONFIRMATION_TOKEN_TTL) {
-      const { handle, user } = users(ctx, 'renewConfirmationToken')
       const found = await this.retrieveUserByEmail(ctx, email)
-      if (!found || found.deletedAt || found.blocked || found.confirmed) return null
-      const kept = column(user, 'confirmationToken')
-      const before = (found.confirmationToken as string | null | undefined) ?? null
-      if (before !== null && justMinted(before, ttlSeconds)) return null
-
-      const token = mailedToken(ttlSeconds)
-      const rows = await handle.db
-        .update(user)
-        .set({ confirmationToken: keptConfirmation(token), updatedAt: new Date() })
-        .where(
-          and(
-            eq(column(user, 'id'), found.id as never),
-            eq(column(user, 'confirmed'), false as never),
-            eq(column(user, 'blocked'), false as never),
-            // Of two requests together the first replaces the token, and the second no longer finds it.
-            before === null ? isNull(kept) : eq(kept, before as never)
-          )
-        )
-        .returning({ id: column(user, 'id') })
-      return rows.length > 0 ? token : null
+      if (!found) return null
+      return await mintMailed(ctx, 'renewConfirmationToken', found.id, 'confirmationTokens', ttlSeconds, {
+        spaced: true,
+        waiting: (user) =>
+          and(eq(column(user, 'confirmed'), false as never), eq(column(user, 'blocked'), false as never), isNull(column(user, 'deletedAt')))
+      })
     },
 
     async resetPassword(ctx: DataHandle, user: { id: unknown }, password: string, token?: string) {
@@ -447,11 +460,10 @@ export function createUserManager(): UserManagement {
         .set({
           password: await hashPassword(String(password)),
           passwordChangedAt: new Date(),
-          resetPasswordToken: null,
-          resetPasswordTokenAt: null,
+          resetPasswordTokens: [],
           updatedAt: new Date()
         })
-        .where(spending(t, user.id, 'resetPasswordToken', token))
+        .where(spending(t, user.id, 'resetPasswordTokens', token))
         .returning({ id: column(t, 'id') })
       return rows.length > 0
     },
@@ -460,8 +472,8 @@ export function createUserManager(): UserManagement {
       const { handle, user: t } = users(ctx, 'userConfirmation')
       const rows = await handle.db
         .update(t)
-        .set({ confirmed: true, confirmedAt: new Date(), confirmationToken: null, updatedAt: new Date() })
-        .where(spending(t, user.id, 'confirmationToken', token))
+        .set({ confirmed: true, confirmedAt: new Date(), confirmationTokens: [], updatedAt: new Date() })
+        .where(spending(t, user.id, 'confirmationTokens', token))
         .returning({ id: column(t, 'id') })
       return rows.length > 0
     },

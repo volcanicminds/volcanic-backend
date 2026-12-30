@@ -6,7 +6,7 @@
 // form, the capabilities it gates buttons with. A wrong manifest does not throw — it draws a
 // form without a field, or draws one WITH a field that should never leave the server, and the
 // second of those is the reason these tests exist. `password` may be written and never read;
-// `mfaSecret`, `token`, `resetPasswordToken` and `confirmationToken` must appear nowhere at all.
+// `mfaSecret`, `token`, `resetPasswordTokens` and `confirmationTokens` must appear nowhere at all.
 //
 // It reads `global.routes` and the registered JSON Schemas and touches no database, so it can
 // be exercised directly on the shapes the router produces.

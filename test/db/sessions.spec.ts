@@ -154,6 +154,17 @@ describe('database/managers · the session registry (T-11.5)', () => {
     expect(found.session.revokedReason).toBe('logout')
   })
 
+  it('says of a session by its sid whether it goes on', async () => {
+    const live = await open({ secret: 'live-1' })
+    const idle = await open({ secret: 'live-idle', idleExpiresAt: new Date(Date.now() - 1000) })
+    const absolute = await open({ secret: 'live-abs', absoluteExpiresAt: new Date(Date.now() - 1000) })
+    const revoked = await open({ secret: 'live-rev' })
+    await sessions.revokeSession(handle, revoked.sid, 'logout')
+    const answers = []
+    for (const sid of [live.sid, idle.sid, absolute.sid, revoked.sid, 'sid-does-not-exist']) answers.push(await sessions.isLive(handle, sid))
+    expect(answers).toEqual([true, false, false, false, false])
+  })
+
   // A step-up proves the same row again. The conditions are the statement's WHERE clause,
   // so a row that is not the subject's, not live, or an impersonation is left as it was.
   it('marks a live session proven again, and nothing else', async () => {

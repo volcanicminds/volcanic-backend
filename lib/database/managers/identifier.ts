@@ -14,7 +14,7 @@ import { column, inTransaction, table } from './runtime.js'
 //
 
 const PLANES = {
-  tenant: { name: 'user', mailed: { resetPasswordToken: null, resetPasswordTokenAt: null } },
+  tenant: { name: 'user', mailed: { resetPasswordTokens: [] as string[] } },
   control: { name: 'systemUser', mailed: {} }
 } as const
 

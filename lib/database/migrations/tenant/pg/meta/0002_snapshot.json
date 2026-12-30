@@ -1313,23 +1313,19 @@
           "primaryKey": false,
           "notNull": false
         },
-        "reset_password_token": {
-          "name": "reset_password_token",
-          "type": "text",
+        "reset_password_tokens": {
+          "name": "reset_password_tokens",
+          "type": "text[]",
           "primaryKey": false,
-          "notNull": false
+          "notNull": true,
+          "default": "'{}'::text[]"
         },
-        "reset_password_token_at": {
-          "name": "reset_password_token_at",
-          "type": "timestamp with time zone",
+        "confirmation_tokens": {
+          "name": "confirmation_tokens",
+          "type": "text[]",
           "primaryKey": false,
-          "notNull": false
-        },
-        "confirmation_token": {
-          "name": "confirmation_token",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
+          "notNull": true,
+          "default": "'{}'::text[]"
         },
         "roles": {
           "name": "roles",
@@ -1458,11 +1454,11 @@
           "method": "btree",
           "with": {}
         },
-        "user_reset_token_idx": {
-          "name": "user_reset_token_idx",
+        "user_reset_tokens_idx": {
+          "name": "user_reset_tokens_idx",
           "columns": [
             {
-              "expression": "reset_password_token",
+              "expression": "reset_password_tokens",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -1470,14 +1466,14 @@
           ],
           "isUnique": false,
           "concurrently": false,
-          "method": "btree",
+          "method": "gin",
           "with": {}
         },
-        "user_confirmation_token_idx": {
-          "name": "user_confirmation_token_idx",
+        "user_confirmation_tokens_idx": {
+          "name": "user_confirmation_tokens_idx",
           "columns": [
             {
-              "expression": "confirmation_token",
+              "expression": "confirmation_tokens",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -1485,7 +1481,7 @@
           ],
           "isUnique": false,
           "concurrently": false,
-          "method": "btree",
+          "method": "gin",
           "with": {}
         },
         "user_deleted_at_idx": {

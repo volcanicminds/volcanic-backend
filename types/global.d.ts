@@ -931,7 +931,8 @@ export interface UserManagement {
    * Mints a reset token carrying its own `<epochSeconds>.` expiry prefix, for whoever mails it: the
    * row keeps its SHA-256, and `retrieveUserByResetPasswordToken` takes the token. Null when nothing
    * was written: nobody has the address, the account is blocked, or with `spaced`, for a request
-   * anybody can make, a token was minted less than a minute ago and stays the good one.
+   * anybody can make, a token was minted less than a minute ago or five are good already. A new
+   * token ends none of those before: each lasts until its deadline, and the first one spent ends all.
    */
   forgotPassword(ctx: DataHandle, email: string, ttlSeconds?: number, options?: { spaced?: boolean }): Promise<string | null>
   /**
@@ -941,9 +942,9 @@ export interface UserManagement {
   resetPassword(ctx: DataHandle, user: { id: string }, password: string, token?: string): Promise<boolean>
   /**
    * Another confirmation token for an account that still waits for one, minted and kept as
-   * `createUser` does; the one before stops working. Null, and nothing written, for an address
-   * without an account, a confirmed, blocked or removed account, and one whose last token is less
-   * than a minute old, also when two calls arrive together.
+   * `createUser` does; those before stay good until their deadline. Null, and nothing written, for an
+   * address without an account, a confirmed, blocked or removed account, one whose last token is less
+   * than a minute old, also when two calls arrive together, and one with five good tokens.
    */
   renewConfirmationToken(ctx: DataHandle, email: string, ttlSeconds?: number): Promise<string | null>
   /** `token` as in `resetPassword`: with it the confirmation spends the mailed token. */
@@ -1216,6 +1217,11 @@ export interface SessionManagement {
    * matches, that session, if live, is answered as `named`.
    */
   findBySecret(ctx: DataHandle, secret: string, graceSeconds: number, sid?: string): Promise<SessionLookup>
+  /**
+   * Whether the session `sid` goes on: neither revoked nor expired. Read at every request that
+   * carries a session token, and never written by it.
+   */
+  isLive(ctx: DataHandle, sid: string): Promise<boolean>
   /**
    * Spends the current generation and writes the next one, moving `lastUsedAt` and the idle
    * clock. Null when the generation is no longer the current one, which is how two renewals

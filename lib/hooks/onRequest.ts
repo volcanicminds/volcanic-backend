@@ -23,7 +23,7 @@ import type { Credential, Plane } from '../util/credential.js'
 import { finishFreshness } from '../util/stepUp.js'
 import { DpopError, verifyProof } from '../util/dpop.js'
 import { withoutQuery } from '../util/logger.js'
-import { isLiveSession } from '../util/session.js'
+import { isLiveSession, sessionRegistryEnabled } from '../util/session.js'
 import { systemUserMayLogIn } from '../auth/subjects.js'
 
 /** A refusal the catch below answers as 401, or tolerates on a public route. */
@@ -74,6 +74,20 @@ const refuseSubject = async (
     }
   }
   return reply.status(refusal.statusCode).send(refusal)
+}
+
+/**
+ * A session that was closed or ran out ends the access tokens made under it, at the next request and
+ * not at their deadline (docs/AUTHORIZATION_V5.md §9.4). One read by the unique `sid`, and never a
+ * write. An ended session is an expired credential, not a subject who may not act: a public route
+ * goes on as anonymous in both modes, so a second logout and the next login are answered.
+ */
+const refuseEndedSession = async (req: FastifyRequest, reply: FastifyReply, credential: Credential, plane: Plane, sid?: string) => {
+  if (!sid || !sessionRegistryEnabled(req.server['sessionManager'])) return
+  const ctx = plane === 'control' ? (req.control as ControlHandle) : dataContext(req)
+  if (await isLiveSession(req, ctx, sid)) return
+  if (credential.channel === 'cookie') clearSessionCookies(reply, plane)
+  throw refusal('The session has ended', 'SESSION_ENDED')
 }
 
 const isPublicRoute = (cfg: FastifyContextConfig): boolean =>
@@ -258,6 +272,8 @@ export default async (req: FastifyRequest, reply: FastifyReply) => {
             return refuseSubject(req, reply, cfg, { credential, plane, claims, refusal: SUBJECT_NOT_VALID })
           }
 
+          await refuseEndedSession(req, reply, credential, plane, tokenData.sid)
+
           req.systemUser = systemUser
           const systemRoleCodes = normalizeRoles(systemUser.roles)
           req.roles = () => systemRoleCodes
@@ -274,6 +290,7 @@ export default async (req: FastifyRequest, reply: FastifyReply) => {
         if (user.blocked || !(await req.server['userManager'].isValidUser(user))) {
           return refuseSubject(req, reply, cfg, { credential, plane, claims, refusal: SUBJECT_NOT_VALID })
         }
+        await refuseEndedSession(req, reply, credential, plane, tokenData.sid)
         req.user = user
 
         const freshNormalizedRoles = normalizeRoles(user.roles)

@@ -101,6 +101,11 @@ export function fakeSessionStore() {
       return state(previous, now) === 'expired' ? { outcome: 'expired', session: previous } : { outcome: 'grace', session: previous }
     },
 
+    async isLive(_ctx: any, sid: string) {
+      const row = rows.get(sid)
+      return row !== undefined && state(row, new Date()) === 'live'
+    },
+
     async rotate(_ctx: any, sid: string, generation: number, next: any) {
       const row = rows.get(sid)
       // The generation in the condition is what makes two simultaneous renewals end with one

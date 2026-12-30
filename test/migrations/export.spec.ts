@@ -275,16 +275,16 @@ suite('export · a Postgres container, out and back (T-17.1, T-17.4)', function 
     const handle: any = await handleOn(provider, SOURCE, SOURCE)
     await handle.execute(`create table "user" (
       id text primary key, email text not null, password text not null, external_id text not null,
-      mfa_enabled boolean not null default false, mfa_secret text, reset_password_token text,
+      mfa_enabled boolean not null default false, mfa_secret text, reset_password_tokens text[] not null default '{}',
       is_founder boolean not null default false, deleted_at timestamptz, created_at timestamptz not null default now())`)
     await handle.execute('create table session (id text primary key, user_id text)')
     await handle.execute(
       'create table token (id text primary key, external_id text not null, pairing_code_hash text, pairing_code_expires_at timestamptz)'
     )
     await handle.execute('create table widget (id text primary key, tag text)')
-    await handle.execute(`insert into "user" (id, email, password, external_id, mfa_enabled, mfa_secret, reset_password_token, is_founder) values
-      ('u-founder', 'founder@acme.test', '${HASH}', 'ext-founder', true, 'ENCRYPTED-TOTP-SECRET', 'RESET-ME', true),
-      ('u-member', 'member@acme.test', '${HASH}', 'ext-member', false, null, null, false)`)
+    await handle.execute(`insert into "user" (id, email, password, external_id, mfa_enabled, mfa_secret, reset_password_tokens, is_founder) values
+      ('u-founder', 'founder@acme.test', '${HASH}', 'ext-founder', true, 'ENCRYPTED-TOTP-SECRET', '{RESET-ME}', true),
+      ('u-member', 'member@acme.test', '${HASH}', 'ext-member', false, null, default, false)`)
     await handle.execute("insert into session (id, user_id) values ('s1', 'u-founder')")
     await handle.execute(
       "insert into token (id, external_id, pairing_code_hash, pairing_code_expires_at) values ('tok-1', 'ext-token', 'PAIRING-CODE-HASH', now())"

@@ -90,8 +90,8 @@ const SYSTEM_USER_METHODS = [
 const IMPERSONATION_METHODS = ['openImpersonation', 'getImpersonation', 'revokeImpersonation', 'findQuery'] as const
 
 const SESSION_METHODS = [
-  'openSession', 'findBySecret', 'rotate', 'markAuthenticated', 'revokeSession', 'revokeAllOfSubject', 'moveSession',
-  'listOfSubject', 'purgeExpired'
+  'openSession', 'findBySecret', 'isLive', 'rotate', 'markAuthenticated', 'revokeSession', 'revokeAllOfSubject',
+  'moveSession', 'listOfSubject', 'purgeExpired'
 ] as const
 
 const DESTRUCTION_METHODS = ['openRequest', 'findLiveRequest', 'spendAttempt', 'checkCode', 'consumeRequest'] as const

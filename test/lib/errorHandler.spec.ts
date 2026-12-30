@@ -110,7 +110,7 @@ describe('util/errorHandler · one place answers an error', () => {
   })
 
   it('never shows a statement nor its values, details allowed or not', async () => {
-    const query = 'update "user" set "reset_password_token" = $1'
+    const query = 'update "user" set "reset_password_tokens" = $1'
     const failed = () => thrown(`Failed query: ${query}\nparams: s3cret-token`, { query, params: ['s3cret-token'] })
     for (const hidden of [false, true]) {
       const { body } = await answer(failed(), hidden)

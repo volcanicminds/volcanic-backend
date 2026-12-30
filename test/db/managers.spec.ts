@@ -91,7 +91,7 @@ describe('database/managers (T-2.5)', () => {
 
       const confirmed: any = await users.retrieveUserById(tenant, pending.id)
       expect(confirmed.confirmed).toBe(true)
-      expect(confirmed.confirmationToken).toBeNull()
+      expect(confirmed.confirmationTokens).toEqual([])
       expect(await users.retrieveUserByConfirmationToken(tenant, pending.confirmationToken)).toBeNull()
 
       // An account created confirmed has nothing left to confirm.

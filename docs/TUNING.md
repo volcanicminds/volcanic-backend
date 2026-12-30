@@ -223,6 +223,10 @@ and the control stayed flat. The gain is the query builder: building and renderi
 `externalId` lookup costs 64 µs of CPU in Node, measured alone with no round trip. At
 concurrency 10 the single Node thread is the bottleneck, which is why the throughput gains most.
 
+The session behind an access token is read the same way, by `sid`: on PGlite 226 µs prepared (IQR 2.1%)
+against 297 µs built each time (2.6%), `session.isLive`, 30 December 2026, on a machine in use. It is one
+statement more per request made by a person.
+
 The login is **not** prepared: its lookup is under 0.1% of a 270 ms bcrypt verification, below
 any noise the bench can see.
 

@@ -102,7 +102,7 @@ export interface Manifest {
 }
 
 // Sensitive fields: never exposed vs write-only (form only, never read/list).
-const SENSITIVE_ALWAYS = ['token', 'externalId', 'mfaSecret', 'mfaEnrolment', 'refreshToken', 'resetPasswordToken', 'confirmationToken']
+const SENSITIVE_ALWAYS = ['token', 'externalId', 'mfaSecret', 'mfaEnrolment', 'refreshToken', 'resetPasswordTokens', 'confirmationTokens', 'confirmationToken']
 const SENSITIVE_WRITE_ONLY = ['password']
 
 /** The login flow of a plane: the routes a console drives, under the plane's prefix. */

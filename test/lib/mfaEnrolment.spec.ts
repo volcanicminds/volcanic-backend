@@ -52,7 +52,13 @@ async function build() {
   const server: any = fastify()
   await server.register(cookie, { secret: 'mfa-enrolment-cookie-secret-32-chars' })
   await server.register(jwtValidator, { secret: SECRET, sign: { expiresIn: '7200s' } })
-  server.decorate('sessionManager', fakeSessionStore().manager)
+  const sessions = fakeSessionStore().manager
+  // The two sessions the cookies of these tests name.
+  const later = new Date(Date.now() + 3_600_000)
+  for (const [sid, scope] of [['sid-1', 'tenant'], ['sid-2', 'control']]) {
+    await sessions.openSession(null, { sid, scope, subjectId: scope, secret: sid, idleExpiresAt: later, absoluteExpiresAt: later })
+  }
+  server.decorate('sessionManager', sessions)
   server.decorate('userManager', {
     isImplemented: () => true,
     isValidUser: async (u: any) => !!u && !u.blocked,

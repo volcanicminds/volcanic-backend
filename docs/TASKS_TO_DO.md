@@ -1,6 +1,6 @@
 # volcanic-backend, piano operativo
 
-Ultimo aggiornamento: 30 dicembre 2026, chiuse la 4.5, la 4.7, la 4.8 e la 4.9, con le prove su Postgres 18 e Docker;
+Ultimo aggiornamento: 30 dicembre 2026, chiuse la 4.5, la 4.7, la 4.8, la 4.9, la 4.10 e la 4.11, con le prove su Postgres 18 e Docker;
 29 dicembre 2026, chiuse la 4.1, la 4.2, la 4.3, la 4.4 e la 4.6; 28 dicembre 2026, fase 4 dalla revisione del codice; 2 dicembre 2026, piano creato.
 
 ## Contesto
@@ -321,3 +321,23 @@ che possiede la tabella.
     `test:lib`, 579 di `test:db` e 48 dell'esempio verdi.
   - Lo schema del control plane, se non è `public`, va creato prima del primo avvio: le migrazioni
     creano quello dei tenant, non questo.
+
+- [x] **4.10 Un'uscita vale subito.** Il token di accesso di una sessione chiusa o scaduta non apre
+  più niente dalla richiesta seguente, chiunque ne abbia una copia. Verifica: con il token copiato
+  prima dell'uscita, una rotta riservata risponde 401 `SESSION_ENDED`, una pubblica risponde come a un
+  anonimo e gli altri dispositivi restano collegati.
+  - Il controllo legge la riga della sessione per `sid` a ogni richiesta e non la scrive
+    (`docs/AUTHORIZATION_V5.md` §9.4). Costa una query in più per richiesta di una persona, preparata:
+    226 µs su PGlite contro 297 senza prepararla.
+  - 30 dicembre 2026: test in `test/db/passwordSessions.spec.ts`, `test/db/sessions.spec.ts` e, su un
+    server vero con Postgres 18, `test/e2e-mt-pg/renewal.e2e.spec.ts`. Tolto il controllo, tre test
+    falliscono.
+- [x] **4.11 Un estraneo non annulla i link già spediti.** Chi conosce un indirizzo può chiedere altri
+  link, ma quelli già spediti restano validi fino alla loro scadenza. Verifica: dopo più richieste di
+  un estraneo, il primo link reimposta la password.
+  - Un account ha al massimo cinque link validi per tipo, uno al minuto; il primo usato chiude gli
+    altri. Vale per la nuova password e per la conferma dell'indirizzo. Un amministratore ne ottiene
+    sempre uno, al posto del più vecchio.
+  - 30 dicembre 2026: su Postgres 18.6 verdi 769 test di `test:db` (1 in attesa), 1.145 di `test:lib`,
+    73 di migrazioni, 4 sul numero di query e 126 a più tenant; 48 dell'esempio. Con un solo link per
+    volta, tre test falliscono.

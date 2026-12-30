@@ -6,7 +6,7 @@
 //
 import { expect } from 'expect'
 import bcrypt from 'bcrypt'
-import { eq } from 'drizzle-orm'
+import { eq, sql } from 'drizzle-orm'
 import fastify from 'fastify'
 import jwtValidator from '@fastify/jwt'
 import cookie from '@fastify/cookie'
@@ -533,6 +533,55 @@ describe('database/managers · a new password and the sessions of the account', 
     expect(await here.renew()).toBe(200)
   })
 
+  describe('an access token whose session has ended (docs/AUTHORIZATION_V5.md §9.4)', () => {
+    const guardedRoute = (id: string) => ['POST', `/users/${id}/block`, { reason: 'x' }] as const
+    /** What the holder of a copy gets with the access token alone, out of the browser it was taken from. */
+    const answerTo = async (held: { token?: string; cookies: Record<string, string> }, [method, url, payload]: readonly [any, string, any?]) => {
+      const headers = held.token ? { authorization: `Bearer ${held.token}` } : {}
+      const res = await server.inject({ method, url, headers, cookies: held.cookies, ...(payload ? { payload } : {}) })
+      return { status: res.statusCode, body: JSON.parse(res.body || 'null'), cleared: res.cookies.map((c: any) => c.name).sort() }
+    }
+
+    for (const mode of ['BEARER', 'COOKIE'] as const) {
+      it(`opens nothing after the logout, and the other devices stay in: ${mode}`, async () => {
+        await serve(mode)
+        const boss = await account('boss@acme.test', ['admin'])
+        const anna = await account('anna@acme.test')
+        const [here, there] = [await device('boss@acme.test'), await device('boss@acme.test')]
+        const copy = structuredClone(here.held)
+        expect((await answerTo(copy, guardedRoute(anna.id))).status).toBe(200)
+
+        expect((await here.send('POST', '/auth/logout')).status).toBe(200)
+        const refused = await answerTo(copy, guardedRoute(anna.id))
+        expect(refused).toMatchObject({ status: 401, body: { code: 'SESSION_ENDED' } })
+        expect(refused.cleared).toEqual(mode === 'COOKIE' ? ['auth_token', 'refresh_token'] : [])
+        // A public route goes on as anonymous: a second logout and the next login are answered.
+        expect(await answerTo(copy, ['GET', '/me'])).toMatchObject({ status: 200, body: { id: null } })
+        expect((await answerTo(copy, ['POST', '/auth/logout'])).status).toBe(200)
+        expect(await there.identity()).toBe(boss.id)
+      })
+    }
+
+    it('opens nothing past the end of the session, and a request never moves its clocks', async () => {
+      await serve('BEARER')
+      const anna = await account('anna@acme.test')
+      const here = await device('anna@acme.test')
+      const session = () => table(db.raw, 'session')
+      const [before] = await db.raw.db.select().from(session())
+      expect(await here.identity()).toBe(anna.id)
+      expect(await db.raw.db.select().from(session())).toEqual([before])
+      await db.raw.db.update(session()).set({ absoluteExpiresAt: new Date(Date.now() - 1000) })
+      expect(await here.identity()).toBeNull()
+    })
+
+    it('goes on by itself where no registry is kept', async () => {
+      await serve('BEARER', { sessions: { isImplemented: () => false } })
+      const anna = await account('anna@acme.test')
+      const here = await device('anna@acme.test')
+      expect(await here.identity()).toBe(anna.id)
+    })
+  })
+
   it('refuses a token in the header that names nobody, on a public route too', async () => {
     await serve('BEARER')
     const anna = await account('anna@acme.test')
@@ -613,6 +662,15 @@ describe('database/managers · a new password and the sessions of the account', 
       expect(resets.filter(Boolean)).toHaveLength(1)
     })
 
+    /** Every link of an account, as if it had been mailed `seconds` earlier. */
+    const age = async (id: string, field: 'resetPasswordTokens' | 'confirmationTokens', seconds: number) => {
+      const older = ((await row(id))[field] as string[]).map((entry) => {
+        const [deadline, hash] = entry.split('.')
+        return `${Number(deadline) - seconds}.${hash}`
+      })
+      await db.raw.db.update(accounts()).set({ [field]: older }).where(eq(column(accounts(), 'id'), id as never))
+    }
+
     it('reset a password with one link a minute, whoever asks again', async () => {
       await serve('BEARER')
       const anna = await account('anna@acme.test')
@@ -620,17 +678,57 @@ describe('database/managers · a new password and the sessions of the account', 
       expect(answers).toEqual(Array(3).fill(answers[0]))
       expect(resets).toEqual([null, expect.any(String), null])
 
-      const minuteAgo = { resetPasswordTokenAt: new Date(Date.now() - 61_000) }
-      await db.raw.db.update(accounts()).set(minuteAgo).where(eq(column(accounts(), 'id'), anna.id as never))
+      await age(anna.id, 'resetPasswordTokens', 61)
       await forgot('anna@acme.test')
       expect(resets[3]).toEqual(expect.any(String))
-      expect(await reset(resets[1])).toBe(403)
       expect(await reset(resets[3])).toBe(200)
+      // One use ends every link mailed for it.
+      expect((await row(anna.id)).resetPasswordTokens).toEqual([])
+      expect(await reset(resets[3])).toBe(403)
 
       // The space holds strangers off: whoever may mint a link for somebody else always gets one.
       const [first, second] = [await users.forgotPassword(tenant, 'anna@acme.test', 600), await users.forgotPassword(tenant, 'anna@acme.test', 600)]
       expect(second).toEqual(expect.any(String))
       expect(second).not.toBe(first)
+    })
+
+    it('stay good when a stranger keeps asking for others, five at the most', async () => {
+      await serve('BEARER')
+      const anna = await account('anna@acme.test')
+      // The age of a link is read from its deadline: a life a minute longer makes those before a minute old.
+      const ask = async (minute: number, spaced = true) => await users.forgotPassword(tenant, 'anna@acme.test', 3600 + minute * 61, { spaced })
+      const own = await ask(0)
+      const asked = []
+      for (let minute = 1; minute <= 6; minute++) asked.push(Boolean(await ask(minute)))
+      expect(asked).toEqual([true, true, true, true, false, false])
+      const held = (await row(anna.id)).resetPasswordTokens
+      expect(held).toHaveLength(5)
+
+      expect(await reset(own)).toBe(200)
+
+      // An administrator always gets one, in place of the oldest.
+      for (let link = 0; link < 5; link++) await ask(link, false)
+      const before = (await row(anna.id)).resetPasswordTokens
+      expect(await ask(9, false)).toEqual(expect.any(String))
+      expect((await row(anna.id)).resetPasswordTokens).toEqual([...before.slice(1), expect.any(String)])
+    })
+
+    it('leave room for others once their deadline has passed', async () => {
+      const anna = await account('anna@acme.test')
+      for (let link = 0; link < 5; link++) await users.forgotPassword(tenant, 'anna@acme.test', 3600)
+      await age(anna.id, 'resetPasswordTokens', 61)
+      expect(await users.forgotPassword(tenant, 'anna@acme.test', 3600, { spaced: true })).toBeNull()
+      await age(anna.id, 'resetPasswordTokens', 3600)
+      expect(await users.forgotPassword(tenant, 'anna@acme.test', 3600, { spaced: true })).toEqual(expect.any(String))
+      expect((await row(anna.id)).resetPasswordTokens).toHaveLength(1)
+    })
+
+    it('are found through an index, whatever the number of accounts', async () => {
+      const plan = await db.raw.db.transaction(async (tx: any) => {
+        await tx.execute(sql`set local enable_seqscan = off`)
+        return await tx.execute(sql`explain select 1 from ${accounts()} where ${column(accounts(), 'resetPasswordTokens')} @> array['1.x']::text[]`)
+      })
+      expect(JSON.stringify(plan.rows)).toContain('user_reset_tokens_idx')
     })
 
     it('end with the address they were sent to, and not when the same one is saved again', async () => {
@@ -639,21 +737,17 @@ describe('database/managers · a new password and the sessions of the account', 
       await users.forgotPassword(tenant, 'anna@acme.test', 600)
       const waits: any = await users.createUser(tenant, { email: 'waits@acme.test', password: PASSWORD })
       const [annaBefore, waitsBefore] = [await row(anna.id), await row(waits.id)]
-      expect([annaBefore.resetPasswordToken, waitsBefore.confirmationToken]).toEqual([expect.any(String), expect.any(String)])
+      expect([annaBefore.resetPasswordTokens, waitsBefore.confirmationTokens]).toEqual([[expect.any(String)], [expect.any(String)]])
 
       await users.updateUserById(tenant, anna.id, { email: ' ANNA@acme.test ' } as any)
       await users.updateUserById(tenant, waits.id, { email: 'Waits@Acme.test' } as any)
-      const [{ resetPasswordToken, resetPasswordTokenAt }, { confirmationToken }] = [await row(anna.id), await row(waits.id)]
-      expect({ resetPasswordToken, resetPasswordTokenAt }).toEqual({
-        resetPasswordToken: annaBefore.resetPasswordToken,
-        resetPasswordTokenAt: annaBefore.resetPasswordTokenAt
-      })
-      expect(confirmationToken).toBe(waitsBefore.confirmationToken)
+      expect((await row(anna.id)).resetPasswordTokens).toEqual(annaBefore.resetPasswordTokens)
+      expect((await row(waits.id)).confirmationTokens).toEqual(waitsBefore.confirmationTokens)
 
       await users.updateUserById(tenant, anna.id, { email: 'anna.new@acme.test' } as any)
       await users.updateUserById(tenant, waits.id, { email: 'waits.new@acme.test' } as any)
-      expect(await row(anna.id)).toMatchObject({ resetPasswordToken: null, resetPasswordTokenAt: null, confirmed: true })
-      expect(await row(waits.id)).toMatchObject({ confirmationToken: null, confirmed: false })
+      expect(await row(anna.id)).toMatchObject({ resetPasswordTokens: [], confirmed: true })
+      expect(await row(waits.id)).toMatchObject({ confirmationTokens: [], confirmed: false })
       expect(await users.renewConfirmationToken(tenant, 'waits.new@acme.test')).toBeTruthy()
     })
 
@@ -662,11 +756,12 @@ describe('database/managers · a new password and the sessions of the account', 
       const anna = await account('anna@acme.test')
       const code = await users.forgotPassword(tenant, 'anna@acme.test', 600)
       const waits: any = await users.createUser(tenant, { email: 'waits@acme.test', password: PASSWORD })
-      const { confirmationToken } = await row(waits.id)
+      const { confirmationTokens } = await row(waits.id)
       for (const { id } of [anna, waits]) expect(await users.resetExternalId(tenant, id)).toEqual(expect.any(String))
-      expect(await row(anna.id)).toMatchObject({ resetPasswordToken: null, resetPasswordTokenAt: null })
+      expect(await row(anna.id)).toMatchObject({ resetPasswordTokens: [] })
       expect(await reset(code as string)).toBe(403)
-      expect((await row(waits.id)).confirmationToken).toBe(confirmationToken)
+      expect(confirmationTokens).toHaveLength(1)
+      expect((await row(waits.id)).confirmationTokens).toEqual(confirmationTokens)
     })
 
     it('never sit in the database as they were mailed', async () => {
@@ -674,14 +769,13 @@ describe('database/managers · a new password and the sessions of the account', 
       const reset = await users.forgotPassword(tenant, 'pending@acme.test', 600)
       const stored = await row(pending.id)
       expect(pending.confirmationToken).toBeTruthy()
-      expect(stored.resetPasswordToken).toMatch(/^[0-9a-f]{64}$/)
       // The deadline in clear beside the hash: it tells how old the token is.
-      expect(stored.confirmationToken).toMatch(/^\d+\.[0-9a-f]{64}$/)
+      for (const kept of [stored.resetPasswordTokens, stored.confirmationTokens]) expect(kept).toEqual([expect.stringMatching(/^\d+\.[0-9a-f]{64}$/)])
       expect(JSON.stringify(stored)).not.toContain(pending.confirmationToken)
       expect(JSON.stringify(stored)).not.toContain(reset)
       // What the column holds opens nothing.
-      expect(await users.retrieveUserByConfirmationToken(tenant, stored.confirmationToken)).toBeNull()
-      expect(await users.retrieveUserByResetPasswordToken(tenant, stored.resetPasswordToken)).toBeNull()
+      expect(await users.retrieveUserByConfirmationToken(tenant, stored.confirmationTokens[0])).toBeNull()
+      expect(await users.retrieveUserByResetPasswordToken(tenant, stored.resetPasswordTokens[0])).toBeNull()
     })
 
     it('are spent once, whichever of two requests arrives first', async () => {
@@ -735,7 +829,7 @@ describe('database/managers · a new password and the sessions of the account', 
       expect(mailed.map(Boolean)).toEqual([false, false, false, false, true])
     })
 
-    it('replace the one before when asked again, which stops working', async () => {
+    it('are asked again beside the one before, and the first one used ends both', async () => {
       await serve('BEARER')
       const first = await waiting('waiting@acme.test', 120)
       await resend('Waiting@Acme.test')
@@ -745,10 +839,10 @@ describe('database/managers · a new password and the sessions of the account', 
       expect(left > 24 * 60 * 60 - 60 && left <= 24 * 60 * 60).toBe(true)
       expect(JSON.stringify(await row(first.id))).not.toContain(second)
 
-      expect(await confirm(first.confirmationToken)).toBe(403)
-      expect((await row(first.id)).confirmed).toBe(false)
-      expect(await confirm(String(second))).toBe(200)
-      expect((await row(first.id)).confirmed).toBe(true)
+      expect((await row(first.id)).confirmationTokens).toHaveLength(2)
+      expect(await confirm(first.confirmationToken)).toBe(200)
+      expect(await row(first.id)).toMatchObject({ confirmed: true, confirmationTokens: [] })
+      expect(await confirm(String(second))).toBe(403)
     })
 
     it('are minted once a minute for one account, one after the other or together', async () => {
@@ -771,7 +865,7 @@ describe('database/managers · a new password and the sessions of the account', 
     it('are minted for an account that has none left', async () => {
       await serve('BEARER')
       const bare = await waiting('waiting@acme.test', 0)
-      await db.raw.db.update(accounts()).set({ confirmationToken: null }).where(eq(column(accounts(), 'id'), bare.id as never))
+      await db.raw.db.update(accounts()).set({ confirmationTokens: [] }).where(eq(column(accounts(), 'id'), bare.id as never))
       await resend('waiting@acme.test')
       expect(await confirm(String(mailed[0]))).toBe(200)
     })

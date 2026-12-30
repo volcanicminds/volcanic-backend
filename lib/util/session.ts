@@ -209,8 +209,7 @@ export function sessionRegistryEnabled(manager: { isImplemented?: () => boolean 
 /** Whether the session `sid` goes on, under whatever identifier and secret it has now. */
 export async function isLiveSession(req: FastifyRequest, ctx: DataHandle, sid: string): Promise<boolean> {
   const sessions = req.server['sessionManager']
-  // No secret is empty, so the answer is about the row alone.
-  return sessionRegistryEnabled(sessions) && (await sessions.findBySecret(ctx, '', 0, sid)).outcome === 'named'
+  return sessionRegistryEnabled(sessions) && (await sessions.isLive(ctx, sid))
 }
 
 /** An account as it was read: its identifier may have been renewed since. */

@@ -186,9 +186,11 @@ asks for another token with `POST /auth/resend-confirmation`; the same address s
 The new address keeps the confirmed state of the account, because the administrator who writes it vouches
 for it.
 
-**`/auth/forgot-password` makes one token a minute for an address.** Within that minute the token already
-mailed stays good, no other is made and `global.postForgotPassword` finds none to deliver. The answer is
-the same either way. A request by an administrator always gets a new one. Deliver the token to the address
+**`/auth/forgot-password` makes one token a minute for an address, and five good at once.** Past either
+limit no other is made and `global.postForgotPassword` finds none to deliver. The answer is the same
+either way. A new token ends none of those mailed before: each lasts until its own deadline, so whoever
+knows an address cannot take away the link its owner is about to open. The first one spent ends them
+all. A request by an administrator always gets a new one, in place of the oldest past five. Deliver the token to the address
 the account holds, read with the same lookup, never to the one in the request: the two can be written
 differently. An `email` that is not valid answers 400, with a `username` beside it too.
 
@@ -200,8 +202,11 @@ has ended. While it goes on they stay: a request sent just before a change of pa
 identifier, and must not take away the cookies the change has written.
 
 **A renewal does not undo a logout.** In both modes it reads the session again before it answers, and one
-that ended meanwhile gets 401, no tokens and no cookies. What is left is the access token of a renewal
-that had already answered: it is good until it expires, and its refresh token renews nothing.
+that ended meanwhile gets 401, no tokens and no cookies.
+
+**A closed session ends its access token too.** After a logout, the closing of one session or the end of
+its time, a request with the access token of that session gets 401 `SESSION_ENDED`; on a public route it
+goes on as anonymous. The other sessions of the account are not touched.
 
 ### 2.4 Listing and closing sessions
 
@@ -266,17 +271,17 @@ it (for example a link that calls `POST /auth/confirm-email` with `{ code }`), a
 reset token of `forgot-password`. A registration on a taken address leaves it unset, so deliver
 after the response, or the two differ in latency.
 
-Both tokens exist in clear only there: the row keeps their SHA-256, so a copy of the database
+Both tokens exist in clear only there: the row keeps their deadline and their SHA-256, so a copy of the database
 confirms no address and resets no password. Each works once and for a time, `CONFIRMATION_TOKEN_TTL`
 (a day) and `RESET_PASSWORD_TOKEN_TTL` (an hour); after that the answer is 403.
 
 **A confirmation token that expired, or a mail that never arrived, is asked again** with
 `POST /auth/resend-confirmation` and `{ email }`. The answer is `{ ok: true }` for every address. An
-account that exists, is not confirmed and is not blocked gets a new token, which replaces the one
-before and reaches the project as the first did: `req.confirmationToken` in `global.postAuth`, set only
+account that exists, is not confirmed and is not blocked gets a new token beside those still good, and
+it reaches the project as the first did: `req.confirmationToken` in `global.postAuth`, set only
 when there is something to deliver, to the address in `req.data().email`. An account gets one token a
-minute at the most, the one of its creation included; a request inside that minute mints nothing and
-says nothing about it. An administrator can still confirm the account by hand.
+minute at the most and five good at once, the one of its creation included; past either limit nothing is
+minted and the answer does not say so. The first one used confirms the address and ends the others. An administrator can still confirm the account by hand.
 
 ### 2.6 The login flow
 

@@ -235,7 +235,7 @@ function behaviours(name: string, open: () => Promise<Migrated>) {
       const asked = Date.now()
       const confirmed = await change({ confirmed: true, confirmedAt: forged })
       expect(new Date(confirmed.confirmedAt).getTime()).toBeGreaterThanOrEqual(asked)
-      expect(confirmed.confirmationToken).toBeNull()
+      expect(confirmed.confirmationTokens).toEqual([])
       // Saving a form that sends it back dates nothing again.
       expect((await change({ confirmed: true })).confirmedAt).toEqual(confirmed.confirmedAt)
       expect((await change({ confirmedAt: forged })).confirmedAt).toEqual(confirmed.confirmedAt)

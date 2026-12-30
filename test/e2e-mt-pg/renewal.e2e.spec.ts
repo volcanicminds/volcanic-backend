@@ -114,8 +114,13 @@ describe('Renewal across containers on real Postgres (T-11.11)', function () {
     }
   })
 
-  it('stops renewing after a logout, which is what a logout was supposed to mean', async () => {
+  it('stops the access token and the renewal at a logout, which is what a logout was supposed to mean', async () => {
     const opened = await session(ACME.slug, ACME.adminEmail, ACME.adminPassword)
+    const list = async () => {
+      const res = await inject({ method: 'GET', url: '/users', headers: { authorization: `Bearer ${opened.token}`, [HEADER]: ACME.slug } })
+      return [res.statusCode, body(res).code]
+    }
+    expect(await list()).toEqual([200, undefined])
 
     const out = await inject({
       method: 'POST',
@@ -123,6 +128,7 @@ describe('Renewal across containers on real Postgres (T-11.11)', function () {
       headers: { authorization: `Bearer ${opened.token}`, [HEADER]: ACME.slug }
     })
     expect(out.statusCode).toBe(200)
+    expect(await list()).toEqual([401, 'SESSION_ENDED'])
 
     const res = await renew(ACME.slug, opened.refreshToken)
     expect(res.statusCode).toBe(401)

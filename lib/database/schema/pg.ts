@@ -66,9 +66,9 @@ export function appTables(schemaName: string) {
       blocked: boolean('blocked').notNull().default(false),
       blockedReason: text('blocked_reason'),
       blockedAt: timestamp('blocked_at', { withTimezone: true }),
-      resetPasswordToken: text('reset_password_token'),
-      resetPasswordTokenAt: timestamp('reset_password_token_at', { withTimezone: true }),
-      confirmationToken: text('confirmation_token'),
+      // The links mailed and still good, `<epochSeconds>.<SHA-256>` each: a new one ends none of them.
+      resetPasswordTokens: text('reset_password_tokens').array().notNull().default(sql`'{}'::text[]`),
+      confirmationTokens: text('confirmation_tokens').array().notNull().default(sql`'{}'::text[]`),
       roles: text('roles').array().notNull().default(sql`'{}'::text[]`),
       // Facts about the person a policy reads (department, project), always a list per key. The
       // framework stores them and decides nothing with them: what an attribute grants is the
@@ -93,12 +93,12 @@ export function appTables(schemaName: string) {
       uniqueIndex('user_email_uq').on(sql`lower(${t.email})`),
       uniqueIndex('user_external_id_uq').on(t.externalId),
       uniqueIndex('user_username_uq').on(t.username).where(sql`${t.username} is not null`),
-      index('user_reset_token_idx').on(t.resetPasswordToken),
-      index('user_confirmation_token_idx').on(t.confirmationToken),
+      index('user_reset_tokens_idx').using('gin', t.resetPasswordTokens),
+      index('user_confirmation_tokens_idx').using('gin', t.confirmationTokens),
       index('user_deleted_at_idx').on(t.deletedAt)
     ]
   )
-  sensitive(user, 'password', 'mfaSecret', 'mfaEnrolment', 'resetPasswordToken', 'confirmationToken')
+  sensitive(user, 'password', 'mfaSecret', 'mfaEnrolment', 'resetPasswordTokens', 'confirmationTokens')
 
   const token = table(
     'token',

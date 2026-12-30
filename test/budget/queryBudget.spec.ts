@@ -21,10 +21,10 @@ import { openWorld, SCENARIOS, type HttpWorld, type WorldOptions } from '../../s
 
 const BUDGET: Record<string, number> = {
   health: 0,
-  // The registry row the token names, then the subject.
-  'users.me': 2,
-  // The same two, the page, its count.
-  'users.list': 4
+  // The registry row the token names, the subject, then its session.
+  'users.me': 3,
+  // The same three, the page, its count.
+  'users.list': 5
 }
 
 const USERS = 30

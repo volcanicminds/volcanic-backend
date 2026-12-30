@@ -97,9 +97,8 @@ responds `409 VERSION_CONFLICT`; one that names none is unconditional.
 | `blocked` | boolean | no | `false` | |
 | `blocked_reason` | text | yes | | |
 | `blocked_at` | timestamp | yes | | |
-| `reset_password_token` | text | yes | | SHA-256 of the token sent by mail, which carries its own `<epochSeconds>.` expiry prefix. Never selected by default |
-| `reset_password_token_at` | timestamp | yes | | |
-| `confirmation_token` | text | yes | | `<epochSeconds>.<SHA-256>` of the token sent by mail: the deadline stays readable, so another one is minted once a minute at the most. Never selected by default |
+| `reset_password_tokens` | text[] | no | `{}` | `<epochSeconds>.<SHA-256>` of each token sent by mail and still good, five at the most: the deadline stays readable, so another one is minted once a minute at the most. Never selected by default |
+| `confirmation_tokens` | text[] | no | `{}` | the same for the tokens that confirm the address. Never selected by default |
 | `roles` | text[] | no | `[]` | role **codes**, resolved against the role catalogue at boot |
 | `attributes` | jsonb | no | `{}` | **new in v5**: facts about the person a policy reads, always a list per name (`{ "department": ["sales"] }`, one value is a list of one). Written by `POST` and `PUT /users/:id` under `users`, never by `PUT /users/me` nor by `POST /auth/register`; names `^[a-z][a-z0-9_]*$` up to 64 characters, at most 32 names, at most 64 distinct values each, values 1 to 128 characters. The framework stores them and grants nothing with them: what a value opens is the reader's rule (the RAG reads them for its clearance) |
 | `is_founder` | boolean | no | `false` | **new in v5**: replaces the process-wide `ADMIN_EMAIL` comparison. Founder is a property of the row in its container, not of the environment |
@@ -114,7 +113,7 @@ responds `409 VERSION_CONFLICT`; one that names none is unconditional.
 | `deleted_at` | timestamp | yes | | soft delete |
 
 **Indexes**: unique on `lower(email)`, unique on `external_id`, unique on `username` where not null,
-index on `reset_password_token`, index on `confirmation_token`, index on `deleted_at`.
+GIN index on `reset_password_tokens`, GIN index on `confirmation_tokens`, index on `deleted_at`.
 
 **Removed from v4**: nothing. Every v4 field survives; `is_founder` and `attributes` are added.
 
@@ -441,7 +440,7 @@ Columns: same authentication surface as `user` (`id`, `external_id`, `email`, `p
 | `roles` | text[] | no | `[]` | **system role codes only**, all prefixed `system:` |
 | `mfa_enabled` | boolean | no | `false` | strongly recommended: it is the preferred second factor of tenant destruction, the other being a code by email (docs/API_V5.md §6.2) |
 
-It carries **no** `confirmed` / `confirmation_token`: system users are provisioned, never
+It carries **no** `confirmed` / `confirmation_tokens`: system users are provisioned, never
 self-registered. There is no public registration route for them.
 
 ### 3.3 `impersonation`
@@ -530,7 +529,7 @@ themselves in `lib/database/schema/pg.ts`:
 
 | Table | Sensitive fields |
 |---|---|
-| `user` | `password`, `mfaSecret`, `mfaEnrolment`, `resetPasswordToken`, `confirmationToken` |
+| `user` | `password`, `mfaSecret`, `mfaEnrolment`, `resetPasswordTokens`, `confirmationTokens` |
 | `token` | `pairingCodeHash` |
 | `session` | `secretHash`, `previousSecretHash` |
 | `auth_flow` | `secretHash`, `challengeHash`, `stateHash`, `external` |

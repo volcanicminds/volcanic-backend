@@ -129,14 +129,17 @@ export interface UserManagement {
   retrieveUserByPassword(ctx: DataHandle, email: string, password: string): Promise<UserRecord | null>
 
   changePassword(ctx: DataHandle, email: string, password: string, oldPassword: string): Promise<boolean>
-  /** With `spaced`, null while the token before is younger than a minute: it stays good. */
+  /**
+   * With `spaced`, null while the token before is younger than a minute or five are good. A new one
+   * ends none of those before; without `spaced` it takes the place of the oldest past five.
+   */
   forgotPassword(ctx: DataHandle, email: string, ttlSeconds?: number, options?: { spaced?: boolean }): Promise<string | null>
   // The tokens that travel by mail are stored as SHA-256: createUser and forgotPassword return the
   // clear one, once. With `token`, these two spend it in the same UPDATE, and false means that
   // another request spent it first.
   resetPassword(ctx: DataHandle, user: { id: string }, password: string, token?: string): Promise<boolean>
   userConfirmation(ctx: DataHandle, user: { id: string }, token?: string): Promise<boolean>
-  /** Another confirmation token for an account that waits for one, or null; one a minute at the most. */
+  /** One more confirmation token for an account that waits, or null: one a minute, five good at once. */
   renewConfirmationToken(ctx: DataHandle, email: string, ttlSeconds?: number): Promise<string | null>
 
   blockUserById(ctx: DataHandle, id: string, reason: string): Promise<boolean>
@@ -198,9 +201,10 @@ both planes, and both block routes call it: a flow whose first factor is proven 
 password that proved it.
 
 `renewConfirmationToken` answers null, and writes nothing, for an address without an account, for one
-confirmed, blocked or removed, and for one whose last token is less than a minute old, two calls
-together included. The framework's row keeps `<epochSeconds>.<SHA-256>` of the confirmation token: the
-deadline beside the hash tells how old the token is.
+confirmed, blocked or removed, for one whose last token is less than a minute old, two calls together
+included, and for one with five good tokens. The framework's row keeps `<epochSeconds>.<SHA-256>` of each
+mailed token, of the reset and of the confirmation alike: the deadline beside the hash tells how old it is
+and when it leaves the list.
 
 **Changes from v4**: `disableUserById` is removed (it duplicated `blockUserById`);
 `forceDisableMfaForAdmin(email)` becomes `forceDisableMfa(ctx, userId)` (the old name described
@@ -599,6 +603,9 @@ export interface SessionManagement {
    * back as `named`, and the caller decides whether the credential was minted for its subject.
    */
   findBySecret(ctx: DataHandle, secret: string, graceSeconds: number, sid?: string): Promise<SessionLookup>
+
+  /** Whether the session `sid` goes on. Asked at every request that carries a session token: one read, no write. */
+  isLive(ctx: DataHandle, sid: string): Promise<boolean>
 
   /** Spends the current generation and writes the next one. Null when the generation is stale. */
   rotate(

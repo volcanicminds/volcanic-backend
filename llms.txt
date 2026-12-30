@@ -2030,7 +2030,7 @@ manifest is for.
 
   A table built by a factory, one per container, calls it inside the factory. On every table,
   declared or not, `DEFAULT_SENSITIVE_FIELDS` applies (`password`, `mfaSecret`, `mfaEnrolment`,
-  `resetPasswordToken`, `confirmationToken`). `sensitiveFields` in `QueryOptions` **adds** to the
+  `resetPasswordTokens`, `confirmationTokens`). `sensitiveFields` in `QueryOptions` **adds** to the
   two and never takes away: an empty list changes nothing.
 - **`extraWhere` is AND-ed last**, after everything the URL asked for and `_logic` included, so no
   expression a client can write reaches around a row-level-security rule.
@@ -3182,7 +3182,7 @@ session as well, with the reason `blocked`: an unblock brings none of them back.
 
 The rotation of `externalId` is the emergency level, not the routine one: it is a public identifier that
 appears in responses and that integrations store. The two levels below it are `/auth/logout`, which revokes the
-single session the caller holds, and the reuse detection of the renewal, which revokes a session by itself when
+single session the caller holds and with it its access token, and the reuse detection of the renewal, which revokes a session by itself when
 a spent credential comes back. The mechanism in full: `docs/AUTHORIZATION_V5.md` §9.
 
 ### 6.1.1 Dual mode configuration
@@ -3191,7 +3191,7 @@ a spent credential comes back. The mechanism in full: `docs/AUTHORIZATION_V5.md`
 
 1.  **Cookie Mode** (`AUTH_MODE=COOKIE`), **the default**: login sets two `HttpOnly`, `SameSite=Strict`, signed cookies (`Secure` unless `NODE_ENV` is `development`, `memory` or `test`, or `COOKIE_INSECURE=true`), the access token (`Path=/`) and the refresh credential (limited to the renewal route); the body carries `token: null`, `refreshToken: null`. Both cookies live as long as the session, until the row's earlier deadline, while the access token inside keeps its own `exp`: once expired it counts as no token, and a logout still reads from it which session to close. A completed login also leaves `auth_device` (`/auth`) or `control_device` (`/system/auth`), signed, 90 days: no credential, it only gives that browser its own count of wrong passwords. Renewal: `POST /auth/refresh-token` with an empty body, answered with a new access cookie **and a new refresh cookie**, or `401 REFRESH_REQUIRED`. The platform plane has its own pair (`control_token`, `control_refresh_token`). The tenant pair is `auth_token` and `refresh_token`. A login in progress is not a session: its flow credential (`vf1.`) has its own signed cookie per plane (`auth_flow` on `/auth/flow`, `control_flow` on `/system/auth/flow`), sent only to the flow routes and never read as a session. An impersonation is a tenant session: it is written to the tenant access cookie (the tenant refresh cookie is cleared, because an impersonation does not renew), while the operator's control pair stays. The header accepts integration tokens only: a session token there is `401 CREDENTIAL_CHANNEL`. Requires `COOKIE_SECRET`; admin and API on the same site. `COOKIE_PATH_PREFIX` when a proxy strips a path prefix.
 2.  **Bearer Token Mode** (`AUTH_MODE=BEARER`): tokens in the login body, `Authorization: Bearer <token>` on every request, renewal with `{ refreshToken }` alone, answered with a new `token` and a new `refreshToken` that the client must store. For mobile apps and clients without a cookie jar.
-    - **Logout**: `/auth/logout` revokes the session row and, in cookie mode, clears both cookies of the tenant plane; `/system/auth/logout` does the same on the platform. The session is the one named by a token this server signed, expired or not; any other token closes nothing. It answers 200 in every case.
+    - **Logout**: `/auth/logout` revokes the session row and, in cookie mode, clears both cookies of the tenant plane; `/system/auth/logout` does the same on the platform. The session is the one named by a token this server signed, expired or not; any other token closes nothing. It answers 200 in every case. From the next request on, the access token of an ended session is `401 SESSION_ENDED`, and no token at all on a public route: the row is read at every request that carries a `sid`, and written only by a renewal.
     - **Session management**: `GET /auth/sessions` lists where the caller is logged in (`sid`, `current`, the two clocks, `ip`, `userAgent`, and no secret of any kind), `DELETE /auth/sessions/:id` closes one; a session of somebody else answers **404**, exactly as one that does not exist, so a `sid` is never an oracle. Closing the current one is a logout. The platform twins are `GET`/`DELETE /system/auth/sessions[/:id]`. Without a registry both answer `404`. Expired rows are cleared by `npx volcanic sessions --purge [--tenants]` and, opportunistically, by about one renewal in fifty.
     - The refresh credential is **opaque** (`vs1.<routing>.<sid>.<secret>`) and means a row in the `session` table: a renewal consumes and rotates it, once in `SESSION_GRACE_SECONDS`: every other renewal in that window gets the same new credential, so a client always stores the one it receives. A spent one presented outside the window, however many renewals ago it was spent, is `401 SESSION_REUSE_DETECTED` and closes the session, and without a data layer the renewal routes answer `404`. The access token lasts `1h` by default (`JWT_EXPIRES_IN`) and carries `sid`.
 
@@ -4708,7 +4708,7 @@ without saying which container it acts on.
 | `systemUserManager` | `SystemUserManagement` | `@volcanicminds/backend/db` | `/system/auth/*` and `/system/users/*`: the platform's own identities | `retrieveSystemUserByEmail`/`ByExternalId`/`ById`, `createSystemUser`, `blockSystemUserById`,`retrieveMfaSecret`, `recordMfaCounter`, `findQuery`/`countQuery` |
 | `impersonationManager` | `ImpersonationManagement` | `@volcanicminds/backend/db` | `/tenants/:id/impersonate`: a **persisted, revocable** session | `openImpersonation`, `getImpersonation`, `revokeImpersonation`, `findQuery` |
 | `destructionManager` | `DestructionManagement` | `@volcanicminds/backend/db` | The two-phase destruction of a container | `openRequest`, `findLiveRequest`, `spendAttempt`, `checkCode`, `consumeRequest` |
-| `sessionManager` | `SessionManagement` | `@volcanicminds/backend/db`, or your own (Redis, say) | The session registry: renewal, rotation, reuse detection, logout. Without it there is **no renewal** | `openSession`, `findBySecret`, `rotate`, `revokeSession`, `revokeAllOfSubject`, `moveSession`, `listOfSubject`, `purgeExpired` |
+| `sessionManager` | `SessionManagement` | `@volcanicminds/backend/db`, or your own (Redis, say) | The session registry: renewal, rotation, reuse detection, logout. Without it there is **no renewal** | `openSession`, `findBySecret`, `isLive` (at every request with a session), `rotate`, `revokeSession`, `revokeAllOfSubject`, `moveSession`, `listOfSubject`, `purgeExpired` |
 
 **Gone:** `dataBaseManager`, with `synchronizeSchemas` (schemas are versioned migrations) and the
 generic `retrieveBy` over `global.entity` (there is no registry of consumer entities to resolve a
@@ -4909,8 +4909,8 @@ decides (the RAG opens a context from them). Shape and limits: `docs/SCHEMA_V5.m
   account exists. A form that showed "that email is taken" has nothing to show; the confirmation
   email is the channel that tells the real owner and does not answer to a stranger.
 - `POST /auth/resend-confirmation` with `{ email }` answers `{ ok: true }` for every address. Only an
-  account that exists, is not confirmed and is not blocked gets another token, one a minute at the
-  most, which replaces the one before. The project delivers it from `global.postAuth`, where
+  account that exists, is not confirmed and is not blocked gets another token, one a minute and five
+  good at once at the most, beside those before; the first one used ends the others. The project delivers it from `global.postAuth`, where
   `req.confirmationToken` is set as after a registration, and mails nothing when it is not.
 - Wrong passwords slow an address down: after 5 in a row they are checked one at a time, up to 5
   seconds apart, and with 5 requests already waiting the next one is **429 `AUTH_TOO_MANY_ATTEMPTS`**
@@ -5021,7 +5021,7 @@ session ends by inactivity (`SESSION_IDLE_TTL`) or at its absolute lifetime
 (`SESSION_ABSOLUTE_TTL`), whichever comes first.
 
 Revocation has two levels. `/auth/logout` revokes the session the caller holds and, in cookie mode,
-clears its cookies. `/auth/invalidate-tokens` revokes **every** session of the user and then rotates
+clears its cookies; the access token of that session answers `401 SESSION_ENDED` from the next request. `/auth/invalidate-tokens` revokes **every** session of the user and then rotates
 their `externalId`, which also invalidates the access tokens already signed; it is the answer to a
 compromised account, not the routine, because `externalId` is an identifier integrations store. The
 session routes of 11.1 (`/auth/sessions`, `/system/auth/sessions`) let a caller list and close its
@@ -5120,8 +5120,8 @@ UI. The full contract lives in the admin repo (`MANIFEST_DESIGN.md` + `manifest.
 - **`global.routes`** holds the mounted routes (`ConfiguredRoute[]`) for introspection — populated by the router on
   every boot.
 - **Sensitive policy** (always applied): `password` is write-only (in create/update bodies, never in read/list);
-  `token` / `externalId` / `mfaSecret` / `mfaEnrolment` / `refreshToken` / `resetPasswordToken` /
-  `confirmationToken` are always excluded.
+  `token` / `externalId` / `mfaSecret` / `mfaEnrolment` / `refreshToken` / `resetPasswordTokens` /
+  `confirmationTokens` / `confirmationToken` are always excluded.
 - **Snapshot for CI.** `MANIFEST_DUMP=<path>` writes the manifest to a file after boot; add `MANIFEST_DUMP_EXIT=true`
   to skip `listen()` and exit (a pure dump command, so the admin build is decoupled from a live backend).
   `MANIFEST_DUMP_PLANE=control` writes the platform console's manifest instead of the tenant one.

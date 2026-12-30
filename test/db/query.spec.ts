@@ -208,7 +208,7 @@ describe('database/query (T-2.4)', () => {
       // An internal caller has no response schema to strip them: the select must leave them out.
       const { records } = await find({ 'email:eq': 'Anna@acme.test' })
       expect(records[0]).toMatchObject({ id: '1', email: 'Anna@acme.test', externalId: 'x-1' })
-      for (const name of ['password', 'mfaSecret', 'resetPasswordToken', 'confirmationToken']) {
+      for (const name of ['password', 'mfaSecret', 'resetPasswordTokens', 'confirmationTokens']) {
         expect(records[0]).not.toHaveProperty(name)
       }
       // A route's own list adds to what the table declares, and an empty one takes nothing away.

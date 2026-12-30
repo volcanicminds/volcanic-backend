@@ -71,9 +71,8 @@ CREATE TABLE "user" (
 	"blocked" boolean DEFAULT false NOT NULL,
 	"blocked_reason" text,
 	"blocked_at" timestamp with time zone,
-	"reset_password_token" text,
-	"reset_password_token_at" timestamp with time zone,
-	"confirmation_token" text,
+	"reset_password_tokens" text[] DEFAULT '{}'::text[] NOT NULL,
+	"confirmation_tokens" text[] DEFAULT '{}'::text[] NOT NULL,
 	"roles" text[] DEFAULT '{}'::text[] NOT NULL,
 	"attributes" jsonb DEFAULT '{}'::jsonb NOT NULL,
 	"is_founder" boolean DEFAULT false NOT NULL,
@@ -100,8 +99,8 @@ CREATE INDEX "token_deleted_at_idx" ON "token" USING btree ("deleted_at");--> st
 CREATE UNIQUE INDEX "user_email_uq" ON "user" USING btree (lower("email"));--> statement-breakpoint
 CREATE UNIQUE INDEX "user_external_id_uq" ON "user" USING btree ("external_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "user_username_uq" ON "user" USING btree ("username") WHERE "user"."username" is not null;--> statement-breakpoint
-CREATE INDEX "user_reset_token_idx" ON "user" USING btree ("reset_password_token");--> statement-breakpoint
-CREATE INDEX "user_confirmation_token_idx" ON "user" USING btree ("confirmation_token");--> statement-breakpoint
+CREATE INDEX "user_reset_tokens_idx" ON "user" USING gin ("reset_password_tokens");--> statement-breakpoint
+CREATE INDEX "user_confirmation_tokens_idx" ON "user" USING gin ("confirmation_tokens");--> statement-breakpoint
 CREATE INDEX "user_deleted_at_idx" ON "user" USING btree ("deleted_at");--> statement-breakpoint
 -- Written by hand, drizzle-kit does not generate it: the database refuses to rewrite the
 -- governance log. The control set has the same block; scripts/check-migration-sets.mjs

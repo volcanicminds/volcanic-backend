@@ -3,8 +3,8 @@
 // The hot-path bench.
 //
 // Every authenticated request reads the same few rows before its handler runs: the tenant from
-// the registry, then the user or the integration token behind the credential, or the platform
-// operator on the control plane. This bench times those reads through the managers, called the
+// the registry, then the user and the session or the integration token behind the credential, or the
+// platform operator on the control plane. This bench times those reads through the managers, called the
 // way lib/loader/tenant.ts and lib/hooks/onRequest.ts call them, so a change inside a manager
 // shows up here and a change anywhere else does not.
 //
@@ -30,6 +30,7 @@ import { createMigrationRunner } from '../lib/database/migrations/runner.js'
 import { createUserManager } from '../lib/database/managers/user.js'
 import { createTokenManager } from '../lib/database/managers/token.js'
 import { createTenantManager } from '../lib/database/managers/tenant.js'
+import { createSessionManager } from '../lib/database/managers/session.js'
 import { createSystemUserManager } from '../lib/database/managers/systemUser.js'
 import { table, type RuntimeHandle, type TransactionalHandle } from '../lib/database/managers/runtime.js'
 import { migrationSets } from '../db.js'
@@ -80,6 +81,7 @@ interface BenchTenant {
   users: string[]
   emails: string[]
   tokens: string[]
+  sessions: string[]
 }
 
 interface World {
@@ -91,16 +93,21 @@ interface World {
   close(): Promise<void>
 }
 
-/** Inserts in batches and answers the external ids, in insertion order. */
-async function insertAll(handle: RuntimeHandle, name: string, rows: Record<string, unknown>[]): Promise<string[]> {
+/** Inserts in batches and answers what a request looks the rows up by, in insertion order. */
+async function insertAll(
+  handle: RuntimeHandle,
+  name: string,
+  rows: Record<string, unknown>[],
+  key: 'externalId' | 'sid' = 'externalId'
+): Promise<string[]> {
   const t = table(handle, name) as any
   const ids: string[] = []
   for (let i = 0; i < rows.length; i += 500) {
     const inserted = await handle.db
       .insert(t)
       .values(rows.slice(i, i + 500))
-      .returning({ externalId: t.externalId })
-    ids.push(...inserted.map((r: { externalId: string }) => r.externalId))
+      .returning({ id: t[key] })
+    ids.push(...inserted.map((r: { id: string }) => r.id))
   }
   return ids
 }
@@ -161,7 +168,14 @@ async function populate(provider: PostgresProvider, locators: string[], close: (
       'token',
       Array.from({ length: TOKENS_PER_TENANT }, (_, i) => ({ name: `token-${i + 1}` }))
     )
-    tenants.push({ id: row.id, slug: row.slug, handle, users, emails, tokens })
+    const until = new Date(Date.now() + 86_400_000)
+    const sessions = await insertAll(
+      handle,
+      'session',
+      users.map((subjectId) => ({ subjectId, scope: 'tenant', secretHash: `hash-of-${subjectId}`, idleExpiresAt: until, absoluteExpiresAt: until })),
+      'sid'
+    )
+    tenants.push({ id: row.id, slug: row.slug, handle, users, emails, tokens, sessions })
   }
 
   const tenantManager = createTenantManager({ openContainer: (id) => provider.openContainer(id) })
@@ -208,6 +222,7 @@ async function postgresWorld(url: string, poolMax: number): Promise<World> {
 const users = createUserManager()
 const tokens = createTokenManager()
 const systemUsers = createSystemUserManager()
+const sessions = createSessionManager()
 
 /** Deterministic, so two runs ask for the same rows in the same order. */
 function random(seed: number) {
@@ -254,6 +269,14 @@ const PATHS: BenchPath[] = [
     run: (world, pick) => {
       const t = pick(world.tenants)
       return users.retrieveUserByExternalId(t.handle, pick(t.users))
+    }
+  },
+  {
+    name: 'session.isLive',
+    ops: OPS,
+    run: (world, pick) => {
+      const t = pick(world.tenants)
+      return sessions.isLive(t.handle, pick(t.sessions))
     }
   },
   {

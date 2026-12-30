@@ -1,6 +1,7 @@
 import { and, eq, gt, inArray, isNull, lte, ne, or, sql } from 'drizzle-orm'
 import crypto from 'crypto'
 import type { DataHandle, Session, SessionLookup, SessionManagement } from '../../../types/global.js'
+import { firstBy } from '../prepared.js'
 import { aloneOn } from './alone.js'
 import { runtime, table, column } from './runtime.js'
 
@@ -128,6 +129,12 @@ export function createSessionManager(): SessionManagement {
       return stateOf(previous, now) === 'expired'
         ? { outcome: 'expired', session: previous }
         : { outcome: 'grace', session: previous }
+    },
+
+    async isLive(ctx: DataHandle, sid: string): Promise<boolean> {
+      const { handle, session } = sessions(ctx, 'isLive')
+      const row = await firstBy<Session>(handle.db, session, 'sid', sid)
+      return row !== null && stateOf(row, new Date()) === 'live'
     },
 
     /**
