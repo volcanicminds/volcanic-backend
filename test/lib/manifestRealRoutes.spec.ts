@@ -17,9 +17,10 @@ import * as commonSchemas from '../../lib/schemas/common.js'
 import * as systemUserSchemas from '../../lib/schemas/systemUser.js'
 import * as tenantSchemas from '../../lib/schemas/tenant.js'
 import * as accessLogSchemas from '../../lib/schemas/accessLog.js'
+import * as userSchemas from '../../lib/schemas/user.js'
 
 const SCHEMAS: Record<string, any> = {}
-for (const mod of [commonSchemas, systemUserSchemas, tenantSchemas, accessLogSchemas]) {
+for (const mod of [commonSchemas, systemUserSchemas, tenantSchemas, accessLogSchemas, userSchemas]) {
   for (const value of Object.values(mod) as any[]) {
     if (value && typeof value === 'object' && value.$id) SCHEMAS[value.$id] = value
   }
@@ -118,6 +119,13 @@ describe('manifest · the framework own routes, through the loader', () => {
       expect(fields.find((f: any) => f.name === 'password').readOnly).toBeUndefined()
       expect(names).not.toContain('mfaSecret')
       expect(names).not.toContain('externalId')
+    })
+
+    it('asks for the password on the creation alone, on both planes: no update writes one', async () => {
+      const tenant = buildManifest({ routes: await routesOf('users'), schemas: SCHEMAS, options: { plane: 'tenant', splitPlanes: true } }) as any
+      for (const { fields } of [operators(), tenant.resources.find((r: any) => r.name === 'user')]) {
+        expect(fields.filter((f: any) => f.form).map((f: any) => [f.name, f.form.visibleOn])).toEqual([['password', 'create']])
+      }
     })
 
     it('does not swallow the rest of /system: the login and the manifest stay capabilities', () => {

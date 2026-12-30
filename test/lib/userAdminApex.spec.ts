@@ -189,6 +189,16 @@ describe('users · the admin apex (T-9.5)', () => {
       expect(reply.sent.code).toBe(403)
       expect(calls.length).toBe(0)
     })
+
+    it('takes back the role an admin already holds, as a form that sends every field does', async () => {
+      setConfig({ allow_multiple_admin: false })
+      const data = { username: 'renamed', roles: ['admin'] }
+      const { req, calls, reply } = request({ callerRoles: ['admin'], targetId: ADMIN.id, data })
+
+      await update(req, reply)
+      expect(reply.sent.code).toBe(200)
+      expect(calls).toEqual([['updateUserById', ADMIN.id, data]])
+    })
   })
 
   describe('rule B · only an admin acts on an admin', () => {

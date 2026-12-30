@@ -453,7 +453,7 @@ export default {
         title: 'Update a platform administrator',
         description: 'Roles and labels; never the password',
         manifest: operators,
-        body: { $ref: 'systemUserBodySchema#' },
+        body: { $ref: 'systemUserUpdateBodySchema#' },
         response: { 200: { $ref: 'systemUserSchema#' } }
       }
     },

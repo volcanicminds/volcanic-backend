@@ -35,8 +35,8 @@ export const systemUserBodySchema = {
   // undeclared field would be stored exactly as sent. `blocked` and `blockedAt` are absent on
   // purpose — blocking goes through `/block` and `/unblock`, which record the reason — and so is
   // `mfaEnabled`, which is a consequence of enrolling a factor and not a flag to set by hand.
-  // `password` is accepted because creation hashes it; an update drops it, so a credential change
-  // goes through the password and MFA flows or it does not happen.
+  // `password` is accepted because creation hashes it; the update (`systemUserUpdateBodySchema`) has
+  // none, so a credential change goes through the password and MFA flows or it does not happen.
   additionalProperties: false,
   properties: {
     email: { type: 'string' },
@@ -45,4 +45,15 @@ export const systemUserBodySchema = {
     // As in `userBodySchema`: the condition of the update, never a value.
     version: { type: 'integer', readOnly: true }
   }
+}
+
+const { password: _createdWith, ...updatable } = systemUserBodySchema.properties
+
+/** What `PUT /system/users/:id` writes: a console asks for the password on the creation alone. */
+export const systemUserUpdateBodySchema = {
+  $id: 'systemUserUpdateBodySchema',
+  type: 'object',
+  nullable: true,
+  additionalProperties: false,
+  properties: updatable
 }

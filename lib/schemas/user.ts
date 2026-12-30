@@ -16,10 +16,9 @@ export const userBodySchema = {
   $id: 'userBodySchema',
   type: 'object',
   nullable: true,
-  // Admin create/update surface. `additionalProperties: false` drops anything not
-  // listed (e.g. externalId, mfaSecret, passwordChangedAt). `password` is allowed
-  // for CREATE (createUser hashes it); on UPDATE it is dropped in updateUserById so
-  // it can never be stored in plaintext: credential changes go through the
+  // What an administrator creates a user with. `additionalProperties: false` drops anything not
+  // listed (e.g. externalId, mfaSecret, passwordChangedAt). `password` is hashed by createUser, and
+  // is absent from the update (`userUpdateBodySchema`): credential changes go through the
   // dedicated hashed flows (change-password / reset-password). `blocked`, its reason and its
   // date are absent: `/block` and `/unblock` write them, with the guards and the end of the
   // signed tokens that go with them.
@@ -49,6 +48,17 @@ export const userBodySchema = {
       }
     }
   }
+}
+
+const { password: _createdWith, ...updatable } = userBodySchema.properties
+
+/** What `PUT /users/:id` writes. The manifest compares the two bodies to tell a console which form asks for what. */
+export const userUpdateBodySchema = {
+  $id: 'userUpdateBodySchema',
+  type: 'object',
+  nullable: true,
+  additionalProperties: false,
+  properties: updatable
 }
 
 export const userSchema = {

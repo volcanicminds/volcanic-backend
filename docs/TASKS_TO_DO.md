@@ -108,6 +108,11 @@ che possiede la tabella.
   - L'indice unico sull'indirizzo sta nelle migrazioni iniziali: i database locali si ricreano. Un
     `ADMIN_PASSWORD` che la regola rifiuta ferma l'avvio quando il primo amministratore va creato. Un
     progetto con un `userManager` o `systemUserManager` proprio implementa `keepingLastHolder`.
+  - 30 dicembre 2026, due difetti visti dalla console su un backend avviato: la modifica di un
+    amministratore che rimanda il ruolo `admin` già suo rispondeva 403, e il corpo della modifica
+    dichiarava una `password` che nessuna modifica scrive. La prima passa, il corpo della modifica è
+    uno schema proprio (`userUpdateBodySchema`, `systemUserUpdateBodySchema`) e il manifest mostra la
+    password nella sola creazione.
 - [x] **4.2 Sessioni, flussi di accesso e segreti.** Una sessione appartiene al browser che l'ha
   aperta, ogni segreto si può ruotare, ogni tentativo ha un tetto. Verifica: `npm run test:lib` e
   `npm run test:db` verdi con i casi nuovi; flusso OIDC provato con un provider finto.

@@ -170,7 +170,8 @@ may become "de facto admins" while remaining powerless against real admins.
   - `false` → single-admin: the API will not mint a second admin.
   - `true` → the founder can create other admins, who can create others (chain).
 - The `allow_multiple_admin` guard is enforced **symmetrically** on **create**, **update** and
-  **token creation**.
+  **token creation**. An update that names the `admin` role of an account that already holds it
+  grants nothing, so it passes: a form sends every role back.
 - **Never zero admins.** At runtime, a delete, an update (a demotion, `confirmed: false`), a block or
   an unregister is refused with 409 `LAST_ADMIN` when it would leave nobody who holds `admin` **and can
   sign in**: a

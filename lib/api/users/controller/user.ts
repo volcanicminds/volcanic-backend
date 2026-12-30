@@ -145,7 +145,8 @@ export async function update(req: FastifyRequest, reply: FastifyReply) {
     const refused = accountActRefusal(req, target, act)
     if (refused) return reply.status(403).send(refused)
   }
-  const refusedGrant = adminGrantRefusal(req, data.roles)
+  // Naming the admin role of an account that holds it grants nothing: a form sends every role back.
+  const refusedGrant = includesRole(target.roles, roles.admin.code) ? null : adminGrantRefusal(req, data.roles)
   if (refusedGrant) return reply.status(403).send(refusedGrant)
   if (changingEmail && !isEmail(data.email)) return badRequest(reply, 'Email not valid')
 

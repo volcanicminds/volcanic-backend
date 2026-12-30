@@ -1167,7 +1167,7 @@ given to `start()`, which runs in the transaction that creates the user, whichev
 | `origin` | Who creates the user | `fields` |
 |---|---|---|
 | `register` | the visitor, `POST /auth/register` | the properties added to `authRegisterBodySchema` |
-| `admin` | an administrator, `POST /users` | the properties added to `userBodySchema` |
+| `admin` | an administrator, `POST /users` | the properties added to `userBodySchema`, the body of the creation alone (`PUT /users/:id` has `userUpdateBodySchema`) |
 | `provider` | the first login through an identity provider, just in time | empty |
 | `genesis` | the boot, from `ADMIN_EMAIL` | empty |
 | `tenant` | `POST /tenants`, the tenant's founder | empty |
@@ -5165,7 +5165,8 @@ error, rather than leaving the route unreachable. Prefer string codes (`roles: [
 **The admin apex.** `admin` is a restricted group (default single). The controllers enforce:
 - **Rule A** — only an `admin` may grant the `admin` role, to a **user or a token**, and only with
   `options.allow_multiple_admin: true` (default `false`); a `users`/`tokens` holder manages non-admin subjects but
-  never mints an admin (closes the admin-token backdoor).
+  never mints an admin (closes the admin-token backdoor). Sending back the `admin` role an account already holds
+  grants nothing and passes.
 - **Rule B**: no capability holder may `update`/`delete`/`block`/`unblock`/`approve` an existing **admin** subject,
   link or unlink its provider identities, or write a **token** that carries `admin` (403 `TOKEN_ROLE_FORBIDDEN`); only
   an admin acts on an admin. MFA/password reset stay admin-only.

@@ -96,9 +96,9 @@ export default {
       middlewares: ['global.isAuthenticated'],
       config: {
         title: 'Update user',
-        description: 'Updates a user by id',
+        description: 'Updates a user by id; never the password',
         params: { $ref: 'globalParamsSchema#' },
-        body: { $ref: 'userBodySchema#' },
+        body: { $ref: 'userUpdateBodySchema#' },
         response: {
           200: {
             description: 'Default response',
