@@ -315,5 +315,9 @@ che possiede la tabella.
     limite non lo applica nessuno.
   - Le mail di conferma e di nuova password le manda l'applicazione, dagli hook `global.postAuth` e
     `global.postForgotPassword`: la risposta non le aspetta, e una mail che fallisce resta nel log.
+  - 30 dicembre 2026: il link per la nuova password va all'indirizzo registrato sull'account, mai a
+    quello scritto nella richiesta, e il framework risponde 400 a un'email non valida anche con uno
+    `username` accanto. Prova: un indirizzo con il segno Kelvin al posto della `k`; 1.145 test di
+    `test:lib`, 579 di `test:db` e 48 dell'esempio verdi.
   - Lo schema del control plane, se non è `public`, va creato prima del primo avvio: le migrazioni
     creano quello dei tenant, non questo.
